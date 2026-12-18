@@ -307,17 +307,16 @@ fn public_keys_of(pair: &StepUpPair) -> PublicKeys {
 /// desktop whose clock is slightly behind still sees a valid
 /// certificate, through [`VALIDITY_YEARS`] from today. 29 February is
 /// clamped to the 28th in the target year.
-fn validity_window(today: chrono::NaiveDate) -> ((i32, u8, u8), (i32, u8, u8)) {
-    use chrono::Datelike;
-    let from = today.pred_opt().unwrap_or(today);
+fn validity_window(today: jiff::civil::Date) -> ((i32, u8, u8), (i32, u8, u8)) {
+    let from = today.yesterday().unwrap_or(today);
     let to_day = if today.month() == 2 && today.day() == 29 {
         28
     } else {
         today.day() as u8
     };
     (
-        (from.year(), from.month() as u8, from.day() as u8),
-        (today.year() + VALIDITY_YEARS, today.month() as u8, to_day),
+        (i32::from(from.year()), from.month() as u8, from.day() as u8),
+        (i32::from(today.year()) + VALIDITY_YEARS, today.month() as u8, to_day),
     )
 }
 
@@ -326,7 +325,7 @@ fn generate_session() -> Result<(SessionIdentity, SessionSeed), KeyError> {
     let crypto = |e: rcgen::Error| KeyError::Crypto(format!("session certificate: {e}"));
     let (key, seed) =
         generate_session_key().map_err(|e| KeyError::Crypto(format!("session key: {e}")))?;
-    let (from, to) = validity_window(chrono::Utc::now().date_naive());
+    let (from, to) = validity_window(crate::clock::utc_date(crate::clock::now()));
     let mut params = CertificateParams::default();
     params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
     params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
@@ -907,7 +906,7 @@ mod tests {
 
     #[test]
     fn validity_runs_from_yesterday_for_ten_years_and_clamps_leap_days() {
-        let d = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let d = |y, m, d| jiff::civil::Date::new(y, m, d).unwrap();
         assert_eq!(validity_window(d(2026, 9, 5)), ((2026, 9, 4), (2036, 9, 5)));
         assert_eq!(
             validity_window(d(2028, 2, 29)),

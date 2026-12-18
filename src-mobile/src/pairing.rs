@@ -269,9 +269,9 @@ pub async fn pair(
     keys: &dyn DeviceKeys,
     payload: &str,
     device_name: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<(Desktop, Arc<Client>), PairingError> {
-    let qr = parse_qr(payload, now.timestamp())?;
+    let qr = parse_qr(payload, now.as_second())?;
     let public = keys.generate()?;
     let outcome = async {
         let identity = keys.session_identity()?;
@@ -331,7 +331,7 @@ pub async fn pair(
         addrs,
         port: qr.port,
         fp: qr.fp,
-        paired_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        paired_at: crate::clock::rfc3339_secs_z(now),
         hello: None,
     };
     let mut list = load_desktops(store)?;
@@ -421,9 +421,9 @@ mod tests {
         let server = TestServer::start().await;
         server.open_window(true);
         let token = BASE64URL.encode([0u8; 32]);
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let mut qr: serde_json::Value =
-            serde_json::from_str(&server.qr(&token, now.timestamp() + 120)).unwrap();
+            serde_json::from_str(&server.qr(&token, now.as_second() + 120)).unwrap();
         let mut addrs: Vec<String> = (2..=9).map(|n| format!("127.0.0.{n}")).collect();
         addrs.push(server.addr());
         qr["addrs"] = serde_json::json!(addrs);
@@ -554,11 +554,11 @@ mod tests {
         let (store, keys) = fixtures();
         let server = TestServer::start().await;
         server.open_window(true);
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let (desktop, _client) = pair(
             store.as_ref(),
             &keys,
-            &server.qr(&token_b64(), now.timestamp() + 120),
+            &server.qr(&token_b64(), now.as_second() + 120),
             "Octocat's phone",
             now,
         )
@@ -604,11 +604,11 @@ mod tests {
         let server = TestServer::start().await;
         server.open_window(true);
         server.reply("/v1/pair", Reply::text(403, "pairing was denied"));
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let err = pair(
             store.as_ref(),
             &keys,
-            &server.qr(&token_b64(), now.timestamp() + 120),
+            &server.qr(&token_b64(), now.as_second() + 120),
             "Octocat's phone",
             now,
         )
@@ -624,9 +624,9 @@ mod tests {
         let (store, keys) = fixtures();
         let server = TestServer::start().await;
         server.open_window(true);
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let mut qr: Value =
-            serde_json::from_str(&server.qr(&token_b64(), now.timestamp() + 120)).unwrap();
+            serde_json::from_str(&server.qr(&token_b64(), now.as_second() + 120)).unwrap();
         qr["fp"] = json!(format!("sha256:{}", "00".repeat(32)));
         let err = pair(store.as_ref(), &keys, &qr.to_string(), "phone", now)
             .await
@@ -650,12 +650,12 @@ mod tests {
         save_desktops(store.as_ref(), std::slice::from_ref(&other)).unwrap();
         let server = TestServer::start().await;
         server.open_window(true);
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         for _ in 0..2 {
             pair(
                 store.as_ref(),
                 &keys,
-                &server.qr(&token_b64(), now.timestamp() + 120),
+                &server.qr(&token_b64(), now.as_second() + 120),
                 "phone",
                 now,
             )
