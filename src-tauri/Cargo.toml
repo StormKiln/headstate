@@ -110,7 +110,11 @@ toml = "1.1"
 toml_edit = "0.25"
 tokio = { version = "1.53", features = ["full"] }
 thiserror = "2"
-chrono = { version = "0.4", features = ["serde"] }
+# Every stored and wire instant goes through `clock.rs`, which writes the
+# exact bytes the previous time library did (SQLite compares them as text).
+# Already compiled at this version: octocrab 0.55 depends on it. The default
+# features carry the time-zone database the repository scheduler reads local
+# wall-clock time with.
 jiff = "1"
 # Needed to reconstruct Poetry's venv naming, which is
 # base64(sha256(project path))[:8].

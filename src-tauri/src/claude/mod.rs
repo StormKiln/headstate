@@ -286,7 +286,7 @@ mod tests {
 
         let list = super::sessions::list_probed(&conn, &registry, |_| table()).unwrap();
         let report =
-            super::overview::report_with(&conn, &registry, |_| table(), chrono::Utc::now())
+            super::overview::report_with(&conn, &registry, |_| table(), crate::clock::now())
                 .unwrap();
 
         let verdict = |id: &str| {

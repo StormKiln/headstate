@@ -4,7 +4,7 @@
 //! stable and are not to be changed casually.
 
 use crate::identity::{PrIdentity, PrNumber, ProjectPath, Source};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,8 +123,10 @@ pub struct PullRequest {
     #[serde(default)]
     pub head_repo: Option<String>,
     pub base_ref: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub updated_at: Timestamp,
     /// When the pull request became ready for review (#1407).
     ///
     /// The latest `ReadyForReviewEvent` when there is one. With NO such
@@ -142,7 +144,8 @@ pub struct PullRequest {
     /// - the snapshot was cached by a build older than this field, hence
     ///   `#[serde(default)]` -- the reason every field above carries one.
     #[serde(default)]
-    pub ready_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::clock::serde_utc_opt")]
+    pub ready_at: Option<Timestamp>,
     pub ci: CiState,
     pub merge: MergeState,
     /// GitHub's own merge-readiness summary. See `MergeStateStatus`.
@@ -364,7 +367,8 @@ pub struct ReviewerVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submitted_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::clock::serde_utc_opt")]
+    pub submitted_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_oid: Option<String>,
 }
@@ -404,19 +408,22 @@ pub struct PrDetail {
     /// value is missing or does not parse -- the header then omits the
     /// age rather than printing one measured from nothing.
     #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::clock::serde_utc_opt")]
+    pub created_at: Option<Timestamp>,
     /// When it became ready for review (#1457): the same derivation, from
     /// the same selection, as `PullRequest::ready_at` -- see that field for
     /// what `None` means. `None` also when `created_at` is, since a pull
     /// request never drafted became ready when it was opened.
     #[serde(default)]
-    pub ready_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::clock::serde_utc_opt")]
+    pub ready_at: Option<Timestamp>,
     /// The head commit's `committedDate` (#1457). The committer's clock,
     /// NOT the push time: a rebase or a late push leaves it earlier than
     /// the push, which is why the view says "last commit". `None` when
     /// there is no head commit or its date is missing.
     #[serde(default)]
-    pub last_commit_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::clock::serde_utc_opt")]
+    pub last_commit_at: Option<Timestamp>,
     pub body: String,
     pub author: String,
     pub repo: String,
@@ -618,9 +625,7 @@ mod attention_tests {
     use super::*;
 
     fn pr(merge: MergeState, ci: CiState) -> PullRequest {
-        let t = DateTime::parse_from_rfc3339("2026-08-20T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let t = crate::clock::parse_rfc3339("2026-08-20T00:00:00Z").unwrap();
         PullRequest {
             observation: None,
             source: Default::default(),

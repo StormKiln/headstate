@@ -14,10 +14,12 @@
 
 use super::index;
 use super::model::{JiraLink, LinkTarget, PrRole, PrState};
+use crate::clock::ClockExt;
 use crate::github::client::GitHubClient;
 use crate::identity::{Provider, Source};
 use crate::store::{open_db, StoreError};
-use chrono::{DateTime, Duration, Utc};
+use jiff::SignedDuration as Duration;
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,7 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// How long one search of a key stands before it is asked again.
-const SEARCH_TTL: Duration = Duration::minutes(15);
+const SEARCH_TTL: Duration = crate::clock::minutes(15);
 /// Pull requests one GitHub search returns, and merge requests one GitLab
 /// project returns. Past this the answer is reported as "at least".
 pub const SEARCH_LIMIT: usize = 20;
@@ -85,7 +87,7 @@ pub struct KeyLookup {
 /// One stored search: the `Asked` half, kept per key and provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Searched {
-    at: DateTime<Utc>,
+    at: Timestamp,
     total: u64,
     read: u64,
     truncated: bool,
@@ -140,7 +142,7 @@ fn last_search(
     Ok(
         row.and_then(|(at, total, read, truncated, scope, unsearched)| {
             Some(Searched {
-                at: DateTime::parse_from_rfc3339(&at).ok()?.with_timezone(&Utc),
+                at: crate::clock::parse_rfc3339(&at).ok()?,
                 total: total.max(0) as u64,
                 read: read.max(0) as u64,
                 truncated,
@@ -383,7 +385,7 @@ fn combine_gitlab(
     mut unsearched: Vec<String>,
     key: &str,
     host: &str,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> Result<(Vec<JiraLink>, Searched), String> {
     let mut found = Vec::new();
     let (mut total, mut read, mut truncated) = (0u64, 0u64, false);
@@ -489,7 +491,7 @@ impl Half {
     }
 }
 
-fn fresh(last: Option<Searched>, now: DateTime<Utc>) -> Option<Searched> {
+fn fresh(last: Option<Searched>, now: Timestamp) -> Option<Searched> {
     last.filter(|s| now - s.at < SEARCH_TTL)
 }
 
@@ -498,7 +500,7 @@ async fn github_half(
     owners: Vec<String>,
     last: Option<Searched>,
     key: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Half {
     // Searched recently: what it found is already in the database.
     if let Some(s) = fresh(last, now) {
@@ -553,7 +555,7 @@ async fn gitlab_half(
     scope: GitLabScope,
     last: Option<Searched>,
     key: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<Half> {
     let (host, projects, elsewhere) = match scope {
         GitLabScope::Unused => return None,
@@ -674,7 +676,7 @@ pub async fn find(
     more: bool,
 ) -> Result<KeyLookup, String> {
     let held = read_held(db.to_path_buf(), key.to_string()).await?;
-    let now = Utc::now();
+    let now = crate::clock::now();
     let has_pr = held
         .links
         .iter()
@@ -761,7 +763,7 @@ mod tests {
 
     fn searched(scope: &[&str]) -> Searched {
         Searched {
-            at: Utc::now(),
+            at: crate::clock::now(),
             total: 3,
             read: 1,
             truncated: true,
@@ -868,7 +870,7 @@ mod tests {
             vec!["gitlab.example.test/group/old".into()],
             "ABC-1",
             "gitlab.example.test",
-            Utc::now(),
+            crate::clock::now(),
         )
         .unwrap();
         assert_eq!(found.len(), 1);
@@ -897,7 +899,7 @@ mod tests {
             vec![],
             "ABC-1",
             "gitlab.example.test",
-            Utc::now(),
+            crate::clock::now(),
         );
         assert_eq!(got.unwrap_err(), "GitLab request failed");
     }

@@ -116,6 +116,7 @@
 
 use super::alerts::GAP_MS;
 use super::Sample;
+use crate::clock::ClockExt;
 
 /// Machine-wide CPU, in percent, that the aggregate rule cares about.
 ///
@@ -732,7 +733,7 @@ fn sustained_above(samples: &[Sample], floor: f64) -> Option<(f64, f64)> {
         if cpu < floor {
             break;
         }
-        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&s.sampled_at) else {
+        let Ok(at) = crate::clock::parse_rfc3339(&s.sampled_at) else {
             break;
         };
         let ms = at.timestamp_millis();
@@ -1476,7 +1477,7 @@ fn sustained_above_load(samples: &[Sample], cores: usize, ratio: f64) -> Option<
         if !reading.is_finite() || reading / cores < ratio {
             break;
         }
-        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&s.sampled_at) else {
+        let Ok(at) = crate::clock::parse_rfc3339(&s.sampled_at) else {
             break;
         };
         let ms = at.timestamp_millis();
@@ -1930,18 +1931,19 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::health::{Memory, Sample};
     use std::collections::HashMap;
 
     /// A series at the sampler's own cadence, ending now: each entry is
     /// a machine-wide CPU percentage, oldest first, one minute apart.
     fn series(points: &[f64]) -> Vec<Sample> {
-        let end = chrono::Utc::now();
+        let end = crate::clock::now();
         points
             .iter()
             .enumerate()
             .map(|(i, cpu)| {
-                let at = end - chrono::Duration::minutes((points.len() - 1 - i) as i64);
+                let at = end - crate::clock::minutes((points.len() - 1 - i) as i64);
                 let mut s = bare(&at.to_rfc3339());
                 s.cpu_percent = Some(*cpu);
                 s
@@ -2038,8 +2040,8 @@ mod tests {
     /// the app reopens, with a duration the app did not measure.
     #[test]
     fn a_gap_is_not_sustained_burn() {
-        let end = chrono::Utc::now();
-        let at = |mins: i64| (end - chrono::Duration::minutes(mins)).to_rfc3339();
+        let end = crate::clock::now();
+        let at = |mins: i64| (end - crate::clock::minutes(mins)).to_rfc3339();
         let mut samples = Vec::new();
         // Twenty high samples, then the app was closed for two days.
         for mins in (2880..2900).rev() {
@@ -2067,8 +2069,8 @@ mod tests {
     /// once it is long enough on its own, it fires.
     #[test]
     fn the_run_after_a_gap_is_measured_on_its_own() {
-        let end = chrono::Utc::now();
-        let at = |mins: i64| (end - chrono::Duration::minutes(mins)).to_rfc3339();
+        let end = crate::clock::now();
+        let at = |mins: i64| (end - crate::clock::minutes(mins)).to_rfc3339();
         let mut samples = Vec::new();
         for mins in (2880..2890).rev() {
             let mut s = bare(&at(mins));
@@ -2486,12 +2488,12 @@ mod tests {
     /// wrong index reports silence on the incident fixture and fails
     /// loudly.
     fn load_series(points: &[f64]) -> Vec<Sample> {
-        let end = chrono::Utc::now();
+        let end = crate::clock::now();
         points
             .iter()
             .enumerate()
             .map(|(i, la)| {
-                let at = end - chrono::Duration::minutes((points.len() - 1 - i) as i64);
+                let at = end - crate::clock::minutes((points.len() - 1 - i) as i64);
                 let mut s = bare(&at.to_rfc3339());
                 // 0.5 and 1.0: well under core count on any machine these
                 // tests use, so only index 2 can satisfy the ratio.
@@ -2667,9 +2669,9 @@ mod tests {
     fn windows_has_no_load_average_and_says_nothing() {
         // `bare` leaves `load: None`, which is exactly what a Windows
         // sample looks like.
-        let end = chrono::Utc::now();
+        let end = crate::clock::now();
         let windows: Vec<Sample> = (0..30)
-            .map(|i| bare(&(end - chrono::Duration::minutes(29 - i)).to_rfc3339()))
+            .map(|i| bare(&(end - crate::clock::minutes(29 - i)).to_rfc3339()))
             .collect();
         assert!(
             windows.iter().all(|s| s.load.is_none()),
@@ -2777,17 +2779,17 @@ mod tests {
     /// average.
     #[test]
     fn a_gap_is_not_sustained_oversubscription() {
-        let end = chrono::Utc::now();
+        let end = crate::clock::now();
         let mut s = Vec::new();
         // Twenty high samples, then a six-hour hole, then three more.
         for i in 0..20 {
-            let at = end - chrono::Duration::hours(6) - chrono::Duration::minutes(20 - i);
+            let at = end - crate::clock::hours(6) - crate::clock::minutes(20 - i);
             let mut one = bare(&at.to_rfc3339());
             one.load = Some([0.5, 1.0, 53.0]);
             s.push(one);
         }
         for i in 0..3 {
-            let at = end - chrono::Duration::minutes(2 - i);
+            let at = end - crate::clock::minutes(2 - i);
             let mut one = bare(&at.to_rfc3339());
             one.load = Some([0.5, 1.0, 53.0]);
             s.push(one);

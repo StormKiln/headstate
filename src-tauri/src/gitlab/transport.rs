@@ -1,5 +1,6 @@
 //! Shared streaming bound for credential-owning CLI reads. Diagnostics are
 //! discarded, so stderr cannot retain credentials or grow with a failed call.
+use crate::clock::ClockExt;
 #[cfg(all(test, unix))]
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -155,8 +156,8 @@ fn retry(value: &str) -> Option<Duration> {
         .ok()
         .map(Duration::from_secs)
         .or_else(|| {
-            chrono::DateTime::parse_from_rfc2822(value).ok().map(|at| {
-                Duration::from_secs((at.timestamp() - chrono::Utc::now().timestamp()).max(1) as u64)
+            crate::clock::parse_rfc2822(value).map(|at| {
+                Duration::from_secs((at.timestamp() - crate::clock::now().timestamp()).max(1) as u64)
             })
         })
 }

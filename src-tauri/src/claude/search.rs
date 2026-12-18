@@ -189,6 +189,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::clock::ClockExt;
 use crate::remote::privacy::Matching;
 
 /// How much of one session's transcript is indexed.
@@ -589,7 +590,7 @@ pub(crate) fn index_pass_controlled(
         out.population.status = reason;
     }
     super::transcript::persist_progress(conn, "index", generation, &out.population)?;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
 
     // The corpus size this pass observed, recorded FIRST and
     // unconditionally. It is the denominator every coverage sentence

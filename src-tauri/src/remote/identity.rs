@@ -55,6 +55,7 @@
 //! between an attacker on the same network and every command a paired
 //! phone can run, and SQLite is a plain file in the app data directory.
 
+use crate::clock::ClockExt;
 use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
 use base64::Engine;
 use rcgen::{
@@ -240,7 +241,7 @@ impl Identity {
 /// The self-signed certificate for `key`: ten years from today, a
 /// common name, digital signature, server auth.
 fn self_signed(key: &KeyPair) -> Result<Vec<u8>, IdentityError> {
-    let (from, to) = validity_window(chrono::Utc::now().date_naive());
+    let (from, to) = validity_window(crate::clock::now().date_naive());
     let mut params = CertificateParams::default();
     params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
     params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
@@ -335,9 +336,12 @@ type Ymd = (i32, u8, u8);
 /// not a leap year; `date_time_ymd` would panic on an invalid date, and
 /// a panic once every four years on one day is exactly the bug nobody
 /// reproduces.
-fn validity_window(today: chrono::NaiveDate) -> (Ymd, Ymd) {
-    use chrono::Datelike;
-    let (y, m, d) = (today.year(), today.month() as u8, today.day() as u8);
+fn validity_window(today: jiff::civil::Date) -> (Ymd, Ymd) {
+    let (y, m, d) = (
+        i32::from(today.year()),
+        today.month() as u8,
+        today.day() as u8,
+    );
     let end_year = y + VALIDITY_YEARS;
     let end_day = if m == 2 && d == 29 && !is_leap_year(end_year) {
         28
@@ -607,7 +611,7 @@ pub mod testing {
 mod tests {
     use super::testing::{is_ml_dsa_65_certificate, MemoryStore};
     use super::*;
-    use chrono::NaiveDate;
+    use crate::clock::ClockExt;
 
     /// Windows Credential Manager's `CRED_MAX_CREDENTIAL_BLOB_SIZE`.
     const WINDOWS_CREDENTIAL_BLOB_MAX: usize = 5 * 512;
@@ -695,7 +699,7 @@ mod tests {
 
     #[test]
     fn validity_is_ten_years_from_today() {
-        let (from, to) = validity_window(NaiveDate::from_ymd_opt(2026, 9, 4).unwrap());
+        let (from, to) = validity_window(jiff::civil::Date::new(2026, 9, 4).unwrap());
         assert_eq!(from, (2026, 9, 4));
         assert_eq!(to, (2036, 9, 4));
         // The tuples are what rcgen is fed, so they must be dates rcgen
@@ -706,16 +710,16 @@ mod tests {
     #[test]
     fn a_leap_day_start_does_not_panic_ten_years_on() {
         // 2028 is a leap year; 2038 is not.
-        let (_, to) = validity_window(NaiveDate::from_ymd_opt(2028, 2, 29).unwrap());
+        let (_, to) = validity_window(jiff::civil::Date::new(2028, 2, 29).unwrap());
         assert_eq!(to, (2038, 2, 28));
         let _ = rcgen::date_time_ymd(to.0, to.1, to.2);
         // 2096 -> 2106: neither the 100-year nor the 400-year rule
         // applies, still not a leap year.
-        let (_, to) = validity_window(NaiveDate::from_ymd_opt(2096, 2, 29).unwrap());
+        let (_, to) = validity_window(jiff::civil::Date::new(2096, 2, 29).unwrap());
         assert_eq!(to, (2106, 2, 28));
         // 2020 -> 2030 is not a leap year either; 2040 -> 2050 is not;
         // but a start on any other day is carried through unchanged.
-        let (_, to) = validity_window(NaiveDate::from_ymd_opt(2024, 2, 28).unwrap());
+        let (_, to) = validity_window(jiff::civil::Date::new(2024, 2, 28).unwrap());
         assert_eq!(to, (2034, 2, 28));
     }
 
@@ -725,7 +729,7 @@ mod tests {
     #[test]
     fn the_certificate_carries_a_ten_year_not_after() {
         let id = Identity::generate().unwrap();
-        let today = chrono::Utc::now().date_naive();
+        let today = crate::clock::now().date_naive();
         let (_, to) = validity_window(today);
         let stamp = format!("{:02}{:02}{:02}000000Z", to.0 % 100, to.1, to.2);
         assert!(

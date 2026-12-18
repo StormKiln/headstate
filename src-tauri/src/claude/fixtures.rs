@@ -56,6 +56,7 @@
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use crate::clock::ClockExt;
 use serde_json::{json, Value};
 
 /// What to generate.
@@ -280,10 +281,9 @@ impl<W: Write> Gen<W> {
 
     fn timestamp(&mut self) -> String {
         self.seconds += self.rng.range(1, 20);
-        let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00.000Z")
+        let base = crate::clock::parse_rfc3339("2026-01-01T00:00:00.000Z")
             .expect("a fixed, valid timestamp");
-        (base + chrono::Duration::seconds(self.seconds as i64))
-            .to_utc()
+        (base + crate::clock::seconds(self.seconds as i64))
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string()
     }

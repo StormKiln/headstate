@@ -18,6 +18,7 @@ use super::model::JiraError;
 use super::read;
 use super::transport::Transport;
 use crate::background::{Cycle, Task};
+use crate::clock::ClockExt;
 use crate::store::{open_db, settings};
 use std::collections::HashSet;
 use std::path::Path;
@@ -113,7 +114,7 @@ fn linked_keys(db: &Path, excluded: &HashSet<String>) -> Result<Vec<String>, Str
     // And the tickets an own pull request recently left its list for: a
     // merge may have left them behind (#2043), and a stale status must not
     // decide that it did.
-    let since = (chrono::Utc::now() - super::alerts::recent()).to_rfc3339();
+    let since = (crate::clock::now() - super::alerts::recent()).to_rfc3339();
     for k in super::index::recently_left(&conn, &projects, &since).map_err(|e| e.to_string())? {
         if !keys.contains(&k) {
             keys.push(k);

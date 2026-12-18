@@ -12,7 +12,8 @@
 //! the whole module on `Connection::open_in_memory()`.
 
 use super::StoreError;
-use chrono::Utc;
+
+use crate::clock::ClockExt;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 /// A row of `paired_devices`, in full.
@@ -91,7 +92,7 @@ pub fn insert(conn: &Connection, device: &NewDevice) -> Result<i64, StoreError> 
             device.cert_der,
             device.ecdsa_pubkey,
             device.mldsa_pubkey,
-            Utc::now().to_rfc3339(),
+            crate::clock::now().to_rfc3339(),
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -196,7 +197,7 @@ pub fn set_transcript_access(
 pub fn touch_last_seen(conn: &Connection, cert_fp: &str) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE paired_devices SET last_seen = ?1 WHERE cert_fp = ?2",
-        params![Utc::now().to_rfc3339(), cert_fp],
+        params![crate::clock::now().to_rfc3339(), cert_fp],
     )?;
     Ok(())
 }

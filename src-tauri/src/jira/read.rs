@@ -14,17 +14,19 @@ use super::cache::{self, Cached};
 use super::cli;
 use super::model::{IssueBatch, JiraError, JiraIssue};
 use super::transport::Transport;
+use crate::clock::ClockExt;
 use crate::store::{open_db, StoreError};
-use chrono::{DateTime, Duration, Utc};
+use jiff::SignedDuration as Duration;
+use jiff::Timestamp;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// How long a status read stands before it is read again.
-const FRESH: Duration = Duration::seconds(60);
+const FRESH: Duration = crate::clock::seconds(60);
 /// How long a parent read stands. Moving an issue to another epic is rare,
 /// and a parent costs a call of its own.
-const PARENT_TTL: Duration = Duration::hours(12);
+const PARENT_TTL: Duration = crate::clock::hours(12);
 /// Parents read per call. About a second each, four at a time.
 const PARENT_BUDGET: usize = 8;
 const PARENT_PARALLEL: usize = 4;
@@ -71,7 +73,7 @@ pub async fn issues(
             log::warn!("jira cache: could not read: {e}");
             HashMap::new()
         });
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut stale: Vec<String> = wanted
         .iter()
         .filter(|k| fresh || cached.get(*k).is_none_or(|c| now - c.read_at >= FRESH))
@@ -134,7 +136,7 @@ pub async fn issues(
 /// saying how old the list is (#2036). Partial is not nothing.
 pub async fn assigned(t: &Transport, db: &Path, site: Option<&str>, limit: usize) -> IssueBatch {
     let mut batch = t.assigned(limit).await;
-    let now = Utc::now();
+    let now = crate::clock::now();
     if batch.error.is_some() && batch.issues.is_empty() {
         return last_assigned(t, db, site, batch).await;
     }
@@ -220,7 +222,7 @@ async fn finish_batch(
 }
 
 /// A status just read, carrying the parent the cache already holds.
-fn fresh_row(mut issue: JiraIssue, prior: Option<Cached>, now: DateTime<Utc>) -> Cached {
+fn fresh_row(mut issue: JiraIssue, prior: Option<Cached>, now: Timestamp) -> Cached {
     let parent_read_at = prior.as_ref().and_then(|p| p.parent_read_at);
     if parent_read_at.is_some() {
         issue.parent_key = prior.and_then(|p| p.issue.parent_key);
@@ -232,7 +234,7 @@ fn fresh_row(mut issue: JiraIssue, prior: Option<Cached>, now: DateTime<Utc>) ->
     }
 }
 
-async fn remember_reads(db: &Path, issues: &[JiraIssue], now: DateTime<Utc>) {
+async fn remember_reads(db: &Path, issues: &[JiraIssue], now: Timestamp) {
     if issues.is_empty() {
         return;
     }
@@ -252,7 +254,7 @@ async fn finish(
     mut rows: Vec<Cached>,
     may_call: bool,
 ) -> (Vec<JiraIssue>, Option<JiraError>) {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut ended: Option<JiraError> = None;
     let mut due: Vec<usize> = (0..rows.len())
         .filter(|&i| rows[i].parent_read_at.is_none_or(|t| now - t >= PARENT_TTL))
@@ -313,6 +315,7 @@ async fn finish(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::jira::cli::Acli;
     use std::os::unix::fs::PermissionsExt;
 
@@ -396,7 +399,7 @@ mod tests {
         let ok = fake(dir.path(), ONE, VIEW);
         issues(&ok, &db, None, &["ABC-1".into()], false).await;
         // Age the status past FRESH so the next call reads again.
-        let old = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+        let old = (crate::clock::now() - crate::clock::minutes(5)).to_rfc3339();
         open_db(&db)
             .unwrap()
             .execute("UPDATE jira_issue SET read_at = ?1", [&old])
@@ -518,9 +521,9 @@ mod tests {
         let mut other = first.issues[0].clone();
         other.key = "ABC-3".into();
         let conn = open_db(&db).unwrap();
-        let now = Utc::now();
-        cache::save_read(&conn, &first.issues, now - Duration::minutes(2)).unwrap();
-        cache::save_read(&conn, &[other], now - Duration::minutes(9)).unwrap();
+        let now = crate::clock::now();
+        cache::save_read(&conn, &first.issues, now - crate::clock::minutes(2)).unwrap();
+        cache::save_read(&conn, &[other], now - crate::clock::minutes(9)).unwrap();
         let out = tempfile::tempdir().unwrap();
         let bin = script(
             out.path(),
@@ -578,7 +581,7 @@ mod tests {
             false,
         )
         .await;
-        let old = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+        let old = (crate::clock::now() - crate::clock::minutes(5)).to_rfc3339();
         open_db(&db)
             .unwrap()
             .execute(

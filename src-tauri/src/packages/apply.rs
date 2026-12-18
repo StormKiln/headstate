@@ -26,6 +26,8 @@
 
 use super::model::Ecosystem;
 use super::tools;
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use std::path::Path;
 
 /// Why an ecosystem cannot be updated automatically.
@@ -532,7 +534,7 @@ const STAMP_FORMAT: &str = "%Y%m%d-%H%M%S";
 /// Reads the clock; see [`branch_name_at`] for the derivation itself,
 /// which is pure and is what the tests and the TypeScript mirror pin.
 pub fn branch_name(packages: &[String], ecosystem: Option<Ecosystem>) -> String {
-    branch_name_at(packages, ecosystem, chrono::Utc::now())
+    branch_name_at(packages, ecosystem, crate::clock::now())
 }
 
 /// The derivation, with the clock passed in.
@@ -602,11 +604,7 @@ pub fn branch_name(packages: &[String], ecosystem: Option<Ecosystem>) -> String 
 /// caller has the list, and a name that wants a package in it again
 /// should not need the call sites rewritten to get one. Underscored to say
 /// so, matching `_names` in the TypeScript mirror.
-pub fn branch_name_at(
-    _packages: &[String],
-    ecosystem: Option<Ecosystem>,
-    at: chrono::DateTime<chrono::Utc>,
-) -> String {
+pub fn branch_name_at(_packages: &[String], ecosystem: Option<Ecosystem>, at: Timestamp) -> String {
     // No sanitising. `slug()` is ASCII lowercase by test
     // (`model::tests::every_slug_is_safe_in_a_ref`) and the stamp is
     // digits and one dash, so nothing here can produce a character git
@@ -985,10 +983,8 @@ fn worktree_path(repo: &Path, branch: &str) -> std::path::PathBuf {
 /// `tests` and `branch_override` pin the derivation, and the agreement
 /// cases that `src/lib/branchName.test.ts` mirrors live in the second.
 #[cfg(test)]
-fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .expect("a valid RFC3339 instant")
-        .with_timezone(&chrono::Utc)
+fn at(s: &str) -> Timestamp {
+    crate::clock::parse_rfc3339(s).expect("a valid RFC3339 instant")
 }
 
 #[cfg(test)]
@@ -2046,7 +2042,7 @@ mod branch_override {
     /// files.
     ///
     /// The clock is passed in for exactly this reason: a derivation that
-    /// read `Utc::now()` internally could not be compared against
+    /// read `crate::clock::now()` internally could not be compared against
     /// anything, so there would be nothing for the TypeScript side to
     /// agree WITH.
     #[test]

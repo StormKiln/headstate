@@ -15,7 +15,7 @@ export function soleEcosystem(ecosystems: Ecosystem[]): Ecosystem | null {
 
 /// The UTC stamp a generated branch name ends with: `YYYYMMDD-HHMMSS`.
 ///
-/// Mirrors `STAMP_FORMAT` in `packages::apply`, which is chrono's
+/// Mirrors `STAMP_FORMAT` in `packages::apply`, which is the strftime
 /// `%Y%m%d-%H%M%S`. Built from the `getUTC*` getters, NOT the local ones:
 /// the desktop derives this again when the run starts, and a companion in
 /// another timezone would otherwise predict a different name for the same

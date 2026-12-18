@@ -26,7 +26,7 @@ describe("derivedBranchName", () => {
   });
 
   /// Pins `the_stamp_is_zero_padded_throughout`. This is the likeliest
-  /// place for the two to diverge: chrono pads `%m`/`%d`/`%H` for free,
+  /// place for the two to diverge: strftime pads `%m`/`%d`/`%H` for free,
   /// and the TypeScript side does it by hand.
   it("zero-pads every field of the stamp", () => {
     expect(derivedBranchName([], "uv", new Date("2026-01-02T03:04:05Z"))).toBe(
