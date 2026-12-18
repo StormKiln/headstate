@@ -74,7 +74,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # an enterprise MITM proxy's custom CA, so anyone behind one would need
 # the native store instead. Silent failure on an ordinary machine is the
 # worse of the two, but this is a choice rather than an oversight.
-octocrab = { version = "0.54", default-features = false, features = [
+octocrab = { version = "0.55", default-features = false, features = [
   "follow-redirect", "retry", "rustls", "timeout", "tracing",
   "default-client", "rustls-ring", "rustls-webpki-tokio", "jwt-aws-lc-rs",
 ] }
