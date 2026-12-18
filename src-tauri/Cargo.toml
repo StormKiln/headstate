@@ -111,6 +111,7 @@ toml_edit = "0.25"
 tokio = { version = "1.53", features = ["full"] }
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
+jiff = "1"
 # Needed to reconstruct Poetry's venv naming, which is
 # base64(sha256(project path))[:8].
 #
