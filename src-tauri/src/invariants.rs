@@ -2841,6 +2841,147 @@ mod tests {
         );
     }
 
+    /// What is wrong with one source file's use of time (#2108).
+    ///
+    /// Stored and wire instants are compared as text, so one module
+    /// (`clock.rs`) owns their byte format. Two ways around it are scanned
+    /// for: naming the time library `clock.rs` replaced, and a serialized
+    /// struct holding a bare `Timestamp`, which jiff's own serde writes in a
+    /// different, text-incomparable form (it trims `.120` to `.12` and
+    /// prints `Z` where stored rows end `+00:00`).
+    fn time_violations(text: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        let lines: Vec<&str> = text.lines().collect();
+        for (n, line) in lines.iter().enumerate() {
+            if is_comment(line) {
+                continue;
+            }
+            if let Some(banned) = ["chrono::", "use chrono", "extern crate chrono"]
+                .into_iter()
+                .find(|b| line.contains(b))
+            {
+                problems.push(format!(
+                    "line {}: `{banned}` -- chrono is gone (RUSTSEC-2026-0543); use `clock`",
+                    n + 1
+                ));
+            }
+        }
+        // A `#[derive(.. Serialize|Deserialize ..)]` item, then its fields.
+        let mut i = 0;
+        while i < lines.len() {
+            let derives = lines[i].contains("derive(")
+                && (lines[i].contains("Serialize") || lines[i].contains("Deserialize"));
+            if !derives {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].contains("struct ") {
+                if lines[j].contains("enum ") || lines[j].trim() == "}" {
+                    break;
+                }
+                j += 1;
+            }
+            if j < lines.len() && lines[j].contains("struct ") && lines[j].contains('{') {
+                let mut k = j + 1;
+                let mut serde_with = false;
+                while k < lines.len() && lines[k].trim() != "}" {
+                    let t = lines[k].trim();
+                    if t.starts_with("#[serde(") && t.contains("with =") {
+                        serde_with = true;
+                    }
+                    let is_field = !t.starts_with('#') && !t.starts_with("//") && t.contains(':');
+                    if is_field {
+                        let bare = t.contains(": Timestamp,")
+                            || t.contains(": Option<Timestamp>,")
+                            || t.contains(": jiff::Timestamp,")
+                            || t.contains(": Option<jiff::Timestamp>,");
+                        if bare && !serde_with {
+                            problems.push(format!(
+                                "line {}: a serialized `Timestamp` without \
+                                 `#[serde(with = \"crate::clock::serde_utc[_opt]\")]`",
+                                k + 1
+                            ));
+                        }
+                        serde_with = false;
+                    }
+                    k += 1;
+                }
+                i = k;
+            } else {
+                i = j.max(i + 1);
+            }
+        }
+        problems
+    }
+
+    #[test]
+    fn no_source_names_the_replaced_time_library_or_serializes_a_bare_timestamp() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs = vec![manifest.join("src")];
+        let mobile = manifest.join("../src-mobile/src");
+        if mobile.is_dir() {
+            dirs.push(mobile);
+        }
+        let mut problems = Vec::new();
+        for dir in dirs {
+            for file in rust_files(&dir) {
+                if file.ends_with("invariants.rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&file)
+                    .unwrap_or_default()
+                    .replace("\r\n", "\n");
+                for p in time_violations(&src) {
+                    problems.push(format!("{}: {p}", file.display()));
+                }
+            }
+        }
+        for manifest_file in ["Cargo.toml", "../src-mobile/Cargo.toml"] {
+            let text = std::fs::read_to_string(manifest.join(manifest_file)).unwrap_or_default();
+            if text.lines().any(|l| l.trim_start().starts_with("chrono")) {
+                problems.push(format!("{manifest_file}: depends on chrono"));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn the_time_scan_flags_each_bypass_and_nothing_safe() {
+        let count = |text: &str| time_violations(text).len();
+        assert_eq!(count("fn f() { let _ = chrono::Utc::now(); }\n"), 1);
+        assert_eq!(count("use chrono::{DateTime, Utc};\n"), 1);
+        assert_eq!(
+            count("#[derive(Serialize)]\nstruct S {\n    at: Timestamp,\n}\n"),
+            1
+        );
+        assert_eq!(
+            count(
+                "#[derive(Debug, Deserialize)]\npub struct S {\n    pub at: Option<Timestamp>,\n}\n"
+            ),
+            1
+        );
+        // Fine: adapted, or not serialized at all, or only prose.
+        assert_eq!(
+            count(
+                "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"crate::clock::serde_utc\")]\n    at: Timestamp,\n}\n"
+            ),
+            0
+        );
+        assert_eq!(
+            count("#[derive(Debug, Clone)]\nstruct S {\n    at: Timestamp,\n}\n"),
+            0
+        );
+        assert_eq!(count("// chrono::Utc was replaced\n"), 0);
+        // The adapter covers only its own field, not the next one.
+        assert_eq!(
+            count(
+                "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"crate::clock::serde_utc\")]\n    a: Timestamp,\n    b: Timestamp,\n}\n"
+            ),
+            1
+        );
+    }
+
     #[test]
     fn the_claude_crash_notifier_is_wired_and_reads_first_observations() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
