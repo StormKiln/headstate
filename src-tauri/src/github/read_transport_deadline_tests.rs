@@ -79,7 +79,11 @@ async fn actual_read_and_write_transports_keep_independent_header_constraints() 
                     response = response.insert_header(
                         "retry-after",
                         if retry == "date" {
-                            (crate::clock::now() + crate::clock::seconds(2)).to_rfc2822()
+                            jiff::fmt::rfc2822::DateTimePrinter::new()
+                                .timestamp_to_rfc9110_string(
+                                    &(crate::clock::now() + crate::clock::seconds(2)),
+                                )
+                                .unwrap()
                         } else {
                             retry.to_string()
                         },

@@ -78,6 +78,10 @@ octocrab = { version = "0.55", default-features = false, features = [
   "follow-redirect", "retry", "rustls", "timeout", "tracing",
   "default-client", "rustls-ring", "rustls-webpki-tokio", "jwt-aws-lc-rs",
 ] }
+# 0.41 is the smallest release on libsqlite3-sys >= 0.39, which RUSTSEC-2026-0459
+# needs; 0.40 pins ^0.38. Do not go back. `update_hook` and the other hooks
+# take `&mut Connection` from here on, so the enterprise harness registers its
+# counting hook where the store opens a connection (`store::open_db`).
 rusqlite = { version = "0.41", features = ["bundled"] }
 # ALREADY in the tree at this version, pulled in underneath the build
 # stack -- declaring it adds no new code to the supply chain.
@@ -112,7 +116,9 @@ tokio = { version = "1.53", features = ["full"] }
 thiserror = "2"
 # Every stored and wire instant goes through `clock.rs`, which writes the
 # exact bytes the previous time library did (SQLite compares them as text).
-# Already compiled at this version: octocrab 0.55 depends on it. The default
+# Already compiled at this version: octocrab 0.55 depends on it. (serde_with,
+# through tauri-utils, carries a second copy at 0.2, behind a feature this
+# crate does not use: two majors in the lock is expected, not something to unify.) The default
 # features carry the time-zone database the repository scheduler reads local
 # wall-clock time with.
 jiff = "1"
@@ -377,6 +383,7 @@ libc = "0.2"
 
 [dev-dependencies]
 # SQLite authorizer/commit fault injection for migration atomicity regressions.
+# Same pin as the dependency above (RUSTSEC-2026-0459).
 rusqlite = { version = "0.41", features = ["hooks"] }
 tokio = { version = "1.53", features = ["test-util"] }
 # Decodes the listener's gzip bodies in the loopback tests (#1478), which

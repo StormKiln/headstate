@@ -20,7 +20,9 @@ pub fn rfc3339_secs_z(t: Timestamp) -> String {
     let whole = Timestamp::from_nanosecond(n - n.rem_euclid(1_000_000_000)).unwrap_or(t);
     let mut out = String::with_capacity(20);
     // Printing into a String cannot fail.
-    let written = DateTimePrinter::new().precision(Some(0)).print_timestamp(&whole, &mut out);
+    let written = DateTimePrinter::new()
+        .precision(Some(0))
+        .print_timestamp(&whole, &mut out);
     debug_assert!(written.is_ok());
     out
 }
@@ -28,6 +30,21 @@ pub fn rfc3339_secs_z(t: Timestamp) -> String {
 /// Any RFC 3339 instant, in any offset. `None` for anything else.
 pub fn parse_instant(s: &str) -> Option<Timestamp> {
     static PARSER: DateTimeParser = DateTimeParser::new();
+    // More than nine fraction digits are cut to nine, as the previous library
+    // read them; jiff refuses them.
+    let cut;
+    let s = match s.find('.') {
+        Some(dot) => {
+            let digits = s[dot + 1..].bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 9 {
+                cut = format!("{}{}", &s[..dot + 10], &s[dot + 1 + digits..]);
+                cut.as_str()
+            } else {
+                s
+            }
+        }
+        None => s,
+    };
     PARSER.parse_timestamp(s).ok()
 }
 
@@ -76,6 +93,10 @@ mod tests {
         assert_eq!(parse_instant("2026-09-06t12:00:00z"), Some(t));
         assert_eq!(parse_instant("2026-09-06 12:00:00Z"), Some(t));
         assert_eq!(parse_instant("2026-09-06T12:00:00"), None);
+        assert_eq!(
+            parse_instant("2026-09-06T12:00:00.123456789123Z"),
+            Some(Timestamp::new(T, 123_456_789).unwrap())
+        );
         assert_eq!(parse_instant("yesterday"), None);
     }
 

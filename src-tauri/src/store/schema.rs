@@ -1531,7 +1531,10 @@ pub fn open_db(path: &Path) -> Result<Connection, StoreError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
-    let conn = Connection::open(path)?;
+    #[cfg_attr(not(feature = "enterprise-harness"), allow(unused_mut))]
+    let mut conn = Connection::open(path)?;
+    #[cfg(feature = "enterprise-harness")]
+    crate::enterprise_harness::resources::install_update_hook(&mut conn);
     // WAL lets a reader proceed while a writer holds the file. Keep an
     // explicit five-second contention budget (also rusqlite's current default).
     // Concurrent first opens can wait on the connection applying migrations;

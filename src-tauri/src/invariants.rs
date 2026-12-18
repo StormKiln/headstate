@@ -2866,51 +2866,132 @@ mod tests {
                 ));
             }
         }
-        // A `#[derive(.. Serialize|Deserialize ..)]` item, then its fields.
+        problems.extend(serialized_time_violations(&lines));
+        problems
+    }
+
+    /// The jiff types whose own serde writes a form SQLite cannot compare as
+    /// text (or a different one than stored rows hold).
+    const TIME_TYPES: [&str; 6] = [
+        "Timestamp",
+        "ZonedDateTime",
+        "DateTime",
+        "SignedDuration",
+        "Span",
+        "civil::Date",
+    ];
+
+    fn mentions_word(line: &str, word: &str) -> bool {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        line.match_indices(word).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            let after = line[at + word.len()..].chars().next();
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+    }
+
+    /// Every field of a `Serialize`/`Deserialize` struct or enum (named,
+    /// tuple or variant; any container: `Option`, `Vec`, maps, tuples) that
+    /// mentions a jiff time type must carry exactly the clock module's serde
+    /// adapter (`_opt` for an `Option`), or be skipped. Anything else
+    /// serializes through jiff's own form.
+    fn serialized_time_violations(lines: &[&str]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut attrs = String::new();
         let mut i = 0;
         while i < lines.len() {
-            let derives = lines[i].contains("derive(")
-                && (lines[i].contains("Serialize") || lines[i].contains("Deserialize"));
-            if !derives {
+            let t = lines[i].trim();
+            if t.starts_with("#[") {
+                // A whole attribute, which may span lines.
+                let mut depth = 0i32;
+                while i < lines.len() {
+                    attrs.push_str(lines[i].trim());
+                    attrs.push(' ');
+                    depth +=
+                        lines[i].matches('[').count() as i32 - lines[i].matches(']').count() as i32;
+                    i += 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if t.is_empty() || is_comment(lines[i]) {
                 i += 1;
                 continue;
             }
-            let mut j = i + 1;
-            while j < lines.len() && !lines[j].contains("struct ") {
-                if lines[j].contains("enum ") || lines[j].trim() == "}" {
+            let item =
+                (mentions_word(t, "struct") || mentions_word(t, "enum")) && !t.starts_with("let ");
+            let serialized = attrs.contains("derive(")
+                && (attrs.contains("Serialize") || attrs.contains("Deserialize"));
+            if !(item && serialized) {
+                attrs.clear();
+                i += 1;
+                continue;
+            }
+            // The item: to its closing brace, or to the `;` of a tuple struct.
+            let start = i;
+            let (mut depth, mut opened) = (0i32, false);
+            let mut end = i;
+            for (k, line) in lines.iter().enumerate().skip(i) {
+                if is_comment(line) {
+                    continue;
+                }
+                for c in line.chars() {
+                    match c {
+                        '{' | '(' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        '}' | ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                end = k;
+                if (opened && depth <= 0) || (!opened && line.contains(';')) {
                     break;
                 }
-                j += 1;
             }
-            if j < lines.len() && lines[j].contains("struct ") && lines[j].contains('{') {
-                let mut k = j + 1;
-                let mut serde_with = false;
-                while k < lines.len() && lines[k].trim() != "}" {
-                    let t = lines[k].trim();
-                    if t.starts_with("#[serde(") && t.contains("with =") {
-                        serde_with = true;
-                    }
-                    let is_field = !t.starts_with('#') && !t.starts_with("//") && t.contains(':');
-                    if is_field {
-                        let bare = t.contains(": Timestamp,")
-                            || t.contains(": Option<Timestamp>,")
-                            || t.contains(": jiff::Timestamp,")
-                            || t.contains(": Option<jiff::Timestamp>,");
-                        if bare && !serde_with {
-                            problems.push(format!(
-                                "line {}: a serialized `Timestamp` without \
-                                 `#[serde(with = \"crate::clock::serde_utc[_opt]\")]`",
-                                k + 1
-                            ));
-                        }
-                        serde_with = false;
-                    }
-                    k += 1;
+            let mut field_attrs = String::new();
+            for (k, raw) in lines.iter().enumerate().take(end + 1).skip(start) {
+                let line = raw.trim();
+                if line.starts_with("#[") {
+                    field_attrs.push_str(line);
+                    field_attrs.push(' ');
+                    continue;
                 }
-                i = k;
-            } else {
-                i = j.max(i + 1);
+                if line.is_empty() || is_comment(raw) {
+                    continue;
+                }
+                // The item's own line is inspected too: a tuple struct's
+                // fields are on it.
+                let code = if k == start {
+                    line.split_once(['{', '(']).map_or("", |(_, rest)| rest)
+                } else {
+                    line
+                };
+                if TIME_TYPES.iter().any(|ty| mentions_word(code, ty)) {
+                    let option = code.contains("Option<");
+                    let wanted = if option {
+                        "with = \"crate::clock::serde_utc_opt\""
+                    } else {
+                        "with = \"crate::clock::serde_utc\""
+                    };
+                    let skipped = ["(skip)", "(skip,", ", skip)", ", skip,"]
+                        .iter()
+                        .any(|s| field_attrs.contains(s));
+                    if !field_attrs.contains(wanted) && !skipped {
+                        problems.push(format!(
+                            "line {}: a serialized jiff time type without `#[serde({wanted})]` \
+                             (jiff's own serde writes a different form)",
+                            k + 1
+                        ));
+                    }
+                }
+                field_attrs.clear();
             }
+            attrs.clear();
+            i = end + 1;
         }
         problems
     }
@@ -2926,7 +3007,7 @@ mod tests {
         let mut problems = Vec::new();
         for dir in dirs {
             for file in rust_files(&dir) {
-                if file.ends_with("invariants.rs") {
+                if file == manifest.join("src/invariants.rs") {
                     continue;
                 }
                 let src = std::fs::read_to_string(&file)
@@ -2973,6 +3054,64 @@ mod tests {
             0
         );
         assert_eq!(count("// chrono::Utc was replaced\n"), 0);
+        // Every other shape a serialized time can take is flagged too.
+        let flagged = |body: &str| count(body) == 1;
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: Vec<Timestamp>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: HashMap<String, Timestamp>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: BTreeMap<Timestamp, u8>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: Option<Vec<Timestamp>>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: (String, Timestamp),\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Deserialize)]\nenum E {\n    A,\n    B { at: Timestamp },\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nenum E {\n    B(Timestamp),\n}\n"
+        ));
+        assert!(flagged("#[derive(Serialize)]\nstruct S(Timestamp);\n"));
+        assert!(flagged(
+            "#[derive(\n    Debug,\n    Serialize,\n)]\nstruct S {\n    at: Timestamp,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S\n{\n    at: Timestamp,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: ZonedDateTime,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: jiff::civil::Date,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    wait: SignedDuration,\n}\n"
+        ));
+        // A `with` that is not the clock module's is no cover, and neither is
+        // the plain adapter on an `Option` (it cannot read `null`).
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"other::ts\")]\n    at: Timestamp,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"crate::clock::serde_utc\")]\n    at: Option<Timestamp>,\n}\n"
+        ));
+        // Covered or not serialized: clean, in each shape.
+        for clean in [
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(default, with = \"crate::clock::serde_utc_opt\")]\n    at: Option<Timestamp>,\n}\n",
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(skip)]\n    at: Timestamp,\n}\n",
+            "#[derive(Serialize)]\nenum E {\n    B {\n        #[serde(with = \"crate::clock::serde_utc\")]\n        at: Timestamp,\n    },\n}\n",
+            "#[derive(Serialize)]\nstruct S {\n    // Timestamp is mentioned here only\n    n: u32,\n}\n",
+            "#[derive(Serialize)]\nstruct S {\n    name: String,\n    timestamps_seen: u32,\n}\n",
+            "#[derive(Debug)]\nstruct S {\n    at: Vec<Timestamp>,\n}\n",
+        ] {
+            assert_eq!(count(clean), 0, "{clean}");
+        }
         // The adapter covers only its own field, not the next one.
         assert_eq!(
             count(

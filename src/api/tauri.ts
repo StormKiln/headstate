@@ -2157,6 +2157,9 @@ export interface RepoUpdateScheduleStatus {
     | ({ state: "ran" } & RepoUpdateLastRun);
   nextDueMs: number | null;
   running: boolean;
+  /// This computer's time zone could not be determined, so a daily time is
+  /// read as UTC.
+  zoneUnknown: boolean;
 }
 
 export const getRepoUpdateSchedule = () =>

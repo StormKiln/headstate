@@ -23,6 +23,7 @@ const status = (over: Partial<RepoUpdateScheduleStatus> = {}): RepoUpdateSchedul
   last: { state: "notYetRun" },
   nextDueMs: NOW + HOUR,
   running: false,
+  zoneUnknown: false,
   ...over,
 });
 
@@ -74,6 +75,16 @@ describe("the bounds the inputs advertise", () => {
 });
 
 describe("describeNext", () => {
+  it("qualifies a daily time when the zone is unknown, and only then", () => {
+    const daily = { kind: "daily", at: "09:00" } as const;
+    expect(describeNext(status({ schedule: daily, zoneUnknown: true }), NOW)).toMatch(
+      /time zone is unknown: the daily time is read as UTC/,
+    );
+    expect(describeNext(status({ schedule: daily }), NOW)).not.toMatch(/unknown/);
+    // An interval does not depend on the zone.
+    expect(describeNext(status({ zoneUnknown: true }), NOW)).not.toMatch(/unknown/);
+  });
+
   it("does not say due now while a run is going; it says what it is waiting for", () => {
     expect(describeNext(status({ nextDueMs: NOW - 1_000, running: true }), NOW)).toBe(
       "Next: after the current run",

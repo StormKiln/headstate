@@ -1030,7 +1030,7 @@ export const wireGraph: WireGraph = {
   {"t":"union","of":[808,809,810],"tag":"kind","cases":[["unknown",808],["none",809],["stacked",810]]},
   {"t":"union","of":[4,842]},
   {"t":"object","props":[["value",840,false],["age_ms",37,false]]},
-  {"t":"object","props":[["schedule",844,false],["sinceMs",37,false],["last",853,false],["nextDueMs",92,false],["running",41,false]]},
+  {"t":"object","props":[["schedule",844,false],["sinceMs",37,false],["last",853,false],["nextDueMs",92,false],["running",41,false],["zoneUnknown",41,false]]},
   {"t":"union","of":[845,847,849,851],"tag":"kind","cases":[["off",845],["minutes",847],["hours",849],["daily",851]]},
   {"t":"object","props":[["kind",846,false]]},
   {"t":"literal","v":"off"},

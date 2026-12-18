@@ -25,6 +25,7 @@ const off = (): RepoUpdateScheduleStatus => ({
   last: { state: "notYetRun" },
   nextDueMs: null,
   running: false,
+  zoneUnknown: false,
 });
 
 const report = (): UpdateAllReport => ({

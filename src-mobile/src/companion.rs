@@ -525,7 +525,12 @@ impl Companion {
             let cmd = command.to_string();
             let args_for_sig = args.clone();
             let signed = tauri::async_runtime::spawn_blocking(move || {
-                stepup::sign_request(keys.as_ref(), &cmd, &args_for_sig, crate::clock::now().as_second())
+                stepup::sign_request(
+                    keys.as_ref(),
+                    &cmd,
+                    &args_for_sig,
+                    crate::clock::now().as_second(),
+                )
             })
             .await
             .map_err(|e| format!("the confirmation could not run: {e}"))?;

@@ -316,7 +316,11 @@ fn validity_window(today: jiff::civil::Date) -> ((i32, u8, u8), (i32, u8, u8)) {
     };
     (
         (i32::from(from.year()), from.month() as u8, from.day() as u8),
-        (i32::from(today.year()) + VALIDITY_YEARS, today.month() as u8, to_day),
+        (
+            i32::from(today.year()) + VALIDITY_YEARS,
+            today.month() as u8,
+            to_day,
+        ),
     )
 }
 

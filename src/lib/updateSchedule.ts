@@ -48,7 +48,15 @@ export function describeLast(status: RepoUpdateScheduleStatus, now: number): str
 /// the past is waiting for a busy slot or the next re-check: due now.
 export function describeNext(status: RepoUpdateScheduleStatus, now: number): string | null {
   if (status.schedule.kind === "off" || status.nextDueMs === null) return null;
-  if (status.nextDueMs > now) return `Next: ${when(status.nextDueMs, now)}`;
+  if (status.nextDueMs > now) {
+    // A daily time is a wall-clock time; with no known zone it is UTC, and
+    // the displayed local time would otherwise look like a wrong hour.
+    const note =
+      status.zoneUnknown && status.schedule.kind === "daily"
+        ? " (this computer's time zone is unknown: the daily time is read as UTC)"
+        : "";
+    return `Next: ${when(status.nextDueMs, now)}${note}`;
+  }
   // Due, and the run that would satisfy it is going: not "due now", which
   // would read as stuck for the whole of a long run.
   return status.running ? "Next: after the current run" : "Next: due now";
