@@ -23,6 +23,8 @@ function label(task: string): string {
       return "Live Claude Code session activity";
     case "jira-refresh":
       return "Jira status refresh";
+    case "repo-update-schedule":
+      return "Scheduled repository updates";
     default:
       // Not "Unknown task": a loop added later with no case here should
       // still be reportable, and its key is more useful than a shrug.
@@ -48,6 +50,8 @@ function consequence(task: string): string {
       return "Running sessions may be slow to show new activity.";
     case "jira-refresh":
       return "Jira statuses may be out of date.";
+    case "repo-update-schedule":
+      return "Default branches may be behind their remotes.";
     default:
       return "Data it maintains may be out of date.";
   }
@@ -65,7 +69,7 @@ function ago(ms: number, now: number): string {
 /// Loops whose parking means a switch the user turned off, so "off" is
 /// worth saying. Others park while their source is not set up at all,
 /// which a line on this page for every user would only repeat.
-const SWITCHED = new Set(["jira-refresh"]);
+const SWITCHED = new Set(["jira-refresh", "repo-update-schedule"]);
 
 /// Background loops that are deliberately not running right now (#2036):
 /// waiting out a rate limit, or switched off. Neither is a failure, and
@@ -78,7 +82,8 @@ export function BackgroundTaskStates({ tasks }: { tasks: TaskHealth[] | undefine
       return [{ task: t.task, text: `${label(t.task)} is retrying: it was asked to wait, and will try again at ${at}.` }];
     }
     if (t.parked === true && SWITCHED.has(t.task)) {
-      return [{ task: t.task, text: `${label(t.task)} is off: it is switched off in Settings.` }];
+      const where = t.task === "repo-update-schedule" ? "on the Repositories page" : "in Settings";
+      return [{ task: t.task, text: `${label(t.task)} is off: it is switched off ${where}.` }];
     }
     return [];
   });

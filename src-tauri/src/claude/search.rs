@@ -189,6 +189,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::clock::ClockExt;
 use crate::remote::privacy::Matching;
 
 /// How much of one session's transcript is indexed.
@@ -589,7 +590,7 @@ pub(crate) fn index_pass_controlled(
         out.population.status = reason;
     }
     super::transcript::persist_progress(conn, "index", generation, &out.population)?;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
 
     // The corpus size this pass observed, recorded FIRST and
     // unconditionally. It is the denominator every coverage sentence
@@ -1163,7 +1164,7 @@ mod tests {
     // stepped and returned, so a deferred transaction has acquired its snapshot.
     // An authorizer on the first SELECT would only test BEGIN, not a snapshot.
     fn writer_after_first_read(
-        reader: &Connection,
+        reader: &mut Connection,
         writer: impl FnOnce() + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -1216,7 +1217,7 @@ mod tests {
             if mode == "caller" {
                 reader.execute_batch("BEGIN").unwrap();
             }
-            let writer = writer_after_first_read(&reader, move || {
+            let writer = writer_after_first_read(&mut reader, move || {
                 let mut writer = Connection::open(path).unwrap();
                 write_session(corpus.path(), "project", "new", "needle newversion");
                 index_pass(&mut writer, &crate::claude::corpus(corpus.path())).unwrap();

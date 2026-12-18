@@ -4,6 +4,8 @@
 //! worktree classification use this accumulator and its rate-limit reserve.
 //! Concurrent responses retain the lowest remaining balance and latest reset.
 
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -556,7 +558,7 @@ impl Budget {
             note_remaining(remaining);
         }
         if let Some(reset) = rl["resetAt"].as_str() {
-            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(reset) {
+            if let Ok(t) = crate::clock::parse_rfc3339(reset) {
                 let secs = t.timestamp().max(0) as u64;
                 self.reset_at.fetch_max(secs, Ordering::Relaxed);
             }
@@ -588,10 +590,10 @@ impl Budget {
     }
 
     /// When the hourly window rolls over, if a response said.
-    pub fn reset_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn reset_at(&self) -> Option<Timestamp> {
         match self.reset_at.load(Ordering::Relaxed) {
             0 => None,
-            secs => chrono::DateTime::from_timestamp(secs as i64, 0),
+            secs => crate::clock::from_secs(secs as i64),
         }
     }
 
@@ -728,7 +730,8 @@ pub struct Spend {
     /// The lowest remaining budget GitHub reported. `None` means nothing
     /// reported one, which is not the same as zero.
     pub remaining: Option<u64>,
-    pub reset_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "crate::clock::serde_utc_opt")]
+    pub reset_at: Option<Timestamp>,
 }
 
 impl Spend {
@@ -764,6 +767,27 @@ impl Spend {
 /// reason.
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The JSON the previous time library wrote for a spend's reset time,
+    /// which the frontend and stored copies read back.
+    #[test]
+    fn a_spends_reset_time_keeps_its_json_form() {
+        let spend = Spend {
+            points: 1,
+            requests: 1,
+            unmetered: 0,
+            remaining: Some(4999),
+            reset_at: crate::clock::from_millis(1_788_696_000_120),
+        };
+        let json = serde_json::to_value(&spend).unwrap();
+        assert_eq!(json["resetAt"], "2026-09-06T12:00:00.120Z");
+        let back: Spend = serde_json::from_value(json).unwrap();
+        assert_eq!(back.reset_at, spend.reset_at);
+        let none: Spend =
+            serde_json::from_str(r#"{"points":0,"requests":0,"unmetered":0,"remaining":null}"#)
+                .unwrap();
+        assert_eq!(none.reset_at, None);
+    }
+
     use super::*;
     use serde_json::json;
 

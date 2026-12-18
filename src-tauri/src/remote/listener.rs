@@ -140,6 +140,7 @@
 //! does that, because tower-http leaves a response that already names an
 //! encoding untouched.
 
+use crate::clock::ClockExt;
 use crate::remote::events::{self, Hub};
 use crate::remote::identity::{fingerprint_of, Identity};
 use crate::remote::pairing::{self, PairRequest, PairingState, PeerCert};
@@ -629,7 +630,7 @@ async fn call(
         let header = headers
             .get(stepup::HEADER)
             .map(|v| v.to_str().unwrap_or(""));
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now().timestamp();
         if let Err(e) = stepup::verify(&device, &command, &args, header, now, &st.nonces) {
             log::warn!(
                 "remote: refused a destructive {command} from {}: {e}",

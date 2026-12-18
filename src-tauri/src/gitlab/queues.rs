@@ -1,5 +1,7 @@
 //! Bounded GitLab merge-request lists. `glab` owns credentials; neither
 //! the credential nor raw CLI diagnostics leave this module.
+
+use crate::clock::ClockExt;
 mod scan;
 pub mod search;
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
     identity::{PrIdentity, Provider, Source},
     store::{source_cache::Coverage, CachedList},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path, time::Duration};
@@ -49,8 +51,10 @@ pub struct MergeRequest {
     pub head_ref: String,
     pub head_oid: Option<String>,
     pub base_ref: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub updated_at: Timestamp,
     pub labels: Vec<Label>,
     pub reviewers: Vec<String>,
     pub assignees: Vec<String>,
@@ -241,7 +245,7 @@ pub async fn fetch<F: std::future::Future<Output = bool>>(
                     loaded,
                     &previous,
                     deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    Utc::now().timestamp(),
+                    crate::clock::now().timestamp(),
                 )
                 .await?;
                 result.session = Some(context.token());
@@ -679,10 +683,8 @@ fn names(v: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-fn timestamp(v: &Value) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(v.as_str()?)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn timestamp(v: &Value) -> Option<Timestamp> {
+    crate::clock::parse_rfc3339(v.as_str()?).ok()
 }
 
 #[cfg(test)]
@@ -728,7 +730,7 @@ mod tests {
         old.observation.as_mut().unwrap().confirmed_review = Some(ConfirmedReview {
             head_oid: "head-a".into(),
             review: crate::github::model::ReviewState::Approved,
-            confirmed_at: chrono::Utc::now(),
+            confirmed_at: crate::clock::now(),
             receipt: None,
             unresolved: false,
             confirmed_by_read: false,
@@ -741,14 +743,14 @@ mod tests {
                 unread.as_object_mut().unwrap().remove("sha");
             }
             let mapped = map_row(&unread, &source).unwrap();
-            let fresh = reconcile(vec![], vec![mapped.clone()], false, chrono::Utc::now());
+            let fresh = reconcile(vec![], vec![mapped.clone()], false, crate::clock::now());
             assert!(fresh[0]
                 .observation
                 .as_ref()
                 .unwrap()
                 .unknown_fields
                 .contains(&ReadinessField::Head));
-            let retained = reconcile(vec![old.clone()], vec![mapped], false, chrono::Utc::now());
+            let retained = reconcile(vec![old.clone()], vec![mapped], false, crate::clock::now());
             assert_eq!(retained[0].head_oid.as_deref(), Some("head-a"));
             assert_eq!(
                 retained[0].observation.as_ref().unwrap().state,
@@ -757,7 +759,7 @@ mod tests {
             assert_eq!(retained[0].needs_my_review, Some(false));
             let mut lagging = map_row(&raw, &source).unwrap();
             lagging.needs_my_review = Some(true);
-            let same = reconcile(retained, vec![lagging.clone()], true, chrono::Utc::now());
+            let same = reconcile(retained, vec![lagging.clone()], true, crate::clock::now());
             assert!(same[0]
                 .observation
                 .as_ref()
@@ -766,7 +768,7 @@ mod tests {
                 .is_some());
             assert_eq!(same[0].needs_my_review, Some(false));
             lagging.head_oid = Some("head-b".into());
-            let changed = reconcile(same, vec![lagging], true, chrono::Utc::now());
+            let changed = reconcile(same, vec![lagging], true, crate::clock::now());
             assert!(changed[0]
                 .observation
                 .as_ref()

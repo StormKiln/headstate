@@ -37,6 +37,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::StoreError;
+use crate::clock::SpanExt;
+use jiff::Timestamp;
 
 /// Which scan a row holds.
 ///
@@ -131,7 +133,7 @@ pub fn load(
     kind: ScanKind,
     root: &str,
 ) -> Result<Option<CachedScan>, StoreError> {
-    load_at(conn, kind, root, chrono::Utc::now())
+    load_at(conn, kind, root, crate::clock::now())
 }
 
 /// [`load`] with an injected clock, so the age arithmetic is testable
@@ -140,7 +142,7 @@ pub fn load_at(
     conn: &Connection,
     kind: ScanKind,
     root: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> Result<Option<CachedScan>, StoreError> {
     let row: Option<(String, String)> = conn
         .query_row(
@@ -177,11 +179,11 @@ pub fn load_at(
 /// refusing costs one slow view; here, refusing costs the blank page the
 /// cache exists to remove, so the honest fallback is to show it with the
 /// worst plausible age.
-fn age_secs(fetched_at: &str, now: chrono::DateTime<chrono::Utc>) -> i64 {
-    let Ok(naive) = chrono::NaiveDateTime::parse_from_str(fetched_at, "%Y-%m-%d %H:%M:%S") else {
+fn age_secs(fetched_at: &str, now: Timestamp) -> i64 {
+    let Some(at) = crate::clock::parse_sqlite_utc(fetched_at) else {
         return MAX_SCAN_AGE_SECS + 1;
     };
-    let age = now.signed_duration_since(naive.and_utc()).num_seconds();
+    let age = now.duration_since(at).num_seconds();
     // A NEGATIVE age -- a row written in the future -- is clamped to 0
     // rather than treated as an error. Clocks move backwards (NTP
     // corrections, a VM resuming), and "scanned in -3 hours" is not a
@@ -212,7 +214,7 @@ pub fn retain_only(conn: &Connection, keep: &str, worktrees: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use crate::clock::ClockExt;
 
     fn conn() -> Connection {
         let c = Connection::open_in_memory().unwrap();
@@ -222,8 +224,10 @@ mod tests {
 
     /// Backdate a row, so the age arithmetic can be tested without
     /// waiting six hours. Writes the same format `datetime('now')` does.
-    fn backdate(c: &Connection, kind: ScanKind, root: &str, ago: Duration) {
-        let when = (Utc::now() - ago).format("%Y-%m-%d %H:%M:%S").to_string();
+    fn backdate(c: &Connection, kind: ScanKind, root: &str, ago: jiff::SignedDuration) {
+        let when = (crate::clock::now() - ago)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
         c.execute(
             "UPDATE scan_cache SET fetched_at = ?1 WHERE kind = ?2 AND root = ?3",
             rusqlite::params![when, kind.id(), root],
@@ -326,7 +330,7 @@ mod tests {
         // changes is that the caller is told.
         let c = conn();
         save(&c, ScanKind::Artifacts, "/code", "old").unwrap();
-        backdate(&c, ScanKind::Artifacts, "/code", Duration::hours(9));
+        backdate(&c, ScanKind::Artifacts, "/code", crate::clock::hours(9));
 
         let got = load(&c, ScanKind::Artifacts, "/code").unwrap().unwrap();
         assert_eq!(got.payload, "old", "a stale scan must still be returned");
@@ -338,7 +342,7 @@ mod tests {
     fn a_scan_just_inside_the_window_is_not_stale() {
         let c = conn();
         save(&c, ScanKind::Venvs, "/code", "x").unwrap();
-        backdate(&c, ScanKind::Venvs, "/code", Duration::hours(5));
+        backdate(&c, ScanKind::Venvs, "/code", crate::clock::hours(5));
         assert!(!load(&c, ScanKind::Venvs, "/code").unwrap().unwrap().stale);
     }
 
@@ -349,7 +353,7 @@ mod tests {
         // of a user.
         let c = conn();
         save(&c, ScanKind::Worktrees, "/code", "x").unwrap();
-        backdate(&c, ScanKind::Worktrees, "/code", -Duration::hours(4));
+        backdate(&c, ScanKind::Worktrees, "/code", -crate::clock::hours(4));
         let got = load(&c, ScanKind::Worktrees, "/code").unwrap().unwrap();
         assert_eq!(got.age_secs, 0);
         assert!(!got.stale);
@@ -415,7 +419,7 @@ mod tests {
         // returning something small because the row was just written.
         let c = conn();
         save(&c, ScanKind::Venvs, "/code", "x").unwrap();
-        let later = Utc::now() + Duration::hours(10);
+        let later = crate::clock::now() + crate::clock::hours(10);
         let got = load_at(&c, ScanKind::Venvs, "/code", later)
             .unwrap()
             .unwrap();

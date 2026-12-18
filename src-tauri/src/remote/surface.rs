@@ -232,6 +232,7 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("preview_cleanup", Class::Read),
     ("cleanup_log", Class::Read),
     ("get_cleanup_prefs", Class::Read),
+    ("get_repo_update_schedule", Class::Read),
     ("assessed_worktrees", Class::Read),
     // Reads the desktop's disk to summarise a worktree; no side
     // effects, and the phone needs it to decide what to clean up.
@@ -643,6 +644,7 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("mark_assessed", Class::Write),
     ("clear_assessed", Class::Write),
     ("set_cleanup_prefs", Class::Write),
+    ("set_repo_update_schedule", Class::Write),
     ("set_poll_interval", Class::Write),
     // `open_update_pr` was a `Write` row here and is gone (#964), with
     // its `#[tauri::command]` wrapper and its `lib.rs` registration. #626
@@ -1242,6 +1244,7 @@ async fn call(
         "preview_cleanup" => res(commands::preview_cleanup(app.clone()).await),
         "cleanup_log" => res(commands::cleanup_log(app.clone()).await),
         "get_cleanup_prefs" => ok(commands::get_cleanup_prefs(app.clone()).await),
+        "get_repo_update_schedule" => res(commands::get_repo_update_schedule(app.clone()).await),
         // `async` since #1090: it ran `git rev-parse HEAD` once per
         // assessed worktree inline on this listener's worker.
         "assessed_worktrees" => ok(commands::assessed_worktrees(app.clone()).await),
@@ -1490,6 +1493,9 @@ async fn call(
             res(commands::clear_assessed(app.clone(), a.get("worktreePath")?).await)
         }
         "set_cleanup_prefs" => res(commands::set_cleanup_prefs(app.clone(), a.get("prefs")?).await),
+        "set_repo_update_schedule" => {
+            res(commands::set_repo_update_schedule(app.clone(), a.get("schedule")?).await)
+        }
         "set_ui_prefs" => res(commands::set_ui_prefs(app.clone(), a.get("prefs")?, None)
             .await
             .map(|_| ())),

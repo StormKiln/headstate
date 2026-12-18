@@ -2121,6 +2121,64 @@ export type UpdateAllState =
 
 export const updateAllState = () => call<UpdateAllState | null>("update_all_state");
 
+/// How often Update All runs by itself (#2108). Mirrors
+/// `repos::schedule::Schedule`; `daily.at` is `HH:MM` in the desktop's
+/// local time.
+export type RepoUpdateSchedule =
+  | { kind: "off" }
+  | { kind: "minutes"; every: number }
+  | { kind: "hours"; every: number }
+  | { kind: "daily"; at: string };
+
+/// How a scheduled run ended. A `failed` run keeps the partial report the
+/// desktop recorded, when it has one.
+export type RepoUpdateLastOutcome =
+  | { state: "done"; report: UpdateAllReport }
+  | { state: "failed"; reason: string; report: UpdateAllReport | null };
+
+export interface RepoUpdateLastRun {
+  startedMs: number;
+  finishedMs: number;
+  outcome: RepoUpdateLastOutcome;
+  /// Scheduled runs in a row, this one included, that reached no remote; 0
+  /// for a run that reached one. Drives the retry backoff. A failed run
+  /// stored before the count existed reads 0 here; the scheduler counts it
+  /// as 1.
+  consecutiveFailed: number;
+}
+
+/// The scheduled Update All, as the desktop reports it.
+///
+/// `last` keeps four states apart: never run (`notYetRun`, which is not
+/// "updated 0"), a record that could not be read (`unreadable`), a stored
+/// run (`ran`), and a newer run the desktop made but could not store
+/// (`unrecorded`, with why). `nextDueMs` is null only when the schedule is
+/// off; in the past it means due now. `nextIsRetry` marks it as an early
+/// retry after runs that reached no remote, not the ordinary next run.
+/// `running` is any Update All run, scheduled or not.
+export interface RepoUpdateScheduleStatus {
+  schedule: RepoUpdateSchedule;
+  sinceMs: number;
+  last:
+    | { state: "notYetRun" }
+    | { state: "unreadable"; reason: string }
+    | ({ state: "ran" } & RepoUpdateLastRun)
+    | { state: "unrecorded"; run: RepoUpdateLastRun; reason: string };
+  nextDueMs: number | null;
+  nextIsRetry: boolean;
+  running: boolean;
+  /// This computer's time zone could not be determined, so a daily time is
+  /// read as UTC.
+  zoneUnknown: boolean;
+}
+
+export const getRepoUpdateSchedule = () =>
+  call<RepoUpdateScheduleStatus>("get_repo_update_schedule");
+
+/// Rejects with the desktop's own message when the value is out of range.
+export const setRepoUpdateSchedule = (schedule: RepoUpdateSchedule) =>
+  call<RepoUpdateScheduleStatus>("set_repo_update_schedule", { schedule });
+
 // ---------------------------------------------------------------------
 // Phone pairing (mobile companion). Rust side: src-tauri/src/remote/pairing.rs
 // Callers: the pairing hooks in hooks.ts, behind Settings > Phone.

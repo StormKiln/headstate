@@ -1,7 +1,8 @@
 //! Oversized search traversal. Network admission and publication remain in scan.rs.
 use super::*;
+use crate::clock::ClockExt;
 use crate::queue_scan::{BlockReason, GithubPartition, Leaf, PartitionPhase, Window};
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 
 pub(super) fn request(state: &mut State, list: CachedList) -> (String, u64, Option<String>) {
     let p = state.github_partition.as_mut().unwrap();
@@ -14,11 +15,7 @@ pub(super) fn request(state: &mut State, list: CachedList) -> (String, u64, Opti
             let leaf = p
                 .active
                 .get_or_insert_with(|| Leaf::new(p.pending.pop_front().unwrap()));
-            let stamp = |t| {
-                DateTime::from_timestamp(t, 0)
-                    .unwrap()
-                    .to_rfc3339_opts(SecondsFormat::Secs, true)
-            };
+            let stamp = |t| crate::clock::from_secs(t).unwrap().to_rfc3339_secs_z();
             (
                 format!(
                     "{base} created:{}..{}",
@@ -112,7 +109,7 @@ pub(super) fn accept(state: &mut State, raw: &Value, prs: &mut Vec<PullRequest>,
             state.observe_count(total);
             let timestamp = page["nodes"][0]["createdAt"]
                 .as_str()
-                .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+                .and_then(|s| s.parse::<Timestamp>().ok());
             if valid
                 && total == Some(0)
                 && rows.is_empty()
@@ -130,9 +127,7 @@ pub(super) fn accept(state: &mut State, raw: &Value, prs: &mut Vec<PullRequest>,
                     p.phase = PartitionPhase::UpperBound;
                 } else {
                     let hi = t.timestamp() + i64::from(t.timestamp_subsec_nanos() != 0);
-                    if p.lower.is_some_and(|lo| lo <= hi)
-                        && DateTime::from_timestamp(hi, 0).is_some()
-                    {
+                    if p.lower.is_some_and(|lo| lo <= hi) && crate::clock::from_secs(hi).is_some() {
                         p.upper = Some(hi);
                         p.pending.push_back(Window {
                             lo: p.lower.unwrap(),

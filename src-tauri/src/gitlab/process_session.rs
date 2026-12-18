@@ -1,4 +1,6 @@
 //! One retained owner per executable/host, with explicit per-operation context.
+
+use crate::clock::ClockExt;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -327,7 +329,7 @@ impl Permit {
                     reset.map(|epoch| {
                         Duration::from_secs(
                             epoch
-                                .saturating_sub(chrono::Utc::now().timestamp().max(0) as u64)
+                                .saturating_sub(crate::clock::now().timestamp().max(0) as u64)
                                 .max(1),
                         )
                     })
@@ -410,6 +412,7 @@ impl Drop for Permit {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+    use crate::clock::ClockExt;
     #[tokio::test(start_paused = true)]
     async fn cancelled_identity_waiter_restores_background_admission() {
         let dir = tempfile::tempdir().unwrap();
@@ -452,7 +455,7 @@ mod snapshot_tests {
             Instant::now() + Duration::from_secs(5),
         );
         let permit = context.admit(false).await.unwrap();
-        let reset = chrono::Utc::now().timestamp() as u64 + 3600;
+        let reset = crate::clock::now().timestamp() as u64 + 3600;
         permit.observe(200, Some(100), Some(reset), None);
         permit.observe(200, Some(0), Some(reset - 60), None);
         drop(permit);
@@ -469,7 +472,7 @@ mod snapshot_tests {
             Instant::now() + Duration::from_secs(5),
         );
         let permit = context.admit(false).await.unwrap();
-        let reset = chrono::Utc::now().timestamp() as u64 + 3600;
+        let reset = crate::clock::now().timestamp() as u64 + 3600;
         permit.observe(200, Some(100), Some(reset), None);
         permit.observe(
             429,

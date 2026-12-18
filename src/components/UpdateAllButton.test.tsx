@@ -14,6 +14,9 @@ vi.mock("@/api/hooks", () => ({
   useCancelUpdateAll,
   useUpdateAllProgress,
   useUpdateAllState,
+  // The schedule control the button hosts has its own test; here it has
+  // not heard from the desktop, so it draws nothing.
+  useRepoUpdateSchedule: () => ({ data: undefined, error: null, set: vi.fn() }),
 }));
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: { error: toastError } }));

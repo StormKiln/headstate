@@ -11,6 +11,7 @@
 //! bounded number of buckets and the caller cannot ask for more.
 
 use super::schema::StoreError;
+use crate::clock::ClockExt;
 use crate::health::Sample;
 use rusqlite::{params, Connection};
 
@@ -63,7 +64,7 @@ pub fn record(conn: &Connection, s: &Sample) -> Result<(), StoreError> {
     // Compared as strings, which is sound because every timestamp here
     // is RFC 3339 in UTC: that format sorts lexicographically in time
     // order, and mixing offsets would break far more than this query.
-    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(RETENTION_HOURS)).to_rfc3339();
+    let cutoff = (crate::clock::now() - crate::clock::hours(RETENTION_HOURS)).to_rfc3339();
     conn.execute(
         "DELETE FROM health_samples WHERE sampled_at < ?1",
         params![cutoff],
@@ -108,6 +109,7 @@ pub fn history(conn: &Connection) -> Result<Vec<Sample>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::health::{Memory, Sample};
 
     fn conn() -> Connection {
@@ -144,7 +146,7 @@ mod tests {
         // Dated NOW, not a fixed date: `record` trims anything outside
         // the retention window, so a hardcoded timestamp deletes itself
         // the moment it falls out of the last 24 hours.
-        record(&c, &sample(&chrono::Utc::now().to_rfc3339())).unwrap();
+        record(&c, &sample(&crate::clock::now().to_rfc3339())).unwrap();
         let got = history(&c).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].cpu_percent, Some(12.5));
@@ -162,7 +164,7 @@ mod tests {
     #[test]
     fn a_gpu_round_trips_with_its_absent_fields_still_absent() {
         let c = conn();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::clock::now().to_rfc3339();
         let mut s = sample(&now);
         s.gpus = vec![crate::health::Gpu {
             name: "Apple M2 Max".into(),
@@ -205,7 +207,7 @@ mod tests {
     #[test]
     fn charge_and_capacity_round_trip_without_being_confused() {
         let c = conn();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::clock::now().to_rfc3339();
         let mut s = sample(&now);
         s.battery = Some(crate::health::Battery {
             percent: 62.0,
@@ -256,7 +258,7 @@ mod tests {
     #[test]
     fn an_unreported_capacity_stays_absent() {
         let c = conn();
-        let mut s = sample(&chrono::Utc::now().to_rfc3339());
+        let mut s = sample(&crate::clock::now().to_rfc3339());
         s.battery = Some(crate::health::Battery {
             percent: 91.0,
             on_ac: false,
@@ -284,7 +286,7 @@ mod tests {
     #[test]
     fn per_interface_counters_round_trip() {
         let c = conn();
-        let mut s = sample(&chrono::Utc::now().to_rfc3339());
+        let mut s = sample(&crate::clock::now().to_rfc3339());
         s.networks = vec![
             crate::health::Interface {
                 name: "en0".into(),
@@ -312,8 +314,8 @@ mod tests {
     #[test]
     fn samples_older_than_a_day_are_dropped() {
         let c = conn();
-        let old = (chrono::Utc::now() - chrono::Duration::hours(RETENTION_HOURS + 1)).to_rfc3339();
-        let now = chrono::Utc::now().to_rfc3339();
+        let old = (crate::clock::now() - crate::clock::hours(RETENTION_HOURS + 1)).to_rfc3339();
+        let now = crate::clock::now().to_rfc3339();
         record(&c, &sample(&old)).unwrap();
         record(&c, &sample(&now)).unwrap();
         let got = history(&c).unwrap();
@@ -329,9 +331,9 @@ mod tests {
     #[test]
     fn the_history_is_bounded_and_stays_in_order() {
         let c = conn();
-        let base = chrono::Utc::now() - chrono::Duration::hours(20);
+        let base = crate::clock::now() - crate::clock::hours(20);
         for i in 0..1440 {
-            let at = (base + chrono::Duration::minutes(i)).to_rfc3339();
+            let at = (base + crate::clock::minutes(i)).to_rfc3339();
             record(&c, &sample(&at)).unwrap();
         }
         let got = history(&c).unwrap();
@@ -352,11 +354,11 @@ mod tests {
         let c = conn();
         for total in [0, 1, 119, 120, 121, 239, 240, 1439, 1440, 5000] {
             c.execute("DELETE FROM health_samples", []).unwrap();
-            let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+            let base = crate::clock::parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
             let mut expected = Vec::new();
             for i in 0..total {
                 // Actual gaps survive sampling; no interpolated timestamps.
-                let at = (base + chrono::Duration::seconds(i * 17)).to_rfc3339();
+                let at = (base + crate::clock::seconds(i * 17)).to_rfc3339();
                 let mut value = sample(&at);
                 value.cpu_percent = None;
                 c.execute(
@@ -386,13 +388,9 @@ mod tests {
     #[test]
     fn a_short_history_is_returned_whole() {
         let c = conn();
-        let base = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let base = crate::clock::now() - crate::clock::minutes(5);
         for i in 0..5 {
-            record(
-                &c,
-                &sample(&(base + chrono::Duration::minutes(i)).to_rfc3339()),
-            )
-            .unwrap();
+            record(&c, &sample(&(base + crate::clock::minutes(i)).to_rfc3339())).unwrap();
         }
         assert_eq!(history(&c).unwrap().len(), 5);
     }

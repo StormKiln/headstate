@@ -15,6 +15,7 @@
 
 use super::keys::{keys_for_pr, keys_in, FoundIn};
 use super::model::{CheckedPr, JiraLink, LinkTarget, PrRole};
+use crate::clock::ClockExt;
 use crate::identity::{Provider, Source};
 use crate::store::source_cache::{load_source_snapshot, SnapshotData};
 use crate::store::{settings, CachedList, StoreError};
@@ -114,7 +115,7 @@ pub fn refresh_prs(conn: &mut Connection) -> Result<bool, StoreError> {
         .prepare("SELECT provider, host, id FROM snapshot")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let tx = conn.transaction()?;
     for (provider, host, id) in lists {
         let Ok(provider) = serde_json::from_value::<Provider>(provider.into()) else {
@@ -238,7 +239,7 @@ pub fn note_worktrees(
     conn: &mut Connection,
     repos: &[(String, Vec<(String, String)>)],
 ) -> Result<(), StoreError> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let tx = conn.transaction()?;
     for (repo, worktrees) in repos {
         tx.execute(
@@ -271,7 +272,7 @@ pub fn note_branches(
     repo_path: &str,
     branches: &[String],
 ) -> Result<(), StoreError> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let tx = conn.transaction()?;
     tx.execute(
         "DELETE FROM jira_link WHERE kind = 'branch'
@@ -369,7 +370,6 @@ mod tests {
     use super::*;
     use crate::github::model::{CiState, MergeState, MergeStateStatus, PullRequest, ReviewState};
     use crate::store::source_cache::{save_owned_source_snapshot, Coverage};
-    use chrono::Utc;
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -393,9 +393,9 @@ mod tests {
             base_ref: "main".into(),
             author: "octocat".into(),
             is_draft: false,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             ready_at: None,
-            updated_at: Utc::now(),
+            updated_at: crate::clock::now(),
             ci: CiState::Success,
             merge: MergeState::Mergeable,
             merge_status: MergeStateStatus::Clean,

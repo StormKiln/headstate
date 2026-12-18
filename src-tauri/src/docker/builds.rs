@@ -6,6 +6,7 @@
 
 use super::cli::docker;
 use super::origin::parse_build_inspect;
+use crate::clock::SpanExt;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -113,7 +114,7 @@ pub fn parse_history(out: &str) -> Vec<Build> {
 }
 
 fn duration_between(start: &str, end: &str) -> f64 {
-    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let parse = |s: &str| crate::clock::parse_rfc3339(s).ok();
     match (parse(start), parse(end)) {
         (Some(a), Some(b)) => (b - a).num_milliseconds() as f64 / 1000.0,
         // An unparsable timestamp yields zero rather than a guess: a

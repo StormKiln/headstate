@@ -4,11 +4,11 @@ use super::model::{
     CheckRun, CiState, Label, MergeState, MergeStateStatus, PrComment, PrDetail, PrStack,
     PullRequest, ReviewState, ReviewThread, ReviewerVerdict,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
-fn ts(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    v[key].as_str()?.parse::<DateTime<Utc>>().ok()
+fn ts(v: &Value, key: &str) -> Option<Timestamp> {
+    v[key].as_str()?.parse::<Timestamp>().ok()
 }
 
 fn ci_state(node: &Value) -> CiState {
@@ -139,7 +139,10 @@ pub fn map_detail(v: &Value, repo: &str) -> PrDetail {
     let created_at = ts(pr, "createdAt");
 
     PrDetail {
-        inventory_facts: crate::store::github_facts::Observation::from_node(pr, chrono::Utc::now()),
+        inventory_facts: crate::store::github_facts::Observation::from_node(
+            pr,
+            crate::clock::now(),
+        ),
         id: pr["id"].as_str().unwrap_or_default().to_string(),
         number: pr["number"].as_u64().unwrap_or(0),
         title: pr["title"].as_str().unwrap_or_default().to_string(),
@@ -539,7 +542,7 @@ fn labels(node: &Value) -> Vec<Label> {
 ///   never-drafted would date a pull request marked ready an hour ago
 ///   from the week it spent in draft;
 /// - an event whose time does not parse is unknown, never "now".
-fn ready_at(node: &Value, created_at: DateTime<Utc>, is_draft: bool) -> Option<DateTime<Utc>> {
+fn ready_at(node: &Value, created_at: Timestamp, is_draft: bool) -> Option<Timestamp> {
     if is_draft {
         return None;
     }
@@ -1581,7 +1584,7 @@ mod tests {
     /// empty (never drafted), and absent while it is a draft.
     #[test]
     fn a_detail_payload_carries_its_age_and_last_commit() {
-        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
         let payload = |draft: bool, events: serde_json::Value| {
             json!({"repository": {"pullRequest": {
                 "number": 7, "isDraft": draft,

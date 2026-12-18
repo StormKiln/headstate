@@ -6,7 +6,7 @@
 //! against the loopback server with no `AppHandle`: the sink and the
 //! task spawner are injected.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
@@ -76,7 +76,7 @@ pub struct Companion {
 /// than a silent `None` that would read as "not paired". The effect is
 /// bounded (the banner loses its timestamp), but on a phone there is no
 /// console, so a corrupt cache was undiagnosable.
-fn last_poll_from_cache(store: &dyn Store, desktop: &str) -> Option<DateTime<Utc>> {
+fn last_poll_from_cache(store: &dyn Store, desktop: &str) -> Option<Timestamp> {
     match events::saved_provider_time(store, desktop) {
         Ok(at) => at,
         Err(e) => {
@@ -201,7 +201,7 @@ impl Companion {
             self.keys.as_ref(),
             payload,
             &name,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -525,7 +525,12 @@ impl Companion {
             let cmd = command.to_string();
             let args_for_sig = args.clone();
             let signed = tauri::async_runtime::spawn_blocking(move || {
-                stepup::sign_request(keys.as_ref(), &cmd, &args_for_sig, Utc::now().timestamp())
+                stepup::sign_request(
+                    keys.as_ref(),
+                    &cmd,
+                    &args_for_sig,
+                    crate::clock::now().as_second(),
+                )
             })
             .await
             .map_err(|e| format!("the confirmation could not run: {e}"))?;
@@ -1184,7 +1189,7 @@ mod tests {
         let server = TestServer::start().await;
         server.open_window(true);
         server.reply("/v1/events", Reply::sse(&[("prs-updated", "[]")], true));
-        let qr = server.qr(&token(), Utc::now().timestamp() + 120);
+        let qr = server.qr(&token(), crate::clock::now().as_second() + 120);
         c.pair(&qr, None).await.unwrap();
         // The harness admits a fingerprint only once told to, the way
         // the desktop does after a person approves the request.
@@ -1230,7 +1235,7 @@ mod tests {
         let server = TestServer::start().await;
         server.open_window(true);
         server.reply("/v1/events", Reply::sse(&[("prs-updated", "[]")], true));
-        let qr = server.qr(&token(), Utc::now().timestamp() + 120);
+        let qr = server.qr(&token(), crate::clock::now().as_second() + 120);
         c.pair(&qr, None).await.unwrap();
 
         SoftwareKeys::new(store.clone()).destroy().unwrap();
@@ -1254,7 +1259,7 @@ mod tests {
         server.open_window(true);
         server.reply("/v1/events", Reply::sse(&[("prs-updated", "[]")], true));
         server.reply("/v1/call/get_cached", Reply::json(200, json!([])));
-        let qr = server.qr(&token(), Utc::now().timestamp() + 120);
+        let qr = server.qr(&token(), crate::clock::now().as_second() + 120);
         c.pair(&qr, None).await.unwrap();
         let fp = server.requests()[0].peer_fp.clone();
         server.pair(&fp);
@@ -1318,7 +1323,7 @@ mod tests {
             "/v1/events",
             Reply::sse(&[("prs-updated", r#"[{"number":1347}]"#), ("source-poll-status", r#"{"session":"fixture-session","source":{"provider":"github","host":"github.com"},"list":"authored","owner":"alice","receipt_revision":1,"prs":[{"number":1347}],"last_received_at":"2025-12-31T00:00:00Z","coverage":"complete"}"#)], true),
         );
-        let qr = server.qr(&token(), Utc::now().timestamp() + 120);
+        let qr = server.qr(&token(), crate::clock::now().as_second() + 120);
         assert_eq!(c.pair(&qr, None).await.unwrap(), "octocat's laptop");
         // The test server pairs whoever the window admitted.
         let fp = server.requests()[0].peer_fp.clone();
@@ -1686,7 +1691,7 @@ mod tests {
             "/v1/call/get_viewer",
             Reply::json(200, json!({"merged_week": 1})),
         );
-        let qr = server.qr(&token(), Utc::now().timestamp() + 120);
+        let qr = server.qr(&token(), crate::clock::now().as_second() + 120);
         c.pair(&qr, None).await.unwrap();
         let fp = server.requests()[0].peer_fp.clone();
         server.pair(&fp);

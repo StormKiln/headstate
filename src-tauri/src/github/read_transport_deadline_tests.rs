@@ -1,5 +1,6 @@
 use super::super::{admission::ReadClass, budget::Budget, client::GitHubClient};
 use super::*;
+use crate::clock::ClockExt;
 use serde_json::json;
 use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
 
@@ -71,14 +72,18 @@ async fn actual_read_and_write_transports_keep_independent_header_constraints() 
                 if let Some(reset) = reset {
                     response = response.insert_header(
                         "x-ratelimit-reset",
-                        (chrono::Utc::now().timestamp() + reset).to_string(),
+                        (crate::clock::now().timestamp() + reset).to_string(),
                     );
                 }
                 if let Some(retry) = retry {
                     response = response.insert_header(
                         "retry-after",
                         if retry == "date" {
-                            (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc2822()
+                            jiff::fmt::rfc2822::DateTimePrinter::new()
+                                .timestamp_to_rfc9110_string(
+                                    &(crate::clock::now() + crate::clock::seconds(2)),
+                                )
+                                .unwrap()
                         } else {
                             retry.to_string()
                         },
@@ -138,7 +143,7 @@ async fn actual_graphql_partial_bodies_keep_data_and_independent_deadlines_for_r
             let octocrab = client(&server);
             let base = GitHubClient::new(octocrab.clone());
             let transport = ReadTransport::default();
-            let mut response = ResponseTemplate::new(200).set_body_json(json!({"data":{"useful":true,"rateLimit":{"remaining":remaining,"resetAt":(chrono::Utc::now()+chrono::Duration::seconds(1800)).to_rfc3339()}},"errors":[{"type":"RATE_LIMITED","message":"secondary rate limit"}]}));
+            let mut response = ResponseTemplate::new(200).set_body_json(json!({"data":{"useful":true,"rateLimit":{"remaining":remaining,"resetAt":(crate::clock::now()+crate::clock::seconds(1800)).to_rfc3339()}},"errors":[{"type":"RATE_LIMITED","message":"secondary rate limit"}]}));
             if let Some(retry) = retry {
                 response = response.insert_header("retry-after", retry);
             }

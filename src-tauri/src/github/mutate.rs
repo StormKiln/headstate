@@ -9,6 +9,7 @@
 //! write can only follow a read of the thing being written.
 
 use super::client::{ClientError, GitHubClient};
+use jiff::Timestamp;
 use serde_json::json;
 
 /// The "Update branch" mutation, hoisted so its test asserts on the
@@ -95,7 +96,8 @@ pub struct SubmittedReview {
     pub state: String,
     pub actor: String,
     pub commit_oid: String,
-    pub submitted_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "crate::clock::serde_utc_opt")]
+    pub submitted_at: Option<Timestamp>,
     pub pr_id: String,
     pub repo: String,
     pub number: u64,
@@ -442,7 +444,7 @@ fn confirmed_review_receipt(
                 crate::inventory::ConfirmedReview {
                     head_oid: head_oid.into(),
                     review,
-                    confirmed_at: chrono::Utc::now(),
+                    confirmed_at: crate::clock::now(),
                     receipt: None,
                     unresolved: false,
                     confirmed_by_read: false,
@@ -610,7 +612,7 @@ impl GitHubClient {
                             if let Some(mut observation) =
                                 crate::store::github_facts::Observation::from_node(
                                     node,
-                                    chrono::Utc::now(),
+                                    crate::clock::now(),
                                 )
                             {
                                 use crate::store::github_facts::Value;

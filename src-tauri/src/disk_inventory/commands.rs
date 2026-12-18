@@ -3,6 +3,7 @@ use super::{
     model::{Observation, Settings, Status, MAX_ROOTS},
     platform,
 };
+use crate::clock::ClockExt;
 use crate::store::{disk_observations, open_db, settings};
 use std::{
     path::PathBuf,
@@ -108,7 +109,9 @@ impl Controller {
             let id = format!(
                 "{}-{}",
                 std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                crate::clock::now()
+                    .timestamp_nanos_opt()
+                    .unwrap_or_default()
             );
             state.stop = Arc::new(AtomicBool::new(false));
             state.status.run_id = Some(id.clone());

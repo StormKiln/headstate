@@ -1,5 +1,7 @@
 //! Account-owned admission. Guards hold no mutex across network awaits.
 use super::client::ClientError;
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -595,7 +597,7 @@ impl Admission {
             recovery_probe: q.probing,
         };
         AdmissionSnapshot {
-            captured_at_unix_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            captured_at_unix_ms: crate::clock::now().timestamp_millis().max(0) as u64,
             graphql: quota(&state.quotas[0]),
             rest: quota(&state.quotas[1]),
             secondary_cooldown_ms: cooldown(state.secondary),
@@ -695,12 +697,11 @@ fn provider_deadline(seconds: u64) -> Instant {
 }
 
 pub(super) fn seconds_until(epoch: u64) -> u64 {
-    epoch.saturating_sub(chrono::Utc::now().timestamp().max(0) as u64)
+    epoch.saturating_sub(crate::clock::now().timestamp().max(0) as u64)
 }
-pub(super) fn retry_seconds(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+pub(super) fn retry_seconds(value: &str, now: Timestamp) -> Option<u64> {
     value.trim().parse().ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc2822(value.trim())
-            .ok()
+        crate::clock::parse_rfc2822(value.trim())
             .map(|at| at.timestamp().saturating_sub(now.timestamp()).max(0) as u64)
     })
 }
@@ -708,6 +709,7 @@ pub(super) fn retry_seconds(value: &str, now: chrono::DateTime<chrono::Utc>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     #[tokio::test(start_paused = true)]
     async fn newer_cross_protocol_cooldown_survives_old_probe_cleanup() {
         for (first, other) in [
@@ -1374,7 +1376,7 @@ mod tests {
     #[test]
     fn quota_observations_are_window_ordered_and_client_local() {
         let admission = Admission::default();
-        let reset = chrono::Utc::now().timestamp() as u64 + 3600;
+        let reset = crate::clock::now().timestamp() as u64 + 3600;
         admission.observe(Bucket::Rest, Some(1000), Some(reset));
         admission.observe(Bucket::Rest, Some(10), Some(reset - 3600));
         assert_eq!(admission.remaining(Bucket::Rest), Some(1000));
@@ -1385,9 +1387,7 @@ mod tests {
     }
     #[test]
     fn numeric_and_http_date_retry_headers_do_not_invent_missing_evidence() {
-        let now = chrono::DateTime::parse_from_rfc2822("Wed, 01 Oct 2025 10:00:00 GMT")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::clock::parse_rfc2822("Wed, 01 Oct 2025 10:00:00 GMT").unwrap();
         assert_eq!(retry_seconds("300", now), Some(300));
         assert_eq!(
             retry_seconds("Wed, 01 Oct 2025 10:05:00 GMT", now),

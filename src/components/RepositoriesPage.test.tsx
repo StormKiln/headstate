@@ -135,6 +135,7 @@ vi.mock("../api/hooks", () => ({
   useCancelUpdateAll: () => vi.fn(),
   useUpdateAllProgress: () => null,
   useUpdateAllState: () => ({ data: null, refetch: () => Promise.resolve(null) }),
+  useRepoUpdateSchedule: () => ({ data: undefined, error: null, set: () => Promise.resolve(undefined) }),
 }));
 
 vi.mock("@/store/filters", async (orig) => ({

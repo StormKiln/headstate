@@ -5,6 +5,7 @@ use super::{
     map::map_list,
     model::PullRequest,
 };
+use crate::clock::ClockExt;
 use crate::{
     identity::{PrIdentity, Source},
     queue_scan::{self, Candidate, Commit, Loaded, State},
@@ -770,8 +771,7 @@ impl GitHubClient {
                     "{} repo:{} created:{}",
                     predicate(list),
                     c.identity.repo,
-                    c.created_at
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    c.created_at.to_rfc3339_secs_z()
                 )),
             );
         }
@@ -971,7 +971,9 @@ fn confirmation(direct: &Value, bucket: &Value, candidate: &mut Candidate) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::queue_scan::State;
+    use jiff::Timestamp;
     use serde_json::{json, Value};
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
     #[tokio::test]
@@ -1157,13 +1159,13 @@ mod tests {
             .find_map(|s| s.strip_prefix("created:"))
         {
             let (lo, hi) = range.split_once("..").expect("documented inclusive range");
-            let lo = lo.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
-            let hi = hi.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+            let lo = lo.parse::<Timestamp>().unwrap();
+            let hi = hi.parse::<Timestamp>().unwrap();
             selected.retain(|n| {
                 let t = n["createdAt"]
                     .as_str()
                     .unwrap()
-                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .parse::<Timestamp>()
                     .unwrap();
                 t >= lo && t <= hi
             });
@@ -1194,7 +1196,7 @@ mod tests {
         (1..=count)
             .map(|i| {
                 let mut n = node(i);
-                n["createdAt"] = json!(chrono::DateTime::from_timestamp(
+                n["createdAt"] = json!(jiff::Timestamp::new(
                     1_600_000_000 + i as i64 * 60,
                     500_000_000
                 )
@@ -1215,7 +1217,7 @@ mod tests {
             std::mem::take(inventory),
             result.prs,
             false,
-            chrono::Utc::now(),
+            crate::clock::now(),
         );
         let conn = crate::store::open_db(path).unwrap();
         assert!(queue_scan::commit(
@@ -1264,19 +1266,15 @@ mod tests {
         if count == 1025 {
             // Exact endpoints/midpoint, plus a fractional row just beyond midpoint.
             for i in [1, 513, 1025] {
-                members[i - 1]["createdAt"] = json!(chrono::DateTime::from_timestamp(
-                    1_600_000_000 + i as i64 * 60,
-                    0
-                )
-                .unwrap()
-                .to_rfc3339());
+                members[i - 1]["createdAt"] =
+                    json!(jiff::Timestamp::new(1_600_000_000 + i as i64 * 60, 0)
+                        .unwrap()
+                        .to_rfc3339());
             }
-            members[513]["createdAt"] = json!(chrono::DateTime::from_timestamp(
-                1_600_000_000 + 513 * 60,
-                500_000_000
-            )
-            .unwrap()
-            .to_rfc3339());
+            members[513]["createdAt"] =
+                json!(jiff::Timestamp::new(1_600_000_000 + 513 * 60, 500_000_000)
+                    .unwrap()
+                    .to_rfc3339());
         }
         Mock::given(method("POST"))
             .respond_with(move |request: &wiremock::Request| {
@@ -1553,16 +1551,15 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(result.scan.unwrap().state).unwrap())
                     .unwrap();
             inventory =
-                crate::inventory::reconcile(inventory, result.prs, false, chrono::Utc::now());
+                crate::inventory::reconcile(inventory, result.prs, false, crate::clock::now());
             if !introduced
                 && state.github_partition.as_ref().is_some_and(|p| {
                     p.active.is_none() && p.pending.front().is_some_and(|w| Some(w.lo) > p.lower)
                 })
             {
                 let mut old = node(2000);
-                old["createdAt"] = json!(chrono::DateTime::from_timestamp(1_600_000_080, 0)
-                    .unwrap()
-                    .to_rfc3339());
+                old["createdAt"] =
+                    json!(crate::clock::from_secs(1_600_000_080).unwrap().to_rfc3339());
                 members.lock().unwrap().push(old);
                 introduced = true;
             }
@@ -1621,7 +1618,7 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(result.scan.unwrap().state).unwrap())
                     .unwrap();
             inventory =
-                crate::inventory::reconcile(inventory, result.prs, false, chrono::Utc::now());
+                crate::inventory::reconcile(inventory, result.prs, false, crate::clock::now());
             if state.done {
                 break;
             }
@@ -1723,7 +1720,7 @@ mod tests {
             }
             state = result.scan.as_ref().unwrap().state.clone();
             inventory =
-                crate::inventory::reconcile(inventory, result.prs, false, chrono::Utc::now());
+                crate::inventory::reconcile(inventory, result.prs, false, crate::clock::now());
         }
         assert!(
             head_versions.len() > 1,
@@ -2543,7 +2540,7 @@ mod tests {
             assert!(server.received_requests().await.unwrap().len() <= 3);
             assert!(matches!(result.coverage, Coverage::Partial { .. }));
             let retained =
-                crate::inventory::reconcile(previous, result.prs, false, chrono::Utc::now());
+                crate::inventory::reconcile(previous, result.prs, false, crate::clock::now());
             assert_eq!(retained.len(), 1);
             assert_eq!(
                 retained[0].observation.as_ref().unwrap().state,

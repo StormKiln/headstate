@@ -1531,7 +1531,10 @@ pub fn open_db(path: &Path) -> Result<Connection, StoreError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
-    let conn = Connection::open(path)?;
+    #[cfg_attr(not(feature = "enterprise-harness"), allow(unused_mut))]
+    let mut conn = Connection::open(path)?;
+    #[cfg(feature = "enterprise-harness")]
+    crate::enterprise_harness::resources::install_update_hook(&mut conn);
     // WAL lets a reader proceed while a writer holds the file. Keep an
     // explicit five-second contention budget (also rusqlite's current default).
     // Concurrent first opens can wait on the connection applying migrations;
@@ -1743,7 +1746,7 @@ mod tests {
         for next in 1..=MIGRATIONS.len() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("atomic.db");
-            let conn = historical_db(&path, next - 1);
+            let mut conn = historical_db(&path, next - 1);
             let before = schema_signature(&conn);
             conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
                 AuthAction::Pragma {
@@ -1904,7 +1907,7 @@ mod tests {
         for next in 1..=MIGRATIONS.len() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("commit.db");
-            let conn = historical_db(&path, next - 1);
+            let mut conn = historical_db(&path, next - 1);
             let before = schema_signature(&conn);
             let advancing = Arc::new(AtomicBool::new(false));
             let advancing_in_hook = advancing.clone();
@@ -2019,7 +2022,7 @@ mod tests {
         let mut releases = Vec::new();
         let mut workers = Vec::new();
         for _ in 0..6 {
-            let conn = Connection::open(&path).unwrap();
+            let mut conn = Connection::open(&path).unwrap();
             let observed_send = observed_send.clone();
             let (release_send, release_recv) = std::sync::mpsc::channel();
             releases.push(release_send);
@@ -2084,7 +2087,7 @@ mod tests {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rebuild.db");
-        let conn = historical_db(&path, 31);
+        let mut conn = historical_db(&path, 31);
         let before = schema_signature(&conn);
         conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::DropTable {
@@ -3140,11 +3143,7 @@ mod tests {
             let stmt = conn
                 .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
                 .unwrap();
-            let cols: Vec<String> = stmt
-                .column_names()
-                .iter()
-                .map(|c| (*c).to_string())
-                .collect();
+            let cols: Vec<String> = stmt.column_names().map(|c| (*c).to_string()).collect();
             for banned in ["status", "is_running", "alive", "running", "state"] {
                 assert!(
                     !cols.iter().any(|c| c == banned),

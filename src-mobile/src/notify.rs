@@ -873,10 +873,8 @@ pub struct SessionTransitions {
     pub next: SessionsSeen,
 }
 
-fn instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Utc))
+fn instant(s: &str) -> Option<jiff::Timestamp> {
+    crate::clock::parse_instant(s)
 }
 
 /// Whether `current` is strictly later than `before`. An unparseable
@@ -1014,7 +1012,7 @@ pub fn session_transitions(
     // returned in the recency window; pruned when the marks are older
     // than the digest's own window.
     if let Some(known) = known {
-        let horizon = instant(&digest.as_of).map(|t| t - chrono::TimeDelta::hours(48));
+        let horizon = instant(&digest.as_of).map(|t| t - crate::clock::hours(48));
         for (id, marks) in known {
             if next.contains_key(id) {
                 continue;

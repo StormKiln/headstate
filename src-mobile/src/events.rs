@@ -37,7 +37,7 @@
 //! The most recent `prs-updated` payload is kept in the store as the
 //! snapshot, so the list renders (stale) while the desktop is away.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,6 +129,9 @@ pub const EVENT_NAMES: &[&str] = &[
     // Update All's progress (#1946), counts only. Without it a phone sat
     // on "Checking repository scope…" for a run of up to ~22 minutes.
     "update-all-progress",
+    // The scheduled Update All started, ended or was reconfigured (#2108).
+    // No payload.
+    "repo-update-schedule",
 ];
 
 /// The event whose payload is the PR list, cached as the snapshot.
@@ -154,10 +157,8 @@ const SNAPSHOT_VERSION: u32 = 1;
 
 #[cfg(test)]
 impl Snapshot {
-    pub fn received_at(&self) -> Option<DateTime<Utc>> {
-        DateTime::parse_from_rfc3339(&self.received_at)
-            .ok()
-            .map(|t| t.with_timezone(&Utc))
+    pub fn received_at(&self) -> Option<Timestamp> {
+        crate::clock::parse_instant(&self.received_at)
     }
 }
 
@@ -166,11 +167,7 @@ pub fn cached_snapshot(store: &dyn Store) -> Result<Option<Snapshot>, StoreError
     get_json(store, SNAPSHOT_KEY)
 }
 
-pub fn save_snapshot(
-    store: &dyn Store,
-    prs_json: &str,
-    at: DateTime<Utc>,
-) -> Result<(), StoreError> {
+pub fn save_snapshot(store: &dyn Store, prs_json: &str, at: Timestamp) -> Result<(), StoreError> {
     let prs = RawValue::from_string(prs_json.to_string()).map_err(|e| StoreError::Corrupt {
         key: SNAPSHOT_KEY.into(),
         what: "JSON",
@@ -181,7 +178,7 @@ pub fn save_snapshot(
         SNAPSHOT_KEY,
         &Snapshot {
             v: SNAPSHOT_VERSION,
-            received_at: at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            received_at: crate::clock::rfc3339_secs_z(at),
             prs,
         },
     )
@@ -292,7 +289,7 @@ pub fn save_owned_receipt(
 pub fn saved_provider_time(
     store: &dyn Store,
     desktop: &str,
-) -> Result<Option<DateTime<Utc>>, StoreError> {
+) -> Result<Option<Timestamp>, StoreError> {
     let Some(saved): Option<serde_json::Value> = get_json(store, OWNED_SNAPSHOT_KEY)? else {
         return Ok(None);
     };
@@ -308,15 +305,8 @@ pub fn saved_provider_time(
         })
         .min())
 }
-fn provider_time(at: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
-        .or_else(|| {
-            chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S")
-                .ok()
-                .map(|t| t.and_utc())
-        })
+fn provider_time(at: &str) -> Option<Timestamp> {
+    crate::clock::parse_instant(at).or_else(|| crate::clock::parse_sqlite_utc(at))
 }
 pub fn offline_receipt(
     store: &dyn Store,
@@ -341,7 +331,8 @@ pub fn offline_receipt(
     }
     receipt["ownership"] =
         serde_json::json!({"state":"saved_desktop","owner":saved["owner"],"desktop":desktop});
-    receipt["data"]["stale_secs"] = serde_json::json!((Utc::now() - at).num_seconds().max(1));
+    receipt["data"]["stale_secs"] =
+        serde_json::json!(crate::clock::now().duration_since(at).as_secs().max(1));
     Ok(Some(receipt))
 }
 
@@ -738,7 +729,7 @@ fn deliver(sub: &Subscriber, frame: Frame) {
         }
     }
     if frame.name == SNAPSHOT_EVENT {
-        let now = Utc::now();
+        let now = crate::clock::now();
         match save_snapshot(sub.store.as_ref(), &frame.data, now) {
             Ok(()) => {}
             Err(e) => log::warn!("companion: could not cache the snapshot: {e}"),
@@ -845,7 +836,7 @@ mod tests {
         assert!(offline_receipt(&store, "desktop-b", "authored")
             .unwrap()
             .is_none());
-        save_snapshot(&store, "[]", Utc::now()).unwrap();
+        save_snapshot(&store, "[]", crate::clock::now()).unwrap();
         assert!(offline_receipt(&store, "desktop-a", "authored")
             .unwrap()
             .is_some());
@@ -940,7 +931,7 @@ mod tests {
     fn the_snapshot_round_trips_verbatim() {
         let store = MemoryStore::default();
         assert!(cached_snapshot(&store).unwrap().is_none());
-        let at: DateTime<Utc> = "2026-09-05T12:00:00Z".parse().unwrap();
+        let at: Timestamp = "2026-09-05T12:00:00Z".parse().unwrap();
         save_snapshot(&store, r#"[{"number":1347,"title":"Add spoon"}]"#, at).unwrap();
         let snap = cached_snapshot(&store).unwrap().unwrap();
         assert_eq!(snap.prs.get(), r#"[{"number":1347,"title":"Add spoon"}]"#);
@@ -1100,7 +1091,7 @@ mod tests {
     #[test]
     fn saved_provider_age_is_scoped_and_never_uses_legacy_arrival() {
         let store = MemoryStore::default();
-        save_snapshot(&store, "[]", Utc::now()).unwrap();
+        save_snapshot(&store, "[]", crate::clock::now()).unwrap();
         assert_eq!(saved_provider_time(&store, "desktop").unwrap(), None);
         let receipt = serde_json::json!({"session":"desktop-session","source":{"provider":"github","host":"github.com"},"list":"authored",
             "ownership":{"state":"live_verified","owner":"alice"},"data":{"state":"available","prs":[],"fetched_at":"2026-01-01 00:00:00","coverage":"complete"}});
@@ -1118,8 +1109,7 @@ mod tests {
 
     #[tokio::test]
     async fn opening_arrays_never_rejuvenate_owned_provider_age() {
-        let yesterday = (Utc::now() - chrono::Duration::days(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let yesterday = crate::clock::rfc3339_secs_z(crate::clock::now() - crate::clock::days(1));
         let update = serde_json::json!({"session":"desktop", "source":{"provider":"github","host":"github.com"},
             "list":"authored","owner":"alice","receipt_revision":1,"prs":[],
             "last_received_at":yesterday,"coverage":"complete"}).to_string();

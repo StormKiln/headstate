@@ -2708,6 +2708,419 @@ mod tests {
         );
     }
 
+    /// What is wrong with the scheduler's production text, one line per
+    /// problem (#2108).
+    ///
+    /// The schedule decides WHEN Update All runs and nothing else. If it
+    /// grew its own pull, a scheduled run would have a different refusal
+    /// set from the button's, silently and in the one place nobody is
+    /// watching. So it may not name the pull, may not start a process,
+    /// and must reach the update through `run_update_all`, the function
+    /// the button's command calls.
+    fn scheduler_violations(production_text: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (n, line) in production_text.lines().enumerate() {
+            if is_comment(line) {
+                continue;
+            }
+            for banned in [
+                "pull_checkout",
+                "Command::new",
+                "\"pull\"",
+                // A bare log call on a loop that ticks every few minutes is
+                // the storm #1966 removed: go through `log_while!`.
+                "log::warn!(",
+                "log::error!(",
+            ] {
+                if line.contains(banned) {
+                    problems.push(format!(
+                        "line {}: `{banned}` -- the scheduler must not pull itself (call \
+                         `run_update_all`) or log a recurring warning directly \
+                         (use `log_while!`)",
+                        n + 1
+                    ));
+                }
+            }
+        }
+        let calls = production_text
+            .lines()
+            .filter(|l| !is_comment(l))
+            .any(|l| l.contains("run_update_all("));
+        if !calls {
+            problems.push("never calls `run_update_all(`".to_string());
+        }
+        // On the one call, not anywhere in the file: `log_cleared!` and the
+        // other `log_while!` keys would otherwise satisfy it without the
+        // failure line. Whitespace-squashed so rustfmt's layout does not matter.
+        let code: String = production_text
+            .lines()
+            .filter(|l| !is_comment(l))
+            .flat_map(|l| l.split_whitespace())
+            .collect();
+        let dedups_failures = code.split("log_while!(").skip(1).any(|rest| {
+            rest.split_once(',')
+                .is_some_and(|(_, tail)| tail.starts_with("FAILED_KEY,"))
+        });
+        if !dedups_failures {
+            problems.push(
+                "does not log a failed run through `log_while!(.., FAILED_KEY, ..)`".to_string(),
+            );
+        }
+        problems
+    }
+
+    #[test]
+    fn the_scheduler_reuses_the_buttons_update_and_has_no_pull_of_its_own() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/repos/schedule.rs");
+        let src = std::fs::read_to_string(&file)
+            .expect("read repos/schedule.rs")
+            .replace("\r\n", "\n");
+        let problems = scheduler_violations(&production(&file, &src));
+        assert!(
+            problems.is_empty(),
+            "src/repos/schedule.rs: {}",
+            problems.join("; ")
+        );
+    }
+
+    #[test]
+    fn the_scheduler_scan_flags_each_bypass_and_nothing_safe() {
+        // Each fixture is otherwise safe, so it carries the one thing the
+        // scan requires besides the call.
+        let log = "fn note() { log_while!(warn, FAILED_KEY, \"x\"); }\n";
+        let call = "fn call() { run_update_all(a); }\n";
+        let with = |extra: &str| format!("{call}{log}{extra}\n");
+        let count = |text: String| scheduler_violations(&text).len();
+
+        assert_eq!(
+            count(with("fn go() { crate::worktrees::pull_checkout(p); }")),
+            1
+        );
+        assert_eq!(count(with("fn go() { Command::new(\"git\"); }")), 1);
+        assert_eq!(count(with("fn go() { args([\"pull\"]); }")), 1);
+        assert_eq!(count(with("fn go() { log::warn!(\"storm\"); }")), 1);
+        assert_eq!(
+            count(format!("{log}fn go() {{}}\n")),
+            1,
+            "never calls the update"
+        );
+        assert_eq!(
+            count(format!("{call}fn go() {{}}\n")),
+            1,
+            "no deduplicated failure log"
+        );
+        assert_eq!(
+            count(format!("{call}fn go() {{ log::warn!(\"x\"); }}\n")),
+            2,
+            "a bare log call is both a storm and not the dedup call"
+        );
+
+        // `FAILED_KEY` only on the recovery line, with another key deduplicated:
+        // the failure itself is no longer logged through `log_while!`.
+        let elsewhere = format!(
+            "{call}fn n() {{ log_while!(warn, \"other\", \"x\"); }}\n\
+             fn c() {{ log_cleared!(FAILED_KEY, \"ok\"); }}\nfn r() {{ log::info!(\"per run\"); }}\n"
+        );
+        assert_eq!(
+            count(elsewhere),
+            1,
+            "FAILED_KEY must be on the log_while! call"
+        );
+        let spread =
+            format!("{call}fn n() {{ log_while!(\n    warn,\n    FAILED_KEY,\n    \"x\"\n); }}\n");
+        assert!(
+            scheduler_violations(&spread).is_empty(),
+            "rustfmt layout is fine"
+        );
+
+        let safe = with("// pull_checkout, Command::new and log::warn!( in prose are mentions");
+        assert!(scheduler_violations(&safe).is_empty());
+        assert!(
+            scheduler_violations(&with("fn go() { log::info!(\"one per run\"); }")).is_empty(),
+            "an info line is not a warning storm"
+        );
+    }
+
+    /// What is wrong with one source file's use of time (#2108).
+    ///
+    /// Stored and wire instants are compared as text, so one module
+    /// (`clock.rs`) owns their byte format. Two ways around it are scanned
+    /// for: naming the time library `clock.rs` replaced, and a serialized
+    /// struct holding a bare `Timestamp`, which jiff's own serde writes in a
+    /// different, text-incomparable form (it trims `.120` to `.12` and
+    /// prints `Z` where stored rows end `+00:00`).
+    fn time_violations(text: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        let lines: Vec<&str> = text.lines().collect();
+        for (n, line) in lines.iter().enumerate() {
+            if is_comment(line) {
+                continue;
+            }
+            if let Some(banned) = ["chrono::", "use chrono", "extern crate chrono"]
+                .into_iter()
+                .find(|b| line.contains(b))
+            {
+                problems.push(format!(
+                    "line {}: `{banned}` -- chrono is gone (RUSTSEC-2026-0543); use `clock`",
+                    n + 1
+                ));
+            }
+        }
+        problems.extend(serialized_time_violations(&lines));
+        problems
+    }
+
+    /// The jiff types whose own serde writes a form SQLite cannot compare as
+    /// text (or a different one than stored rows hold).
+    const TIME_TYPES: [&str; 6] = [
+        "Timestamp",
+        "ZonedDateTime",
+        "DateTime",
+        "SignedDuration",
+        "Span",
+        "civil::Date",
+    ];
+
+    fn mentions_word(line: &str, word: &str) -> bool {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        line.match_indices(word).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            let after = line[at + word.len()..].chars().next();
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+    }
+
+    /// Every field of a `Serialize`/`Deserialize` struct or enum (named,
+    /// tuple or variant; any container: `Option`, `Vec`, maps, tuples) that
+    /// mentions a jiff time type must carry exactly the clock module's serde
+    /// adapter (`_opt` for an `Option`), or be skipped. Anything else
+    /// serializes through jiff's own form.
+    fn serialized_time_violations(lines: &[&str]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut attrs = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.starts_with("#[") {
+                // A whole attribute, which may span lines.
+                let mut depth = 0i32;
+                while i < lines.len() {
+                    attrs.push_str(lines[i].trim());
+                    attrs.push(' ');
+                    depth +=
+                        lines[i].matches('[').count() as i32 - lines[i].matches(']').count() as i32;
+                    i += 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if t.is_empty() || is_comment(lines[i]) {
+                i += 1;
+                continue;
+            }
+            let item =
+                (mentions_word(t, "struct") || mentions_word(t, "enum")) && !t.starts_with("let ");
+            let serialized = attrs.contains("derive(")
+                && (attrs.contains("Serialize") || attrs.contains("Deserialize"));
+            if !(item && serialized) {
+                attrs.clear();
+                i += 1;
+                continue;
+            }
+            // The item: to its closing brace, or to the `;` of a tuple struct.
+            let start = i;
+            let (mut depth, mut opened) = (0i32, false);
+            let mut end = i;
+            for (k, line) in lines.iter().enumerate().skip(i) {
+                if is_comment(line) {
+                    continue;
+                }
+                for c in line.chars() {
+                    match c {
+                        '{' | '(' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        '}' | ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                end = k;
+                if (opened && depth <= 0) || (!opened && line.contains(';')) {
+                    break;
+                }
+            }
+            let mut field_attrs = String::new();
+            for (k, raw) in lines.iter().enumerate().take(end + 1).skip(start) {
+                let line = raw.trim();
+                if line.starts_with("#[") {
+                    field_attrs.push_str(line);
+                    field_attrs.push(' ');
+                    continue;
+                }
+                if line.is_empty() || is_comment(raw) {
+                    continue;
+                }
+                // The item's own line is inspected too: a tuple struct's
+                // fields are on it.
+                let code = if k == start {
+                    line.split_once(['{', '(']).map_or("", |(_, rest)| rest)
+                } else {
+                    line
+                };
+                if TIME_TYPES.iter().any(|ty| mentions_word(code, ty)) {
+                    let option = code.contains("Option<");
+                    let wanted = if option {
+                        "with = \"crate::clock::serde_utc_opt\""
+                    } else {
+                        "with = \"crate::clock::serde_utc\""
+                    };
+                    let skipped = ["(skip)", "(skip,", ", skip)", ", skip,"]
+                        .iter()
+                        .any(|s| field_attrs.contains(s));
+                    if !field_attrs.contains(wanted) && !skipped {
+                        problems.push(format!(
+                            "line {}: a serialized jiff time type without `#[serde({wanted})]` \
+                             (jiff's own serde writes a different form)",
+                            k + 1
+                        ));
+                    }
+                }
+                field_attrs.clear();
+            }
+            attrs.clear();
+            i = end + 1;
+        }
+        problems
+    }
+
+    #[test]
+    fn no_source_names_the_replaced_time_library_or_serializes_a_bare_timestamp() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs = vec![manifest.join("src")];
+        let mobile = manifest.join("../src-mobile/src");
+        if mobile.is_dir() {
+            dirs.push(mobile);
+        }
+        let mut problems = Vec::new();
+        for dir in dirs {
+            for file in rust_files(&dir) {
+                if file == manifest.join("src/invariants.rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&file)
+                    .unwrap_or_default()
+                    .replace("\r\n", "\n");
+                for p in time_violations(&src) {
+                    problems.push(format!("{}: {p}", file.display()));
+                }
+            }
+        }
+        for manifest_file in ["Cargo.toml", "../src-mobile/Cargo.toml"] {
+            let text = std::fs::read_to_string(manifest.join(manifest_file)).unwrap_or_default();
+            if text.lines().any(|l| l.trim_start().starts_with("chrono")) {
+                problems.push(format!("{manifest_file}: depends on chrono"));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn the_time_scan_flags_each_bypass_and_nothing_safe() {
+        let count = |text: &str| time_violations(text).len();
+        assert_eq!(count("fn f() { let _ = chrono::Utc::now(); }\n"), 1);
+        assert_eq!(count("use chrono::{DateTime, Utc};\n"), 1);
+        assert_eq!(
+            count("#[derive(Serialize)]\nstruct S {\n    at: Timestamp,\n}\n"),
+            1
+        );
+        assert_eq!(
+            count(
+                "#[derive(Debug, Deserialize)]\npub struct S {\n    pub at: Option<Timestamp>,\n}\n"
+            ),
+            1
+        );
+        // Fine: adapted, or not serialized at all, or only prose.
+        assert_eq!(
+            count(
+                "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"crate::clock::serde_utc\")]\n    at: Timestamp,\n}\n"
+            ),
+            0
+        );
+        assert_eq!(
+            count("#[derive(Debug, Clone)]\nstruct S {\n    at: Timestamp,\n}\n"),
+            0
+        );
+        assert_eq!(count("// chrono::Utc was replaced\n"), 0);
+        // Every other shape a serialized time can take is flagged too.
+        let flagged = |body: &str| count(body) == 1;
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: Vec<Timestamp>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: HashMap<String, Timestamp>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: BTreeMap<Timestamp, u8>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: Option<Vec<Timestamp>>,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: (String, Timestamp),\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Deserialize)]\nenum E {\n    A,\n    B { at: Timestamp },\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nenum E {\n    B(Timestamp),\n}\n"
+        ));
+        assert!(flagged("#[derive(Serialize)]\nstruct S(Timestamp);\n"));
+        assert!(flagged(
+            "#[derive(\n    Debug,\n    Serialize,\n)]\nstruct S {\n    at: Timestamp,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S\n{\n    at: Timestamp,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: ZonedDateTime,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    at: jiff::civil::Date,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    wait: SignedDuration,\n}\n"
+        ));
+        // A `with` that is not the clock module's is no cover, and neither is
+        // the plain adapter on an `Option` (it cannot read `null`).
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"other::ts\")]\n    at: Timestamp,\n}\n"
+        ));
+        assert!(flagged(
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"crate::clock::serde_utc\")]\n    at: Option<Timestamp>,\n}\n"
+        ));
+        // Covered or not serialized: clean, in each shape.
+        for clean in [
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(default, with = \"crate::clock::serde_utc_opt\")]\n    at: Option<Timestamp>,\n}\n",
+            "#[derive(Serialize)]\nstruct S {\n    #[serde(skip)]\n    at: Timestamp,\n}\n",
+            "#[derive(Serialize)]\nenum E {\n    B {\n        #[serde(with = \"crate::clock::serde_utc\")]\n        at: Timestamp,\n    },\n}\n",
+            "#[derive(Serialize)]\nstruct S {\n    // Timestamp is mentioned here only\n    n: u32,\n}\n",
+            "#[derive(Serialize)]\nstruct S {\n    name: String,\n    timestamps_seen: u32,\n}\n",
+            "#[derive(Debug)]\nstruct S {\n    at: Vec<Timestamp>,\n}\n",
+        ] {
+            assert_eq!(count(clean), 0, "{clean}");
+        }
+        // The adapter covers only its own field, not the next one.
+        assert_eq!(
+            count(
+                "#[derive(Serialize)]\nstruct S {\n    #[serde(with = \"crate::clock::serde_utc\")]\n    a: Timestamp,\n    b: Timestamp,\n}\n"
+            ),
+            1
+        );
+    }
+
     #[test]
     fn the_claude_crash_notifier_is_wired_and_reads_first_observations() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
