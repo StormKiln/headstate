@@ -326,7 +326,7 @@ mod tests {
         for failure in ["payload", "digest", "offset", "row", "commit"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("rollback.db");
-            let conn = Connection::open(&path).unwrap();
+            let mut conn = Connection::open(&path).unwrap();
             crate::store::historical_schema(&conn, 48);
             let cp = Checkpoint {
                 hashes: vec![if failure == "digest" {
