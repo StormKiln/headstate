@@ -181,7 +181,7 @@ pub fn reconcile_update_scope(
 /// happen is an unattended run with no end at all. Cancellation is the
 /// tool for "I did not mean this" and fires in seconds; this is only the
 /// floor under an unattended one.
-const RUN_CEILING: Duration = Duration::from_secs(20 * 60);
+pub const RUN_CEILING: Duration = Duration::from_secs(20 * 60);
 
 /// What happened to one repository.
 ///

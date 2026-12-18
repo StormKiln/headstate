@@ -2749,11 +2749,18 @@ mod tests {
         if !calls {
             problems.push("never calls `run_update_all(`".to_string());
         }
-        let dedups_failures = production_text
+        // On the one call, not anywhere in the file: `log_cleared!` and the
+        // other `log_while!` keys would otherwise satisfy it without the
+        // failure line. Whitespace-squashed so rustfmt's layout does not matter.
+        let code: String = production_text
             .lines()
             .filter(|l| !is_comment(l))
-            .any(|l| l.contains("log_while!("))
-            && production_text.contains("FAILED_KEY,");
+            .flat_map(|l| l.split_whitespace())
+            .collect();
+        let dedups_failures = code.split("log_while!(").skip(1).any(|rest| {
+            rest.split_once(',')
+                .is_some_and(|(_, tail)| tail.starts_with("FAILED_KEY,"))
+        });
         if !dedups_failures {
             problems.push(
                 "does not log a failed run through `log_while!(.., FAILED_KEY, ..)`".to_string(),
@@ -2806,6 +2813,24 @@ mod tests {
             count(format!("{call}fn go() {{ log::warn!(\"x\"); }}\n")),
             2,
             "a bare log call is both a storm and not the dedup call"
+        );
+
+        // `FAILED_KEY` only on the recovery line, with another key deduplicated:
+        // the failure itself is no longer logged through `log_while!`.
+        let elsewhere = format!(
+            "{call}fn n() {{ log_while!(warn, \"other\", \"x\"); }}\n\
+             fn c() {{ log_cleared!(FAILED_KEY, \"ok\"); }}\nfn r() {{ log::info!(\"per run\"); }}\n"
+        );
+        assert_eq!(
+            count(elsewhere),
+            1,
+            "FAILED_KEY must be on the log_while! call"
+        );
+        let spread =
+            format!("{call}fn n() {{ log_while!(\n    warn,\n    FAILED_KEY,\n    \"x\"\n); }}\n");
+        assert!(
+            scheduler_violations(&spread).is_empty(),
+            "rustfmt layout is fine"
         );
 
         let safe = with("// pull_checkout, Command::new and log::warn!( in prose are mentions");
