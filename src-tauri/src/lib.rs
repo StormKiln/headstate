@@ -6,6 +6,7 @@ pub mod branches;
 pub mod caches;
 pub mod claude;
 pub mod claudemd;
+pub mod clock;
 pub mod cleanup;
 pub mod commands;
 pub mod diag;
