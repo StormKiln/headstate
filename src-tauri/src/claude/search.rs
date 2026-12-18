@@ -1163,7 +1163,7 @@ mod tests {
     // stepped and returned, so a deferred transaction has acquired its snapshot.
     // An authorizer on the first SELECT would only test BEGIN, not a snapshot.
     fn writer_after_first_read(
-        reader: &Connection,
+        reader: &mut Connection,
         writer: impl FnOnce() + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -1216,7 +1216,7 @@ mod tests {
             if mode == "caller" {
                 reader.execute_batch("BEGIN").unwrap();
             }
-            let writer = writer_after_first_read(&reader, move || {
+            let writer = writer_after_first_read(&mut reader, move || {
                 let mut writer = Connection::open(path).unwrap();
                 write_session(corpus.path(), "project", "new", "needle newversion");
                 index_pass(&mut writer, &crate::claude::corpus(corpus.path())).unwrap();

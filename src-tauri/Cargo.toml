@@ -78,7 +78,7 @@ octocrab = { version = "0.54", default-features = false, features = [
   "follow-redirect", "retry", "rustls", "timeout", "tracing",
   "default-client", "rustls-ring", "rustls-webpki-tokio", "jwt-aws-lc-rs",
 ] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # ALREADY in the tree at this version, pulled in underneath the build
 # stack -- declaring it adds no new code to the supply chain.
 #
@@ -372,7 +372,7 @@ libc = "0.2"
 
 [dev-dependencies]
 # SQLite authorizer/commit fault injection for migration atomicity regressions.
-rusqlite = { version = "0.40", features = ["hooks"] }
+rusqlite = { version = "0.41", features = ["hooks"] }
 tokio = { version = "1.53", features = ["test-util"] }
 # Decodes the listener's gzip bodies in the loopback tests (#1478), which
 # read raw HTTP rather than go through a client that would decode them

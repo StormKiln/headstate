@@ -827,7 +827,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.sqlite");
-        let a = crate::store::open_db(&path).unwrap();
+        let mut a = crate::store::open_db(&path).unwrap();
         let b = crate::store::open_db(&path).unwrap();
         b.busy_timeout(std::time::Duration::from_millis(50))
             .unwrap();
