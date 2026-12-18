@@ -22,6 +22,7 @@ const status = (over: Partial<RepoUpdateScheduleStatus> = {}): RepoUpdateSchedul
   sinceMs: NOW - HOUR,
   last: { state: "notYetRun" },
   nextDueMs: NOW + HOUR,
+  nextIsRetry: false,
   running: false,
   zoneUnknown: false,
   ...over,
@@ -47,7 +48,7 @@ describe("describeLast", () => {
   it("reuses the run summary for a finished run", () => {
     const text = describeLast(
       status({
-        last: { state: "ran", startedMs: NOW - HOUR, finishedMs: NOW - HOUR + 5_000, outcome: { state: "done", report: report() } },
+        last: { state: "ran", startedMs: NOW - HOUR, finishedMs: NOW - HOUR + 5_000, outcome: { state: "done", report: report() }, consecutiveFailed: 0 },
       }),
       NOW,
     )!;
@@ -57,11 +58,26 @@ describe("describeLast", () => {
   it("names the reason a run did not finish", () => {
     const text = describeLast(
       status({
-        last: { state: "ran", startedMs: NOW - HOUR, finishedMs: NOW - HOUR, outcome: { state: "failed", reason: "no scan roots", report: null } },
+        last: { state: "ran", startedMs: NOW - HOUR, finishedMs: NOW - HOUR, outcome: { state: "failed", reason: "no scan roots", report: null }, consecutiveFailed: 1 },
       }),
       NOW,
     )!;
     expect(text).toContain("did not finish: no scan roots");
+  });
+});
+
+describe("a run the desktop made but could not store", () => {
+  const unrecorded = (): RepoUpdateScheduleStatus["last"] => ({
+    state: "unrecorded",
+    run: { startedMs: NOW - HOUR, finishedMs: NOW - HOUR + 5_000, outcome: { state: "done", report: report() }, consecutiveFailed: 0 },
+    reason: "database is locked",
+  });
+
+  it("is shown, with its summary, and said not to be saved", () => {
+    const text = describeLast(status({ last: unrecorded() }), NOW)!;
+    expect(text).toMatch(
+      /^Last automatic run: today .+ — Updated 1 · 1 already level · 1 skipped \(not saved: database is locked\)$/,
+    );
   });
 });
 
@@ -75,6 +91,12 @@ describe("the bounds the inputs advertise", () => {
 });
 
 describe("describeNext", () => {
+  it("calls an early retry a retry, with why, not the next run", () => {
+    const text = describeNext(status({ nextDueMs: NOW + 15 * 60_000, nextIsRetry: true }), NOW)!;
+    expect(text).toMatch(/^Next: retry today .+ \(the last run reached no remote\)$/);
+    expect(describeNext(status({ nextIsRetry: false }), NOW)).toMatch(/^Next: today /);
+  });
+
   it("qualifies a daily time when the zone is unknown, and only then", () => {
     const daily = { kind: "daily", at: "09:00" } as const;
     expect(describeNext(status({ schedule: daily, zoneUnknown: true }), NOW)).toMatch(
