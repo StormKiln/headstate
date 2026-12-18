@@ -47,6 +47,11 @@ pub const RECHECK: Duration = Duration::from_secs(60);
 /// when the ordinary schedule would wait longer. A laptop that wakes before
 /// its network is up fails every fetch, and a daily or six-hourly schedule
 /// would then leave the branches stale until the next slot.
+///
+/// Each further no-remote run in a row doubles the wait (15, 30, 60, 120
+/// minutes...), so a machine offline all day is not tried every 15 minutes.
+/// The wait never passes the ordinary interval, and a daily schedule never
+/// retries past its next slot (see [`backoff_ms`], [`streak_before`]).
 pub const RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// How long a run may take before System Health calls the loop stalled: the
@@ -128,6 +133,12 @@ pub struct LastRun {
     pub started_ms: u64,
     pub finished_ms: u64,
     pub outcome: LastOutcome,
+    /// How many scheduled runs in a row, this one included, reached no
+    /// remote under the current setting. 0 for a run that reached one.
+    /// Stored with the run, so the backoff survives a restart; a record
+    /// written before this field existed reads as 0 (see [`failures`]).
+    #[serde(default)]
+    pub consecutive_failed: u32,
 }
 
 /// Why a schedule is refused, in words for the user. Rejected, not
@@ -209,8 +220,62 @@ fn failed(record: &LastRun) -> bool {
     }
 }
 
+/// How many no-remote runs in a row `record` ends. A failed record written
+/// before the count was stored reads as the first.
+fn failures(record: &LastRun) -> u32 {
+    if failed(record) {
+        record.consecutive_failed.max(1)
+    } else {
+        0
+    }
+}
+
+/// The wait after the `n`th no-remote run in a row: [`RETRY`], doubled for
+/// each one after the first. The doubling stops long after any interval's
+/// cap, so a long streak cannot overflow.
+fn backoff_ms(n: u32) -> i64 {
+    let doublings = n.saturating_sub(1).min(20);
+    (RETRY.as_millis() as i64).saturating_mul(1 << doublings)
+}
+
+/// The no-remote streak a run at `now` continues: the last run's, when it
+/// failed under the current setting and, for a daily schedule, no slot has
+/// come round since it started. A slot run starts the count again, so a
+/// daily retry waits 15 minutes after each morning's failure.
+fn streak_before(pref: &SchedulePref, last: Option<&LastRun>, now: &ZonedDateTime) -> u32 {
+    let Some(l) = last.filter(|_| retrying(pref, last, millis(now))) else {
+        return 0;
+    };
+    if let Schedule::Daily { at } = &pref.schedule {
+        let slot_since = parse_time(at)
+            .and_then(|hm| slots_around(now, hm))
+            .is_some_and(|(prev, _)| millis(&prev) > l.started_ms.min(i64::MAX as u64) as i64);
+        if slot_since {
+            return 0;
+        }
+    }
+    failures(l)
+}
+
+/// When the next run is due, and whether that time is an early retry after
+/// runs that reached no remote rather than the ordinary next run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Due {
+    pub at: ZonedDateTime,
+    pub retry: bool,
+}
+
 /// When the next run is due, or `None` when the schedule is off (or holds
 /// a time that cannot be read, which [`load_pref`] already turns into Off).
+pub fn next_due(
+    pref: &SchedulePref,
+    last: Option<&LastRun>,
+    now: &ZonedDateTime,
+) -> Option<ZonedDateTime> {
+    plan(pref, last, now).map(|d| d.at)
+}
+
+/// [`next_due`], saying whether it is a retry.
 ///
 /// A result at or before `now` means due now.
 ///
@@ -220,11 +285,11 @@ fn failed(record: &LastRun) -> bool {
 /// corrected clock, which is the only thing that counts from then on, so
 /// every later turn is ordinary. Capping the anchor instead would be
 /// recomputed, and pushed out again, on every turn.
-pub fn next_due(
-    pref: &SchedulePref,
-    last: Option<&LastRun>,
-    now: &ZonedDateTime,
-) -> Option<ZonedDateTime> {
+///
+/// After runs that reached no remote the wait is the backoff
+/// ([`backoff_ms`]) while that is shorter than the interval, and the
+/// interval once it is not: the cap is the ordinary run, not a retry.
+pub fn plan(pref: &SchedulePref, last: Option<&LastRun>, now: &ZonedDateTime) -> Option<Due> {
     let now_ms = millis(now);
     let interval_ms = match &pref.schedule {
         Schedule::Off => return None,
@@ -237,14 +302,20 @@ pub fn next_due(
     let anchor = stamp(pref.since_ms, now_ms)
         .max(last.map_or(0, |l| l.finished_ms.min(i64::MAX as u64) as i64));
     if last.is_some_and(|l| ahead_of(l.finished_ms, now_ms)) {
-        return Some(now.clone());
+        return Some(Due {
+            at: now.clone(),
+            retry: false,
+        });
     }
-    let interval_ms = if retrying(pref, last, now_ms) {
-        interval_ms.min(RETRY.as_millis() as i64)
-    } else {
-        interval_ms
-    };
-    zoned_from_ms(anchor + interval_ms, now.time_zone())
+    let retry_ms = last
+        .filter(|_| retrying(pref, last, now_ms))
+        .map(|l| backoff_ms(failures(l)))
+        .filter(|&b| b < interval_ms);
+    let wait = retry_ms.unwrap_or(interval_ms);
+    zoned_from_ms(anchor.saturating_add(wait), now.time_zone()).map(|at| Due {
+        at,
+        retry: retry_ms.is_some(),
+    })
 }
 
 /// Whether a recorded time is further ahead of the clock than ordinary
@@ -272,39 +343,54 @@ fn retrying(pref: &SchedulePref, last: Option<&LastRun>, now_ms: i64) -> bool {
     last.is_some_and(|l| failed(l) && l.finished_ms as i64 >= stamp(pref.since_ms, now_ms))
 }
 
+/// The daily slot at or before `now`, and the one after it.
+fn slots_around(now: &ZonedDateTime, (h, m): (u32, u32)) -> Option<(ZonedDateTime, ZonedDateTime)> {
+    let tz = now.time_zone();
+    let today = now.date();
+    let todays = slot(tz, today, h, m)?;
+    Some(if todays <= *now {
+        (todays, slot(tz, today.tomorrow().ok()?, h, m)?)
+    } else {
+        (slot(tz, today.yesterday().ok()?, h, m)?, todays)
+    })
+}
+
 fn daily_due(
     pref: &SchedulePref,
     last: Option<&LastRun>,
     now: &ZonedDateTime,
-    (h, m): (u32, u32),
-) -> Option<ZonedDateTime> {
+    hm: (u32, u32),
+) -> Option<Due> {
     let tz = now.time_zone();
-    let today = now.date();
-    let todays = slot(tz, today, h, m)?;
-    let (prev, next) = if todays <= *now {
-        (todays, slot(tz, today.tomorrow().ok()?, h, m)?)
-    } else {
-        (slot(tz, today.yesterday().ok()?, h, m)?, todays)
-    };
+    let (prev, next) = slots_around(now, hm)?;
     let now_ms = millis(now);
+    let ordinary = |at| Some(Due { at, retry: false });
     let latest = stamp(pref.since_ms, now_ms)
         .max(last.map_or(0, |l| l.started_ms.min(i64::MAX as u64) as i64));
     if last.is_some_and(|l| ahead_of(l.started_ms, now_ms)) {
-        return Some(now.clone());
+        return ordinary(now.clone());
     }
     // A slot that passed since the last run (or since the setting was
     // saved) is missed, so due now.
     if latest < millis(&prev) {
-        return Some(prev);
+        return ordinary(prev);
     }
     // Otherwise the next slot, or an earlier retry of a run that reached
-    // nothing.
+    // nothing, never past that slot.
     match last.filter(|_| retrying(pref, last, now_ms)) {
         Some(l) => {
-            let retry = zoned_from_ms(l.finished_ms as i64 + RETRY.as_millis() as i64, tz)?;
-            Some(retry.min(next))
+            let finished = l.finished_ms.min(i64::MAX as u64) as i64;
+            let retry = zoned_from_ms(finished.saturating_add(backoff_ms(failures(l))), tz)?;
+            if retry < next {
+                Some(Due {
+                    at: retry,
+                    retry: true,
+                })
+            } else {
+                ordinary(next)
+            }
         }
-        None => Some(next),
+        None => ordinary(next),
     }
 }
 
@@ -341,8 +427,16 @@ pub fn store_last(conn: &rusqlite::Connection, last: &LastRun) -> Result<(), Str
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum LastView {
     NotYetRun,
-    Unreadable { reason: String },
+    Unreadable {
+        reason: String,
+    },
     Ran(LastRun),
+    /// The loop's newest run, newer than the stored one because writing it
+    /// down failed. Shown, since the loop anchors on it, but not as stored.
+    Unrecorded {
+        run: LastRun,
+        reason: String,
+    },
 }
 
 /// What `get_repo_update_schedule` returns.
@@ -354,6 +448,9 @@ pub struct Status {
     pub last: LastView,
     /// `None` only when the schedule is off.
     pub next_due_ms: Option<u64>,
+    /// `next_due_ms` is an early retry after runs that reached no remote,
+    /// not the schedule's ordinary next run.
+    pub next_is_retry: bool,
     /// Whether an Update All run, of either origin, is going.
     pub running: bool,
     /// This computer's time zone could not be determined, so a daily time is
@@ -361,23 +458,79 @@ pub struct Status {
     pub zone_unknown: bool,
 }
 
+/// A run the loop made but could not write down, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unrecorded {
+    pub run: LastRun,
+    pub reason: String,
+}
+
+/// The loop's newest run while storing it has failed, for the page: the
+/// loop anchors on it, so the page must show it, and say it is not stored.
+#[derive(Debug)]
+struct Held(std::sync::Mutex<Option<Unrecorded>>);
+
+impl Held {
+    const fn new() -> Self {
+        Held(std::sync::Mutex::new(None))
+    }
+
+    /// After a run was written down (or not): a failed write holds the run,
+    /// a successful one makes the store the record again.
+    fn note(&self, record: &LastRun, write: &Result<(), String>) {
+        let next = write.as_ref().err().map(|reason| Unrecorded {
+            run: record.clone(),
+            reason: reason.clone(),
+        });
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn get(&self) -> Option<Unrecorded> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The process's held run, written by the loop and read by the command.
+static UNRECORDED: Held = Held::new();
+
+/// The last run to show: the stored one, unless the loop holds a newer run
+/// it could not store. That run is what the loop anchors on, so the page
+/// shows it, marked as not stored rather than passed off as the record.
+fn last_view(stored: Result<Option<LastRun>, String>, held: Option<Unrecorded>) -> LastView {
+    match (stored, held) {
+        (Ok(Some(s)), Some(h)) if s.finished_ms >= h.run.finished_ms => LastView::Ran(s),
+        (_, Some(Unrecorded { run, reason })) => LastView::Unrecorded { run, reason },
+        (Ok(Some(s)), None) => LastView::Ran(s),
+        (Ok(None), None) => LastView::NotYetRun,
+        (Err(reason), None) => LastView::Unreadable { reason },
+    }
+}
+
 pub fn status(
     pref: &SchedulePref,
     last: Result<Option<LastRun>, String>,
+    unrecorded: Option<Unrecorded>,
     running: bool,
     now: &ZonedDateTime,
 ) -> Status {
-    let anchor = last.as_ref().ok().and_then(Option::as_ref);
-    let next_due_ms = next_due(pref, anchor, now).map(|d| millis(&d).max(0) as u64);
+    let last = last_view(last, unrecorded);
+    let anchor = match &last {
+        LastView::Ran(l) | LastView::Unrecorded { run: l, .. } => Some(l),
+        LastView::NotYetRun | LastView::Unreadable { .. } => None,
+    };
+    let due = plan(pref, anchor, now);
     Status {
         schedule: pref.schedule.clone(),
         since_ms: pref.since_ms,
-        last: match last {
-            Ok(Some(l)) => LastView::Ran(l),
-            Ok(None) => LastView::NotYetRun,
-            Err(reason) => LastView::Unreadable { reason },
-        },
-        next_due_ms,
+        next_due_ms: due.as_ref().map(|d| millis(&d.at).max(0) as u64),
+        next_is_retry: due.is_some_and(|d| d.retry),
+        last,
         running,
         zone_unknown: now.time_zone().is_unknown(),
     }
@@ -488,11 +641,15 @@ where
     };
     let crossed = task.record_cycle(&[cycle]);
     task.tick(RECHECK);
-    let record = LastRun {
+    let mut record = LastRun {
         started_ms,
         finished_ms,
         outcome,
+        consecutive_failed: 0,
     };
+    if failed(&record) {
+        record.consecutive_failed = streak_before(pref, last, now).saturating_add(1);
+    }
     (Next::Again, Some(record), crossed)
 }
 
@@ -525,7 +682,13 @@ pub fn status_at(
 /// [`status`] from a connection already held, so a command that has just
 /// written the setting reports from that write's own connection.
 pub fn status_of(conn: &rusqlite::Connection, running: bool, now: &ZonedDateTime) -> Status {
-    status(&load_pref(conn), load_last(conn), running, now)
+    status(
+        &load_pref(conn),
+        load_last(conn),
+        UNRECORDED.get(),
+        running,
+        now,
+    )
 }
 
 type Stored = (SchedulePref, Result<Option<LastRun>, String>);
@@ -656,7 +819,9 @@ pub fn spawn(app: tauri::AppHandle) {
                 .await;
             if let Some(record) = record {
                 note_run(&record);
-                note_store_write(&persist(&app, record.clone()).await);
+                let written = persist(&app, record.clone()).await;
+                note_store_write(&written);
+                UNRECORDED.note(&record, &written);
                 held = Some(record);
                 let _ = app.emit(EVENT, ());
             }
@@ -736,6 +901,7 @@ mod tests {
 
     fn ran(started: &ZonedDateTime, finished: &ZonedDateTime) -> LastRun {
         LastRun {
+            consecutive_failed: 0,
             started_ms: ms(started),
             finished_ms: ms(finished),
             outcome: LastOutcome::Done {
@@ -871,11 +1037,11 @@ mod tests {
             .unwrap();
         assert!(unknown.time_zone().is_unknown());
         let p = pref(Schedule::Daily { at: "09:00".into() }, &at(18, 10, 0));
-        let s = status(&p, Ok(None), false, &unknown);
+        let s = status(&p, Ok(None), None, false, &unknown);
         assert!(s.zone_unknown, "the page must be told");
         // The slot is read as UTC: tomorrow 09:00Z.
         assert_eq!(s.next_due_ms, Some(ms(&at(19, 9, 0))));
-        let known = status(&p, Ok(None), false, &at(18, 10, 5));
+        let known = status(&p, Ok(None), None, false, &at(18, 10, 5));
         assert!(!known.zone_unknown);
     }
 
@@ -919,6 +1085,7 @@ mod tests {
             &local(&ny, 2027, 3, 1, 0, 0),
         );
         let last = LastRun {
+            consecutive_failed: 0,
             started_ms: ms(&local(&ny, 2027, 3, 13, 9, 0)),
             finished_ms: ms(&local(&ny, 2027, 3, 13, 9, 5)),
             outcome: LastOutcome::Done {
@@ -934,6 +1101,7 @@ mod tests {
             &local(&ny, 2027, 3, 1, 0, 0),
         );
         let ran_yesterday = LastRun {
+            consecutive_failed: 0,
             started_ms: ms(&local(&ny, 2027, 3, 13, 2, 30)),
             finished_ms: ms(&local(&ny, 2027, 3, 13, 2, 35)),
             outcome: LastOutcome::Done {
@@ -1014,6 +1182,7 @@ mod tests {
 
     fn offline_run(finished: &ZonedDateTime) -> LastRun {
         LastRun {
+            consecutive_failed: 0,
             started_ms: ms(finished),
             finished_ms: ms(finished),
             outcome: LastOutcome::Done {
@@ -1068,12 +1237,446 @@ mod tests {
         assert_eq!(next_due(&p, Some(&ok), &at(18, 9, 31)), Some(at(19, 9, 0)));
     }
 
+    // ---- backoff after runs that reached no remote ----
+
+    /// A run that reached no remote, the `n`th in a row.
+    fn offline_nth(finished: &ZonedDateTime, n: u32) -> LastRun {
+        LastRun {
+            consecutive_failed: n,
+            ..offline_run(finished)
+        }
+    }
+
+    /// The wait after the `n`th no-remote run in a row, in minutes, and
+    /// whether it is reported as a retry.
+    fn wait_after(p: &SchedulePref, n: u32) -> (i64, bool) {
+        let finished = at(18, 9, 0);
+        let due = plan(p, Some(&offline_nth(&finished, n)), &at(18, 9, 1)).unwrap();
+        ((millis(&due.at) - millis(&finished)) / 60_000, due.retry)
+    }
+
+    #[test]
+    fn consecutive_no_remote_runs_back_off_doubling_from_fifteen_minutes() {
+        let p = pref(Schedule::Hours { every: 6 }, &at(18, 0, 0));
+        let got: Vec<_> = (1..=7).map(|n| wait_after(&p, n)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (15, true),
+                (30, true),
+                (60, true),
+                (120, true),
+                (240, true),
+                // The cap: the ordinary interval, which is the normal run.
+                (360, false),
+                (360, false),
+            ]
+        );
+        // A very long streak neither overflows nor passes the interval.
+        assert_eq!(wait_after(&p, u32::MAX), (360, false));
+    }
+
+    #[test]
+    fn the_backoff_is_capped_at_the_interval_for_minutes_and_hours() {
+        let minutes = pref(Schedule::Minutes { every: 45 }, &at(18, 0, 0));
+        let waits: Vec<_> = (1..=4).map(|n| wait_after(&minutes, n).0).collect();
+        assert_eq!(waits, vec![15, 30, 45, 45]);
+        let hourly = pref(Schedule::Hours { every: 1 }, &at(18, 0, 0));
+        let waits: Vec<_> = (1..=4).map(|n| wait_after(&hourly, n).0).collect();
+        assert_eq!(waits, vec![15, 30, 60, 60]);
+        // An interval shorter than the first retry is never stretched to it,
+        // and is the ordinary run, not a retry.
+        let short = pref(Schedule::Minutes { every: 5 }, &at(18, 0, 0));
+        assert_eq!(wait_after(&short, 1), (5, false));
+        assert_eq!(wait_after(&short, 6), (5, false));
+    }
+
+    #[test]
+    fn a_daily_backoff_never_passes_the_next_slot() {
+        let p = pref(Schedule::Daily { at: "09:00".into() }, &at(17, 0, 0));
+        let evening = at(18, 20, 0);
+        // The fifth in a row waits 4 hours: midnight, before tomorrow's slot.
+        let due = plan(&p, Some(&offline_nth(&evening, 5)), &at(18, 20, 1)).unwrap();
+        assert_eq!(
+            due,
+            Due {
+                at: at(19, 0, 0),
+                retry: true
+            }
+        );
+        // The seventh would wait 16 hours, past the slot: the slot it is.
+        let due = plan(&p, Some(&offline_nth(&evening, 7)), &at(18, 20, 1)).unwrap();
+        assert_eq!(
+            due,
+            Due {
+                at: at(19, 9, 0),
+                retry: false
+            }
+        );
+    }
+
+    /// The streak `turn` records for a run that ended as `attempt`, after
+    /// `last`, at `now`.
+    async fn streak_after(
+        p: &SchedulePref,
+        last: Option<&LastRun>,
+        now: &ZonedDateTime,
+        attempt: Attempt,
+    ) -> u32 {
+        let task = Task::new("t");
+        let (_, rec, _, called) = turn_with(&task, p, last, now, attempt).await;
+        assert!(called, "due at {now}");
+        rec.expect("recorded").consecutive_failed
+    }
+
+    fn offline_attempt() -> Attempt {
+        Attempt::Done(report(vec![UpdateResult::Failed { error: "x".into() }]))
+    }
+
+    #[tokio::test]
+    async fn each_no_remote_run_in_a_row_adds_one_and_a_run_that_reaches_a_remote_resets() {
+        let p = pref(Schedule::Hours { every: 6 }, &at(18, 0, 0));
+        assert_eq!(
+            streak_after(&p, None, &at(18, 6, 0), offline_attempt()).await,
+            1
+        );
+        let third = offline_nth(&at(18, 9, 0), 2);
+        let now = at(18, 10, 0);
+        assert_eq!(
+            streak_after(&p, Some(&third), &now, offline_attempt()).await,
+            3
+        );
+        // A run that died counts as one too.
+        let died = Attempt::Failed {
+            reason: "no scan roots".into(),
+            report: None,
+        };
+        assert_eq!(streak_after(&p, Some(&third), &now, died).await, 3);
+        // Reaching a remote, with updates or with refusals, resets.
+        let ok = Attempt::Done(report(vec![UpdateResult::AlreadyLevel]));
+        assert_eq!(streak_after(&p, Some(&third), &now, ok).await, 0);
+        let refused = Attempt::Done(report(vec![
+            UpdateResult::Failed { error: "x".into() },
+            UpdateResult::AlreadyLevel,
+            UpdateResult::Skipped {
+                reason: "dirty".into(),
+            },
+        ]));
+        assert_eq!(streak_after(&p, Some(&third), &now, refused).await, 0);
+        // And then the ordinary interval applies.
+        let back = ran(&now, &now);
+        assert_eq!(
+            plan(&p, Some(&back), &at(18, 10, 1)),
+            Some(Due {
+                at: at(18, 16, 0),
+                retry: false
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_setting_resets_the_backoff() {
+        // Four no-remote runs in a row, then the setting was saved again.
+        let streak = offline_nth(&at(18, 9, 0), 4);
+        let p = pref(Schedule::Hours { every: 6 }, &at(18, 9, 30));
+        // The ordinary first run after a save, not a retry.
+        assert_eq!(
+            plan(&p, Some(&streak), &at(18, 9, 31)),
+            Some(Due {
+                at: at(18, 15, 30),
+                retry: false
+            })
+        );
+        // And the next no-remote run starts the count again.
+        assert_eq!(
+            streak_after(&p, Some(&streak), &at(18, 15, 30), offline_attempt()).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daily_slot_restarts_the_backoff() {
+        let p = pref(Schedule::Daily { at: "09:00".into() }, &at(17, 0, 0));
+        // The seventh retry was last night; this morning's slot run fails.
+        let streak = LastRun {
+            started_ms: ms(&at(18, 20, 0)),
+            ..offline_nth(&at(18, 20, 0), 7)
+        };
+        let n = streak_after(&p, Some(&streak), &at(19, 9, 0), offline_attempt()).await;
+        assert_eq!(n, 1, "the slot run starts the count again");
+        // So the next attempt is 15 minutes after it.
+        let after_slot = offline_nth(&at(19, 9, 0), n);
+        assert_eq!(
+            plan(&p, Some(&after_slot), &at(19, 9, 1)),
+            Some(Due {
+                at: at(19, 9, 15),
+                retry: true
+            })
+        );
+        // A retry before the slot keeps counting.
+        let retry = offline_nth(&at(19, 0, 0), 5);
+        assert_eq!(
+            streak_after(&p, Some(&retry), &at(19, 4, 0), offline_attempt()).await,
+            6
+        );
+    }
+
+    #[test]
+    fn the_backoff_survives_a_restart() {
+        let (_d, path) = db();
+        let p = pref(Schedule::Hours { every: 6 }, &at(18, 0, 0));
+        let third = offline_nth(&at(18, 9, 0), 3);
+        {
+            let conn = open_db(&path).unwrap();
+            store_pref(&conn, &p).unwrap();
+            store_last(&conn, &third).unwrap();
+        }
+        // A new process: nothing held, everything read back.
+        let conn = open_db(&path).unwrap();
+        let s = status_of_at(&conn, None, false, &at(18, 9, 1));
+        assert_eq!(
+            s.next_due_ms,
+            Some(ms(&at(18, 10, 0))),
+            "60 minutes, the third wait"
+        );
+        assert!(s.next_is_retry);
+        // A failed record written before the count existed is one failure.
+        let mut old = serde_json::to_value(offline_run(&at(18, 9, 0))).unwrap();
+        old.as_object_mut().unwrap().remove("consecutiveFailed");
+        settings::set(&conn, settings::keys::REPO_UPDATE_SCHEDULE_LAST, &old).unwrap();
+        let s = status_of_at(&conn, None, false, &at(18, 9, 1));
+        assert_eq!(s.next_due_ms, Some(ms(&at(18, 9, 15))));
+    }
+
+    #[test]
+    fn the_status_marks_a_retry_apart_from_the_normal_next_run() {
+        let p = pref(Schedule::Hours { every: 6 }, &at(18, 0, 0));
+        let off = offline_nth(&at(18, 9, 0), 1);
+        let s = status(&p, Ok(Some(off)), None, false, &at(18, 9, 1));
+        assert_eq!(
+            (s.next_due_ms, s.next_is_retry),
+            (Some(ms(&at(18, 9, 15))), true)
+        );
+        let ok = ran(&at(18, 9, 0), &at(18, 9, 0));
+        let s = status(&p, Ok(Some(ok)), None, false, &at(18, 9, 1));
+        assert_eq!(
+            (s.next_due_ms, s.next_is_retry),
+            (Some(ms(&at(18, 15, 0))), false)
+        );
+    }
+
+    // ---- a run the loop holds but could not store ----
+
+    #[test]
+    fn the_page_shows_the_run_the_loop_holds_when_storing_it_failed_and_says_so() {
+        let p = pref(Schedule::Hours { every: 2 }, &at(18, 0, 0));
+        let stored = ran(&at(18, 6, 0), &at(18, 6, 1));
+        let newer = ran(&at(18, 9, 0), &at(18, 9, 1));
+        let held = Unrecorded {
+            run: newer.clone(),
+            reason: "database is locked".into(),
+        };
+        let s = status(
+            &p,
+            Ok(Some(stored.clone())),
+            Some(held.clone()),
+            false,
+            &at(18, 9, 2),
+        );
+        assert_eq!(
+            s.last,
+            LastView::Unrecorded {
+                run: newer.clone(),
+                reason: "database is locked".into()
+            }
+        );
+        // The time the loop will act on: two hours after the held run, not
+        // after the stored one (which would be 08:01, due now).
+        assert_eq!(s.next_due_ms, Some(ms(&at(18, 11, 1))));
+        // Also over a record that cannot be read, or none.
+        let s = status(
+            &p,
+            Err("junk".into()),
+            Some(held.clone()),
+            false,
+            &at(18, 9, 2),
+        );
+        assert!(
+            matches!(s.last, LastView::Unrecorded { .. }),
+            "{:?}",
+            s.last
+        );
+        let s = status(&p, Ok(None), Some(held.clone()), false, &at(18, 9, 2));
+        assert!(
+            matches!(s.last, LastView::Unrecorded { .. }),
+            "{:?}",
+            s.last
+        );
+        // A stored run at least as new wins: it is the record.
+        let later = ran(&at(18, 10, 0), &at(18, 10, 1));
+        let s = status(
+            &p,
+            Ok(Some(later.clone())),
+            Some(held),
+            false,
+            &at(18, 10, 2),
+        );
+        assert_eq!(s.last, LastView::Ran(later));
+    }
+
+    #[test]
+    fn a_failed_write_is_held_and_a_later_successful_one_clears_it() {
+        let held = Held::new();
+        assert_eq!(held.get(), None);
+        let first = ran(&at(18, 9, 0), &at(18, 9, 1));
+        held.note(&first, &Err("disk full".into()));
+        assert_eq!(
+            held.get(),
+            Some(Unrecorded {
+                run: first,
+                reason: "disk full".into()
+            })
+        );
+        let second = ran(&at(18, 11, 0), &at(18, 11, 1));
+        held.note(&second, &Ok(()));
+        assert_eq!(held.get(), None, "stored, so the store is the record again");
+    }
+
+    #[test]
+    fn the_unrecorded_view_serializes_with_its_run_and_reason() {
+        let v = LastView::Unrecorded {
+            run: ran(&at(18, 9, 0), &at(18, 9, 1)),
+            reason: "disk full".into(),
+        };
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["state"], "unrecorded");
+        assert_eq!(json["reason"], "disk full");
+        assert_eq!(json["run"]["consecutiveFailed"], 0);
+    }
+
+    // ---- a real time zone, across its transitions (America/New_York) ----
+
+    /// `n` minutes after `from`.
+    fn plus_min(from: &ZonedDateTime, n: i64) -> ZonedDateTime {
+        from.checked_add(SignedDuration::from_mins(n)).unwrap()
+    }
+
+    #[test]
+    fn an_hourly_schedule_waits_one_real_hour_across_both_transitions() {
+        let ny = new_york();
+        let p = pref(Schedule::Hours { every: 1 }, &local(&ny, 2027, 3, 1, 0, 0));
+        // Spring forward: 01:30 EST + 1 h is 03:30 EDT, one real hour.
+        let before = local(&ny, 2027, 3, 14, 1, 30);
+        let due = next_due(&p, Some(&ran(&before, &before)), &plus_min(&before, 1)).unwrap();
+        assert_eq!(due.timestamp().to_string(), "2027-03-14T07:30:00Z");
+        assert_eq!((due.hour(), due.minute()), (3, 30));
+        // Fall back: the first 01:30 (EDT) + 1 h is the second 01:30 (EST).
+        let first = local(&ny, 2027, 11, 7, 1, 30);
+        assert_eq!(first.timestamp().to_string(), "2027-11-07T05:30:00Z");
+        let due = next_due(&p, Some(&ran(&first, &first)), &plus_min(&first, 1)).unwrap();
+        assert_eq!(due.timestamp().to_string(), "2027-11-07T06:30:00Z");
+        assert_eq!((due.hour(), due.minute()), (1, 30));
+    }
+
+    #[test]
+    fn a_daily_slot_in_the_repeated_hour_runs_once_not_twice() {
+        let ny = new_york();
+        let p = pref(
+            Schedule::Daily { at: "01:30".into() },
+            &local(&ny, 2027, 11, 1, 0, 0),
+        );
+        // It ran at the first 01:30 (EDT).
+        let first = local(&ny, 2027, 11, 7, 1, 30);
+        let last = ran(&first, &plus_min(&first, 1));
+        // Every minute through the repeated hour, including the second
+        // 01:30 (EST, an hour later), nothing is due until tomorrow's.
+        let tomorrow = "2027-11-08T06:30:00Z";
+        for m in 2..=120 {
+            let now = plus_min(&first, m);
+            let due = next_due(&p, Some(&last), &now).unwrap();
+            assert_eq!(due.timestamp().to_string(), tomorrow, "at {now}");
+        }
+    }
+
+    #[test]
+    fn a_daily_slot_in_the_gap_runs_at_the_transition_and_once() {
+        let ny = new_york();
+        let p = pref(
+            Schedule::Daily { at: "02:30".into() },
+            &local(&ny, 2027, 3, 1, 0, 0),
+        );
+        let yesterday = local(&ny, 2027, 3, 13, 2, 30);
+        let last = ran(&yesterday, &plus_min(&yesterday, 1));
+        // Asleep through the gap: woken at 04:00 EDT, the missed slot (the
+        // transition, 07:00Z) is due now.
+        let woke = local(&ny, 2027, 3, 14, 4, 0);
+        let due = next_due(&p, Some(&last), &woke).unwrap();
+        assert_eq!(due.timestamp().to_string(), "2027-03-14T07:00:00Z");
+        // Run at the transition: the rest of the day waits for tomorrow's
+        // 02:30, which is EDT and exists.
+        let ran_at = local(&ny, 2027, 3, 14, 3, 0);
+        let today = ran(&ran_at, &plus_min(&ran_at, 1));
+        for m in [2, 30, 60, 600] {
+            let now = plus_min(&ran_at, m);
+            let due = next_due(&p, Some(&today), &now).unwrap();
+            assert_eq!(
+                due.timestamp().to_string(),
+                "2027-03-15T06:30:00Z",
+                "at {now}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daily_slot_in_the_gap_is_run_once_by_the_loop_across_the_transition() {
+        // The scheduler's turn, minute by minute through the spring-forward,
+        // with the record each run writes: exactly one run, at the transition.
+        let ny = new_york();
+        let p = pref(
+            Schedule::Daily { at: "02:30".into() },
+            &local(&ny, 2027, 3, 13, 12, 0),
+        );
+        let task = Task::new("t");
+        let mut last: Option<LastRun> = None;
+        let mut runs = vec![];
+        let start = local(&ny, 2027, 3, 14, 1, 0);
+        for m in 0..=180 {
+            let now = plus_min(&start, m);
+            let (_, rec, _, called) = turn_with(
+                &task,
+                &p,
+                last.as_ref(),
+                &now,
+                Attempt::Done(report(vec![UpdateResult::AlreadyLevel])),
+            )
+            .await;
+            if called {
+                runs.push(now.timestamp().to_string());
+                // The record as the clock of this test reads it.
+                let mut rec = rec.unwrap();
+                rec.started_ms = ms(&now);
+                rec.finished_ms = ms(&now);
+                last = Some(rec);
+            }
+        }
+        assert_eq!(runs, vec!["2027-03-14T07:00:00Z".to_string()]);
+    }
+
     // ---- persistence ----
 
     fn db() -> (TempDir, std::path::PathBuf) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("t.db");
         (dir, path)
+    }
+
+    fn status_of_at(
+        conn: &rusqlite::Connection,
+        unrecorded: Option<Unrecorded>,
+        running: bool,
+        now: &ZonedDateTime,
+    ) -> Status {
+        status(&load_pref(conn), load_last(conn), unrecorded, running, now)
     }
 
     #[test]
@@ -1126,6 +1729,7 @@ mod tests {
         let s = status(
             &pref(Schedule::Hours { every: 1 }, &at(18, 9, 0)),
             load_last(&conn),
+            None,
             false,
             &at(18, 9, 30),
         );
@@ -1140,10 +1744,16 @@ mod tests {
     #[test]
     fn status_says_not_yet_run_and_when_next() {
         let p = pref(Schedule::Hours { every: 2 }, &at(18, 10, 0));
-        let s = status(&p, Ok(None), false, &at(18, 10, 5));
+        let s = status(&p, Ok(None), None, false, &at(18, 10, 5));
         assert_eq!(s.last, LastView::NotYetRun);
         assert_eq!(s.next_due_ms, Some(ms(&at(18, 12, 0))));
-        let off = status(&SchedulePref::default(), Ok(None), false, &at(18, 10, 5));
+        let off = status(
+            &SchedulePref::default(),
+            Ok(None),
+            None,
+            false,
+            &at(18, 10, 5),
+        );
         assert_eq!(off.next_due_ms, None);
     }
 

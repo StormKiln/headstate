@@ -2140,22 +2140,30 @@ export interface RepoUpdateLastRun {
   startedMs: number;
   finishedMs: number;
   outcome: RepoUpdateLastOutcome;
+  /// Scheduled runs in a row, this one included, that reached no remote; 0
+  /// for a run that reached one. Drives the retry backoff.
+  consecutiveFailed: number;
 }
 
 /// The scheduled Update All, as the desktop reports it.
 ///
-/// `last` keeps three states apart: never run (`notYetRun`, which is not
-/// "updated 0"), a record that could not be read (`unreadable`), and a run
-/// (`ran`). `nextDueMs` is null only when the schedule is off; in the past
-/// it means due now. `running` is any Update All run, scheduled or not.
+/// `last` keeps four states apart: never run (`notYetRun`, which is not
+/// "updated 0"), a record that could not be read (`unreadable`), a stored
+/// run (`ran`), and a newer run the desktop made but could not store
+/// (`unrecorded`, with why). `nextDueMs` is null only when the schedule is
+/// off; in the past it means due now. `nextIsRetry` marks it as an early
+/// retry after runs that reached no remote, not the ordinary next run.
+/// `running` is any Update All run, scheduled or not.
 export interface RepoUpdateScheduleStatus {
   schedule: RepoUpdateSchedule;
   sinceMs: number;
   last:
     | { state: "notYetRun" }
     | { state: "unreadable"; reason: string }
-    | ({ state: "ran" } & RepoUpdateLastRun);
+    | ({ state: "ran" } & RepoUpdateLastRun)
+    | { state: "unrecorded"; run: RepoUpdateLastRun; reason: string };
   nextDueMs: number | null;
+  nextIsRetry: boolean;
   running: boolean;
   /// This computer's time zone could not be determined, so a daily time is
   /// read as UTC.

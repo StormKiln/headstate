@@ -24,6 +24,7 @@ const off = (): RepoUpdateScheduleStatus => ({
   sinceMs: 0,
   last: { state: "notYetRun" },
   nextDueMs: null,
+  nextIsRetry: false,
   running: false,
   zoneUnknown: false,
 });
@@ -90,8 +91,10 @@ describe("UpdateScheduleControl", () => {
 
     hook({ ...off(), schedule: { kind: "hours", every: 1 } }, set);
     rerender(<UpdateScheduleControl />);
+    const hours = screen.getByLabelText("Hours between updates");
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Hours between updates"), { target: { value: "2" } });
+      fireEvent.change(hours, { target: { value: "2" } });
+      fireEvent.blur(hours);
     });
     expect(set).toHaveBeenLastCalledWith({ kind: "hours", every: 2 });
   });
@@ -113,11 +116,107 @@ describe("UpdateScheduleControl", () => {
     const input = screen.getByLabelText("Minutes between updates") as HTMLInputElement;
     await act(async () => {
       fireEvent.change(input, { target: { value: "2" } });
+      fireEvent.blur(input);
     });
     expect(set).toHaveBeenCalledWith({ kind: "minutes", every: 2 });
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe("minutes must be between 5 and 1440");
     expect(input.value).toBe("2");
+  });
+
+  /// Saving per keystroke stored the prefix of what was being typed: "30"
+  /// flashed the 5-minute refusal after the "3", and "12" briefly saved 1.
+  it("typing 30 saves nothing and shows no refusal until the value is committed", async () => {
+    const set = vi.fn().mockResolvedValue(off());
+    hook({ ...off(), schedule: { kind: "minutes", every: 15 } }, set);
+    render(<UpdateScheduleControl />);
+    const input = screen.getByLabelText("Minutes between updates") as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "3" } });
+    });
+    expect(set).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "30" } });
+    });
+    expect(set).not.toHaveBeenCalled();
+    expect(input.value).toBe("30");
+    await act(async () => {
+      fireEvent.blur(input);
+    });
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(set).toHaveBeenCalledWith({ kind: "minutes", every: 30 });
+  });
+
+  it("Enter commits once; the blur that follows does not save it again", async () => {
+    const set = vi.fn().mockResolvedValue(off());
+    hook({ ...off(), schedule: { kind: "hours", every: 1 } }, set);
+    render(<UpdateScheduleControl />);
+    const input = screen.getByLabelText("Hours between updates");
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "1" } });
+      fireEvent.change(input, { target: { value: "12" } });
+    });
+    expect(set).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+    });
+    expect(set.mock.calls).toEqual([[{ kind: "hours", every: 12 }]]);
+  });
+
+  /// Every save re-stamps when the setting was made, which pushes the next
+  /// run out: leaving the field unchanged must not do that.
+  it("leaving the field without a change saves nothing", async () => {
+    const set = vi.fn().mockResolvedValue(off());
+    hook({ ...off(), schedule: { kind: "hours", every: 3 } }, set);
+    render(<UpdateScheduleControl />);
+    const input = screen.getByLabelText("Hours between updates");
+    await act(async () => {
+      fireEvent.focus(input);
+      fireEvent.blur(input);
+      fireEvent.change(input, { target: { value: "3" } });
+      fireEvent.blur(input);
+    });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it("an empty field is refused on commit with the range, and nothing is saved", async () => {
+    const set = vi.fn().mockResolvedValue(off());
+    hook({ ...off(), schedule: { kind: "minutes", every: 30 } }, set);
+    render(<UpdateScheduleControl />);
+    const input = screen.getByLabelText("Minutes between updates");
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "" } });
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => {
+      fireEvent.blur(input);
+    });
+    expect(set).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe("minutes must be a whole number from 5 to 1440");
+  });
+
+  it("says a run that could not be saved is not saved, and opens its report", () => {
+    hook({
+      ...off(),
+      schedule: { kind: "hours", every: 1 },
+      last: {
+        state: "unrecorded",
+        run: {
+          startedMs: Date.now() - 60_000,
+          finishedMs: Date.now() - 30_000,
+          outcome: { state: "done", report: report() },
+          consecutiveFailed: 0,
+        },
+        reason: "database is locked",
+      },
+      nextDueMs: Date.now() + 3_600_000,
+    });
+    render(<UpdateScheduleControl />);
+    expect(screen.getByText(/\(not saved: database is locked\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("Skipped")).toBeTruthy();
   });
 
   it("says not yet run and when next, never zero", () => {
@@ -142,6 +241,7 @@ describe("UpdateScheduleControl", () => {
         startedMs: Date.now() - 60_000,
         finishedMs: Date.now() - 30_000,
         outcome: { state: "done", report: report() },
+        consecutiveFailed: 0,
       },
       nextDueMs: Date.now() + 3_600_000,
     });

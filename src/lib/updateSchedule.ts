@@ -1,4 +1,4 @@
-import type { RepoUpdateScheduleStatus } from "@/api/tauri";
+import type { RepoUpdateLastRun, RepoUpdateScheduleStatus } from "@/api/tauri";
 import { summarise } from "@/lib/updateAll";
 
 /// Reading the scheduled Update All's status (#2108).
@@ -26,7 +26,16 @@ function when(ms: number, now: number): string {
   return `${new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" })} ${timeOf(ms)}`;
 }
 
-/// The last automatic run, or null while the schedule is off.
+function describeRun(run: RepoUpdateLastRun, now: number): string {
+  const at = when(run.finishedMs, now);
+  return run.outcome.state === "done"
+    ? `Last automatic run: ${at} — ${summarise(run.outcome.report)}`
+    : `Last automatic run: ${at} — did not finish: ${run.outcome.reason}`;
+}
+
+/// The last automatic run, or null while the schedule is off. A run the
+/// desktop could not store is still the one it schedules from, so it is
+/// shown, and said not to be saved rather than passed off as the record.
 export function describeLast(status: RepoUpdateScheduleStatus, now: number): string | null {
   if (status.schedule.kind === "off") return null;
   const last = status.last;
@@ -35,13 +44,17 @@ export function describeLast(status: RepoUpdateScheduleStatus, now: number): str
       return "Last automatic run: not yet run";
     case "unreadable":
       return `Last automatic run: could not be read (${last.reason})`;
-    case "ran": {
-      const at = when(last.finishedMs, now);
-      return last.outcome.state === "done"
-        ? `Last automatic run: ${at} — ${summarise(last.outcome.report)}`
-        : `Last automatic run: ${at} — did not finish: ${last.outcome.reason}`;
-    }
+    case "ran":
+      return describeRun(last, now);
+    case "unrecorded":
+      return `${describeRun(last.run, now)} (not saved: ${last.reason})`;
   }
+}
+
+/// The report of the last automatic run, stored or not, when it has one.
+export function lastReport(status: RepoUpdateScheduleStatus) {
+  const run = status.last.state === "ran" ? status.last : status.last.state === "unrecorded" ? status.last.run : null;
+  return run?.outcome.report ?? null;
 }
 
 /// When the next run is due, or null while the schedule is off. A time in
@@ -55,7 +68,11 @@ export function describeNext(status: RepoUpdateScheduleStatus, now: number): str
       status.zoneUnknown && status.schedule.kind === "daily"
         ? " (this computer's time zone is unknown: the daily time is read as UTC)"
         : "";
-    return `Next: ${when(status.nextDueMs, now)}${note}`;
+    // An early retry after runs that reached no remote is not the
+    // schedule's ordinary next run, and is not presented as one.
+    return status.nextIsRetry
+      ? `Next: retry ${when(status.nextDueMs, now)}${note} (the last run reached no remote)`
+      : `Next: ${when(status.nextDueMs, now)}${note}`;
   }
   // Due, and the run that would satisfy it is going: not "due now", which
   // would read as stuck for the whole of a long run.

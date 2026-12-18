@@ -441,6 +441,24 @@ A run that reached no remote is logged once, with a reminder every ten
 minutes while it keeps failing, and shows in System Health after two in
 a row. It never raises a pop-up.
 
+If the last run could not be saved, the line still shows it, since it is
+the run the next one is counted from, and says *not saved* with why.
+
+### When no remote can be reached
+
+A run that reached no remote at all (offline, say) is tried again
+sooner than the schedule would: **15 minutes** later, then 30, 60, 120
+and so on, doubling for each run in a row that reaches nothing. The wait
+never grows past the schedule's own interval, and a daily schedule never
+waits past its next daily time, which starts the count again at 15
+minutes. The line under the control says *Next: retry* while it is
+waiting to retry.
+
+Any run that reaches a remote, even one that only skips repositories,
+returns to the ordinary schedule, and so does changing the setting. The
+count is kept with the last run, so quitting and reopening Headstate
+does not reset it.
+
 ### Times
 
 *Daily at* is the desktop's local time. A phone in another time zone

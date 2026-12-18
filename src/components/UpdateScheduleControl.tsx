@@ -1,7 +1,7 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useRepoUpdateSchedule } from "@/api/hooks";
 import type { RepoUpdateSchedule } from "@/api/tauri";
-import { describeLast, describeNext, HOURS_BOUNDS, MINUTES_BOUNDS } from "@/lib/updateSchedule";
+import { describeLast, describeNext, HOURS_BOUNDS, lastReport as reportOf, MINUTES_BOUNDS } from "@/lib/updateSchedule";
 import { HelpButton } from "./HelpButton";
 import { UpdateAllReportPanel } from "./UpdateAllReportPanel";
 
@@ -22,12 +22,19 @@ const DEFAULTS: Record<Exclude<Kind, "off">, RepoUpdateSchedule> = {
 /// value out of range is refused by the desktop with its own message,
 /// shown as it came -- the inputs carry the same bounds, but the desktop
 /// is the authority and nothing here clamps what was typed.
+///
+/// The interval is saved when it is committed (Enter, or leaving the
+/// field), not per keystroke: the prefix of a number being typed is not a
+/// setting, and each save re-stamps when the schedule was set. A debounce
+/// was not used because a pause mid-number would still save the prefix.
 export function UpdateScheduleControl() {
   const { data, error: readError, set } = useRepoUpdateSchedule();
   const selectId = useId();
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [details, setDetails] = useState(false);
+  // The text last sent, so the blur after an Enter does not send it again.
+  const committed = useRef<string | null>(null);
   // The clock the status line is read against, moved on twice a minute so
   // "Next: due now" is not frozen at the moment of the last render.
   const [now, setNow] = useState(() => Date.now());
@@ -67,19 +74,34 @@ export function UpdateScheduleControl() {
     save(kind === "off" ? { kind: "off" } : DEFAULTS[kind]);
   };
 
-  const changeEvery = (kind: "minutes" | "hours", text: string) => {
-    setDraft(text);
-    if (/^\d+$/.test(text)) save({ kind, every: Number(text) });
-  };
-
   const interval = schedule.kind === "minutes" || schedule.kind === "hours" ? schedule : null;
   const bounds = interval?.kind === "minutes" ? MINUTES_BOUNDS : HOURS_BOUNDS;
+
+  const changeEvery = (text: string) => {
+    committed.current = null;
+    setError(null);
+    setDraft(text);
+  };
+
+  const commitEvery = () => {
+    if (!interval || draft === null || draft === committed.current) return;
+    const text = draft.trim();
+    if (text === String(interval.every)) {
+      setDraft(null);
+      return;
+    }
+    committed.current = draft;
+    if (!/^\d+$/.test(text)) {
+      setError(`${interval.kind} must be a whole number from ${bounds.min} to ${bounds.max}`);
+      return;
+    }
+    save({ kind: interval.kind, every: Number(text) });
+  };
 
   const last = describeLast(data, now);
   const next = describeNext(data, now);
   const line = [last, next].filter(Boolean).join(" · ");
-  const lastReport =
-    data.last.state === "ran" ? (data.last.outcome.report ?? null) : null;
+  const lastReport = reportOf(data);
 
   return (
     <div className="mt-2 text-xs text-[#8b949e]">
@@ -103,7 +125,11 @@ export function UpdateScheduleControl() {
             min={bounds.min}
             max={bounds.max}
             value={draft ?? String(interval.every)}
-            onChange={(e) => changeEvery(interval.kind, e.target.value)}
+            onChange={(e) => changeEvery(e.target.value)}
+            onBlur={commitEvery}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitEvery();
+            }}
             className="w-20 rounded-md border border-[#30363d] bg-transparent px-2 py-1 text-[#e6edf3]"
           />
         ) : null}

@@ -3836,6 +3836,12 @@ const REPO_UPDATE_SCHEDULE_POLL_MS = 60_000;
 /// re-read. The Update All registry is re-read too: a run the user did not
 /// start shows as running on an open page as soon as it begins, instead of
 /// once its first repository finishes.
+/// The schedule saves in flight, one after another. The desktop runs each
+/// off its main thread, so two sent together can land in either order and
+/// leave the earlier value stored; sent in turn, the last one made wins.
+/// Module-wide, since every control writes the same one setting.
+let repoScheduleSaves: Promise<unknown> = Promise.resolve();
+
 export function useRepoUpdateSchedule() {
   const qc = useQueryClient();
   const query = useQuery({
@@ -3869,10 +3875,14 @@ export function useRepoUpdateSchedule() {
     };
   }, [qc]);
   const set = useCallback(
-    async (schedule: Parameters<typeof setRepoUpdateSchedule>[0]) => {
-      const status = await setRepoUpdateSchedule(schedule);
-      qc.setQueryData(REPO_UPDATE_SCHEDULE_KEY, status);
-      return status;
+    (schedule: Parameters<typeof setRepoUpdateSchedule>[0]) => {
+      const run = repoScheduleSaves.then(async () => {
+        const status = await setRepoUpdateSchedule(schedule);
+        qc.setQueryData(REPO_UPDATE_SCHEDULE_KEY, status);
+        return status;
+      });
+      repoScheduleSaves = run.catch(() => undefined);
+      return run;
     },
     [qc],
   );
