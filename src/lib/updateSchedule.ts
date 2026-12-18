@@ -7,6 +7,12 @@ import { summarise } from "@/lib/updateAll";
 /// taken, which is not a reading of zero. A record that could not be read
 /// says so and why, rather than passing for "not yet run".
 
+/// What the inputs advertise. The desktop refuses anything outside these and
+/// says so; `updateSchedule.test.ts` reads `repos/schedule.rs` and fails if
+/// the two drift.
+export const MINUTES_BOUNDS = { min: 5, max: 1440 } as const;
+export const HOURS_BOUNDS = { min: 1, max: 168 } as const;
+
 const timeOf = (ms: number) =>
   new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -42,5 +48,8 @@ export function describeLast(status: RepoUpdateScheduleStatus, now: number): str
 /// the past is waiting for a busy slot or the next re-check: due now.
 export function describeNext(status: RepoUpdateScheduleStatus, now: number): string | null {
   if (status.schedule.kind === "off" || status.nextDueMs === null) return null;
-  return status.nextDueMs <= now ? "Next: due now" : `Next: ${when(status.nextDueMs, now)}`;
+  if (status.nextDueMs > now) return `Next: ${when(status.nextDueMs, now)}`;
+  // Due, and the run that would satisfy it is going: not "due now", which
+  // would read as stuck for the whole of a long run.
+  return status.running ? "Next: after the current run" : "Next: due now";
 }

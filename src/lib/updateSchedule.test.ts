@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RepoUpdateScheduleStatus, UpdateAllReport } from "@/api/tauri";
-import { describeLast, describeNext } from "./updateSchedule";
+import scheduleRs from "../../src-tauri/src/repos/schedule.rs?raw";
+import { describeLast, describeNext, HOURS_BOUNDS, MINUTES_BOUNDS } from "./updateSchedule";
 
 const NOW = new Date(2026, 11, 18, 12, 0, 0).getTime();
 const HOUR = 3_600_000;
@@ -63,7 +64,22 @@ describe("describeLast", () => {
   });
 });
 
+describe("the bounds the inputs advertise", () => {
+  const rust = (name: string) => Number(new RegExp(`pub const ${name}: u32 = (\\d+);`).exec(scheduleRs)?.[1]);
+
+  it("are the desktop's own", () => {
+    expect(MINUTES_BOUNDS).toEqual({ min: rust("MIN_MINUTES"), max: rust("MAX_MINUTES") });
+    expect(HOURS_BOUNDS).toEqual({ min: rust("MIN_HOURS"), max: rust("MAX_HOURS") });
+  });
+});
+
 describe("describeNext", () => {
+  it("does not say due now while a run is going; it says what it is waiting for", () => {
+    expect(describeNext(status({ nextDueMs: NOW - 1_000, running: true }), NOW)).toBe(
+      "Next: after the current run",
+    );
+  });
+
   it("says nothing while off", () => {
     expect(describeNext(status({ schedule: { kind: "off" }, nextDueMs: null }), NOW)).toBeNull();
   });

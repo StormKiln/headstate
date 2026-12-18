@@ -2804,21 +2804,21 @@ fn set_cleanup_prefs_blocking(
 /// The scheduled Update All: the setting, the last automatic run and when
 /// the next is due (#2108).
 #[tauri::command]
-pub async fn get_repo_update_schedule(app: AppHandle) -> crate::repos::schedule::Status {
+pub async fn get_repo_update_schedule(
+    app: AppHandle,
+) -> Result<crate::repos::schedule::Status, String> {
     off_main_thread(move || repo_update_schedule_status(&app)).await
 }
 
-fn repo_update_schedule_status(app: &AppHandle) -> crate::repos::schedule::Status {
-    use crate::repos::schedule;
+/// An `Err` when the settings cannot be opened: the schedule is then not
+/// known, and answering "Off" would be a confident statement about a
+/// setting nobody read.
+fn repo_update_schedule_status(app: &AppHandle) -> Result<crate::repos::schedule::Status, String> {
     let running = matches!(
         app.state::<crate::repos::runs::UpdateAllRuns>().state(),
         Some(crate::repos::runs::UpdateAllState::Running { .. })
     );
-    let (pref, last) = match open_db(&db_path(app)) {
-        Ok(conn) => (schedule::load_pref(&conn), schedule::load_last(&conn)),
-        Err(e) => (Default::default(), Err(e.to_string())),
-    };
-    schedule::status(&pref, last, running, &chrono::Local::now())
+    crate::repos::schedule::status_at(&db_path(app), running, &chrono::Local::now())
 }
 
 /// Change the schedule. Validated, not clamped; the backend stamps when it
@@ -2839,7 +2839,7 @@ pub async fn set_repo_update_schedule(
         schedule::store_pref(&conn, &pref)?;
         schedule::wake();
         let _ = app.emit(schedule::EVENT, ());
-        Ok(repo_update_schedule_status(&app))
+        repo_update_schedule_status(&app)
     })
     .await
 }
@@ -8328,13 +8328,13 @@ pub(crate) async fn run_update_all(
     origin: crate::repos::runs::Origin,
 ) -> Result<crate::worktrees::UpdateAllReport, crate::repos::runs::UpdateAllError> {
     use crate::repos::runs::UpdateAllError;
-    let scope = discovery_scope(app).await.map_err(UpdateAllError::Failed)?;
+    let scope = discovery_scope(app).await.map_err(UpdateAllError::failed)?;
 
     // The scan first, and on the blocking pool: it walks the scan roots
     // and spawns a `git worktree list` per repository.
     let scan = tauri::async_runtime::spawn_blocking(move || scope.scan())
         .await
-        .map_err(|e| UpdateAllError::Failed(format!("could not scan for repositories: {e}")))?;
+        .map_err(|e| UpdateAllError::failed(format!("could not scan for repositories: {e}")))?;
 
     // The MAIN CHECKOUT of each repository, which is what the button is
     // about. A repository's other worktrees are branches the user is
@@ -8415,9 +8415,12 @@ pub(crate) async fn run_update_all(
                 .take(run_total)
                 .filter(|o| !matches!(o.result, crate::worktrees::UpdateResult::NotAttempted))
                 .count();
-            return Err(UpdateAllError::Failed(format!(
-                "the update run failed to finish after {attempted} of {run_total} repositories: {e}"
-            )));
+            return Err(UpdateAllError::Failed {
+                reason: format!(
+                    "the update run failed to finish after {attempted} of {run_total} repositories: {e}"
+                ),
+                partial: Some(failed),
+            });
         }
     };
     report.diagnostics = diagnostics;
