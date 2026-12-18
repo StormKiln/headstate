@@ -356,6 +356,9 @@ pub struct Status {
     pub next_due_ms: Option<u64>,
     /// Whether an Update All run, of either origin, is going.
     pub running: bool,
+    /// This computer's time zone could not be determined, so a daily time is
+    /// read as UTC. Said, not hidden: the page qualifies the time it shows.
+    pub zone_unknown: bool,
 }
 
 pub fn status(
@@ -376,6 +379,7 @@ pub fn status(
         },
         next_due_ms,
         running,
+        zone_unknown: now.time_zone().is_unknown(),
     }
 }
 
@@ -604,6 +608,27 @@ async fn pause(next: Next) {
     }
 }
 
+/// The log-dedup key for a local time zone that cannot be determined.
+const ZONE_KEY: &str = "repo_schedule.zone";
+
+/// Now, in this computer's zone. When the zone cannot be determined jiff
+/// falls back to UTC; that is said once in the log and on the page
+/// ([`Status::zone_unknown`]) rather than left to look like a wrong time.
+pub fn local_now() -> ZonedDateTime {
+    use crate::log_dedup::{log_cleared, log_while};
+    let now = ZonedDateTime::now();
+    if now.time_zone().is_unknown() {
+        log_while!(
+            warn,
+            ZONE_KEY,
+            "the local time zone is unknown: a daily update time is read as UTC"
+        );
+    } else {
+        log_cleared!(ZONE_KEY, "the local time zone is known again");
+    }
+    now
+}
+
 /// Start once at desktop setup.
 pub fn spawn(app: tauri::AppHandle) {
     use crate::background::{announce_degraded, REPO_SCHEDULE};
@@ -624,14 +649,11 @@ pub fn spawn(app: tauri::AppHandle) {
             note_store_read(None);
             // An unreadable record anchors on the setting alone.
             let anchor = anchor_record(held.as_ref(), stored.ok().flatten());
-            let (next, record, crossed) = turn(
-                &REPO_SCHEDULE,
-                &pref,
-                anchor.as_ref(),
-                &ZonedDateTime::now(),
-                || attempt(&app),
-            )
-            .await;
+            let (next, record, crossed) =
+                turn(&REPO_SCHEDULE, &pref, anchor.as_ref(), &local_now(), || {
+                    attempt(&app)
+                })
+                .await;
             if let Some(record) = record {
                 note_run(&record);
                 note_store_write(&persist(&app, record.clone()).await);
@@ -839,6 +861,22 @@ mod tests {
 
     fn new_york() -> TimeZone {
         TimeZone::get("America/New_York").unwrap()
+    }
+
+    #[test]
+    fn an_unknown_local_zone_is_reported_not_hidden_and_reads_the_time_as_utc() {
+        let unknown = DateTime::new(2026, 12, 18, 10, 5, 0, 0)
+            .unwrap()
+            .to_zoned_datetime(TimeZone::unknown())
+            .unwrap();
+        assert!(unknown.time_zone().is_unknown());
+        let p = pref(Schedule::Daily { at: "09:00".into() }, &at(18, 10, 0));
+        let s = status(&p, Ok(None), false, &unknown);
+        assert!(s.zone_unknown, "the page must be told");
+        // The slot is read as UTC: tomorrow 09:00Z.
+        assert_eq!(s.next_due_ms, Some(ms(&at(19, 9, 0))));
+        let known = status(&p, Ok(None), false, &at(18, 10, 5));
+        assert!(!known.zone_unknown);
     }
 
     #[test]

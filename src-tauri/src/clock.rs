@@ -85,8 +85,20 @@ pub fn rfc3339_z(t: Timestamp) -> String {
 /// Any RFC 3339 instant, in any offset, as the instant it names. The one place
 /// parsing leniency lives: an unparseable string is `None`, never a default.
 pub fn parse_instant(s: &str) -> Option<Timestamp> {
-    static PARSER: DateTimeParser = DateTimeParser::new();
-    PARSER.parse_timestamp(s).ok()
+    parse_rfc3339(s).ok()
+}
+
+/// More than nine fraction digits are cut to nine, as the previous library
+/// read them (it kept the nanosecond and ignored the rest); jiff refuses them.
+fn cut_long_fraction(s: &str) -> std::borrow::Cow<'_, str> {
+    let Some(dot) = s.find('.') else {
+        return s.into();
+    };
+    let digits = s[dot + 1..].bytes().take_while(u8::is_ascii_digit).count();
+    if digits <= 9 {
+        return s.into();
+    }
+    format!("{}{}", &s[..dot + 10], &s[dot + 1 + digits..]).into()
 }
 
 /// SQLite's `datetime('now')` form, `2026-09-06 12:00:00`, read as UTC.
@@ -138,7 +150,7 @@ pub const fn seconds(n: i64) -> SignedDuration {
 /// `let Ok(..) else`.
 pub fn parse_rfc3339(s: &str) -> Result<Timestamp, jiff::Error> {
     static PARSER: DateTimeParser = DateTimeParser::new();
-    PARSER.parse_timestamp(s)
+    PARSER.parse_timestamp(cut_long_fraction(s).as_ref())
 }
 
 /// An RFC 2822 date, as HTTP headers carry (`Retry-After`, `Date`).
@@ -194,7 +206,6 @@ pub trait ClockExt {
     /// The UTC calendar day.
     fn date_naive(&self) -> civil::Date;
     fn signed_duration_since(&self, earlier: Timestamp) -> SignedDuration;
-    fn to_rfc2822(&self) -> String;
 }
 
 impl ClockExt for Timestamp {
@@ -224,11 +235,6 @@ impl ClockExt for Timestamp {
     }
     fn signed_duration_since(&self, earlier: Timestamp) -> SignedDuration {
         self.duration_since(earlier)
-    }
-    fn to_rfc2822(&self) -> String {
-        jiff::fmt::rfc2822::DateTimePrinter::new()
-            .timestamp_to_rfc9110_string(self)
-            .unwrap_or_default()
     }
 }
 
@@ -406,9 +412,11 @@ mod tests {
     }
 
     #[test]
-    fn the_leniency_the_previous_library_had_is_kept() {
-        // Lowercase t/z, a space separator, and a :60 leap second (read as
-        // :59 by both) all arrived in provider payloads and still must parse.
+    fn the_leniency_of_the_previous_library_is_kept_where_a_producer_can_send_it() {
+        // Compared against chrono 0.4.45 before it was removed. Kept: lowercase
+        // t/z and a space separator (hand-edited and legacy rows), and a
+        // :60 leap second. chrono read `:60` as :59 plus a leap nanosecond
+        // (written back as `:60`); this reads :59.000.
         let t = at(T, 0);
         assert_eq!(parse_instant("2026-09-06t12:00:00z"), Some(t));
         assert_eq!(parse_instant("2026-09-06 12:00:00Z"), Some(t));
@@ -416,8 +424,34 @@ mod tests {
             parse_instant("2026-09-05T12:00:60Z"),
             Some(at(T - 86_400 + 59, 0))
         );
+        // More than nine fraction digits are cut, as chrono did.
+        assert_eq!(
+            parse_instant("2026-09-06T12:00:00.123456789123Z"),
+            Some(at(T, 123_456_789))
+        );
+        assert_eq!(
+            parse_instant("2026-09-06T12:00:00.1234567891+01:00"),
+            Some(at(T - 3_600, 123_456_789))
+        );
         // A leading space was never accepted.
         assert_eq!(parse_instant(" 2026-09-06T12:00:00Z"), None);
+    }
+
+    #[test]
+    fn shapes_the_previous_library_read_but_no_producer_sends_are_refused() {
+        // chrono's `FromStr` (not its RFC 3339 parser) accepted these. GitHub,
+        // Jira, GitLab, git and Claude Code write canonical, zero-padded
+        // stamps with the offset attached, and so does every writer in this
+        // crate, so they are recorded as refused rather than carried: a miss
+        // reads as absent, never as a wrong time.
+        assert_eq!(parse_instant("2026-09-06T12:00:00 Z"), None);
+        assert_eq!(parse_instant("2026-09-06T12:00:00 +00:00"), None);
+        assert_eq!(parse_instant("2026-9-6T12:00:00Z"), None);
+        // Wider than chrono, and welcome: Jira's offset without a colon.
+        assert_eq!(
+            parse_instant("2026-09-06T12:00:00.000+0000"),
+            Some(at(T, 0))
+        );
     }
 
     #[test]
@@ -491,6 +525,17 @@ mod tests {
     }
 
     #[test]
+    fn docker_stamps_keep_their_offset_and_refuse_a_colon_in_it() {
+        assert_eq!(
+            rfc3339_keeping_offset("2026-08-21 21:39:15 -0400").as_deref(),
+            Some("2026-08-21T21:39:15-04:00")
+        );
+        // chrono's `%z` accepted `-04:00`; docker prints `-0400`, so the
+        // colon form is recorded as refused.
+        assert_eq!(rfc3339_keeping_offset("2026-08-21 21:39:15 -04:00"), None);
+    }
+
+    #[test]
     fn a_ctime_stamp_in_a_dst_gap_or_fold_is_not_guessed() {
         let ny = TimeZone::get("America/New_York").unwrap();
         // 2027-03-14 02:30 does not exist; 2027-11-07 01:30 happens twice.
@@ -520,9 +565,9 @@ mod tests {
     fn serde_keeps_the_json_the_previous_library_wrote() {
         #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
         struct S {
-            #[serde(with = "serde_utc")]
+            #[serde(with = "crate::clock::serde_utc")]
             at: Timestamp,
-            #[serde(default, with = "serde_utc_opt")]
+            #[serde(default, with = "crate::clock::serde_utc_opt")]
             maybe: Option<Timestamp>,
         }
         let s = S {

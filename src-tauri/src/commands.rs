@@ -2818,7 +2818,7 @@ fn repo_update_schedule_status(app: &AppHandle) -> Result<crate::repos::schedule
     crate::repos::schedule::status_at(
         &db_path(app),
         update_all_running(app),
-        &jiff::ZonedDateTime::now(),
+        &crate::repos::schedule::local_now(),
     )
 }
 
@@ -2852,7 +2852,7 @@ pub async fn set_repo_update_schedule(
         Ok(schedule::status_of(
             &conn,
             update_all_running(&app),
-            &jiff::ZonedDateTime::now(),
+            &crate::repos::schedule::local_now(),
         ))
     })
     .await

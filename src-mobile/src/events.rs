@@ -167,11 +167,7 @@ pub fn cached_snapshot(store: &dyn Store) -> Result<Option<Snapshot>, StoreError
     get_json(store, SNAPSHOT_KEY)
 }
 
-pub fn save_snapshot(
-    store: &dyn Store,
-    prs_json: &str,
-    at: Timestamp,
-) -> Result<(), StoreError> {
+pub fn save_snapshot(store: &dyn Store, prs_json: &str, at: Timestamp) -> Result<(), StoreError> {
     let prs = RawValue::from_string(prs_json.to_string()).map_err(|e| StoreError::Corrupt {
         key: SNAPSHOT_KEY.into(),
         what: "JSON",
@@ -335,7 +331,8 @@ pub fn offline_receipt(
     }
     receipt["ownership"] =
         serde_json::json!({"state":"saved_desktop","owner":saved["owner"],"desktop":desktop});
-    receipt["data"]["stale_secs"] = serde_json::json!(crate::clock::now().duration_since(at).as_secs().max(1));
+    receipt["data"]["stale_secs"] =
+        serde_json::json!(crate::clock::now().duration_since(at).as_secs().max(1));
     Ok(Some(receipt))
 }
 

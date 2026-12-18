@@ -98,6 +98,42 @@ fn table_name(table: &str) -> &'static str {
     }
 }
 type Mutations = Arc<Mutex<BTreeMap<&'static str, [u64; 3]>>>;
+thread_local! {
+    /// The counters of the observed transaction running on this thread. A
+    /// connection's hook (installed once, at open) writes here, so no
+    /// transaction needs `&mut Connection` to observe itself: rusqlite 0.41
+    /// changes a hook only through `&mut`, which a live `Transaction` borrows.
+    static CURRENT: std::cell::RefCell<Option<Mutations>> = const { std::cell::RefCell::new(None) };
+}
+/// Register the counting hook on a connection that may later run an observed
+/// transaction. Called where the store opens its connections.
+pub fn install_update_hook(conn: &mut Connection) {
+    // A refusal is not silent: the transaction's own cross-check then marks
+    // the capture lost, because nothing was counted.
+    if conn.update_hook(Some(count_mutation)).is_err() {
+        super::metrics::mark_lost();
+    }
+}
+/// Whether the hook reported every row the connection changed.
+fn hook_saw_every_change(counted: &BTreeMap<&'static str, [u64; 3]>, changed: i64) -> bool {
+    counted.values().flatten().sum::<u64>() as i64 == changed
+}
+fn count_mutation(action: rusqlite::hooks::Action, database: &str, table: &str, _row: i64) {
+    if database != "main" {
+        return;
+    }
+    let index = match action {
+        rusqlite::hooks::Action::SQLITE_INSERT => 0,
+        rusqlite::hooks::Action::SQLITE_UPDATE => 1,
+        rusqlite::hooks::Action::SQLITE_DELETE => 2,
+        _ => return,
+    };
+    CURRENT.with(|current| {
+        if let Some(counts) = current.borrow().as_ref() {
+            counts.lock().unwrap().entry(table_name(table)).or_default()[index] += 1;
+        }
+    });
+}
 pub struct ObservedTransaction<'a> {
     tx: Option<Transaction<'a>>,
     conn: &'a Connection,
@@ -109,6 +145,9 @@ struct TransactionObservation {
     acquired: Instant,
     mode: &'static str,
     counts: Mutations,
+    /// `total_changes` when the transaction began: a connection that never had
+    /// the hook counts nothing, and that must not read as "no mutations".
+    changes_at_start: i64,
 }
 impl<'a> std::ops::Deref for ObservedTransaction<'a> {
     type Target = Transaction<'a>;
@@ -165,30 +204,17 @@ fn transaction_observed<'a>(
     let observation = if let Some(requested) = requested {
         let acquired = Instant::now();
         let counts: Mutations = Arc::default();
-        let captured = counts.clone();
-        conn.update_hook(Some(
-            move |action, database: &str, table: &str, _row: i64| {
-                if database != "main" {
-                    return;
-                }
-                let index = match action {
-                    rusqlite::hooks::Action::SQLITE_INSERT => 0,
-                    rusqlite::hooks::Action::SQLITE_UPDATE => 1,
-                    rusqlite::hooks::Action::SQLITE_DELETE => 2,
-                    _ => return,
-                };
-                captured
-                    .lock()
-                    .unwrap()
-                    .entry(table_name(table))
-                    .or_default()[index] += 1;
-            },
-        ))?;
+        // One observed transaction per thread: a second would take the first's counts.
+        let taken = CURRENT.with(|current| current.borrow_mut().replace(counts.clone()));
+        if taken.is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         Some(TransactionObservation {
             requested,
             acquired,
             mode,
             counts,
+            changes_at_start: conn.total_changes() as i64,
         })
     } else {
         None
@@ -206,7 +232,13 @@ impl ObservedTransaction<'_> {
             return Value::Null;
         };
         let mutations = if outcome == "committed" {
-            observation.counts.lock().unwrap().clone()
+            let counted = observation.counts.lock().unwrap().clone();
+            let changed = self.conn.total_changes() as i64 - observation.changes_at_start;
+            if !hook_saw_every_change(&counted, changed) {
+                // The connection's hook did not see every change.
+                super::metrics::mark_lost();
+            }
+            counted
         } else {
             BTreeMap::new()
         };
@@ -237,13 +269,8 @@ impl Drop for ObservedTransaction<'_> {
             };
             self.terminal(outcome);
         }
-        if self.observation.is_some()
-            && self
-                .conn
-                .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
-                .is_err()
-        {
-            super::metrics::mark_lost();
+        if self.observation.is_some() {
+            CURRENT.with(|current| current.borrow_mut().take());
         }
     }
 }
@@ -368,7 +395,9 @@ mod tests {
     #[test]
     fn resource_commits_rollback_connection_isolation_and_privacy() {
         super::super::metrics::take_resource_capture();
-        let a = Connection::open_in_memory().unwrap();
+        let mut a = Connection::open_in_memory().unwrap();
+        install_update_hook(&mut a);
+        // `b` has no hook: another connection's writes are not this one's.
         let b = Connection::open_in_memory().unwrap();
         for c in [&a, &b] {
             c.execute_batch("CREATE TABLE claude_session(id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE private_canary(id INTEGER)").unwrap();
@@ -422,7 +451,8 @@ mod tests {
     #[test]
     fn resource_failed_commit_discards_callbacks_and_fts_reports_shadow_rows() {
         super::super::metrics::take_resource_capture();
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        install_update_hook(&mut conn);
         conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE claude_session(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE VIRTUAL TABLE claude_transcript_fts USING fts5(body)").unwrap();
         let tx = transaction(&conn, Immediate, "corpus-metadata").unwrap();
         tx.execute("INSERT INTO claude_session VALUES(1)", [])
@@ -439,6 +469,17 @@ mod tests {
             .get("claude_transcript_fts_data")
             .is_some());
         assert!(report["mutations"].get("claude_transcript_fts").is_none());
+    }
+    #[test]
+    fn a_count_short_of_the_connections_changes_is_not_trusted() {
+        let mut counted = BTreeMap::new();
+        counted.insert("claude_session", [1, 0, 0]);
+        assert!(hook_saw_every_change(&counted, 1));
+        // The connection changed rows the hook never reported (no hook was
+        // installed): an empty count would read as "no mutations".
+        assert!(!hook_saw_every_change(&BTreeMap::new(), 1));
+        assert!(!hook_saw_every_change(&counted, 2));
+        assert!(hook_saw_every_change(&BTreeMap::new(), 0));
     }
     #[test]
     fn resource_disabled_preserves_commit_without_hook_timer_or_record() {

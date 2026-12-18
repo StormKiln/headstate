@@ -221,9 +221,7 @@ fn report_of(i: &Inner) -> Report {
     Report {
         state: i.state,
         desktop: i.desktop.clone(),
-        last_poll: i
-            .last_poll
-            .map(crate::clock::rfc3339_secs_z),
+        last_poll: i.last_poll.map(crate::clock::rfc3339_secs_z),
         protocol_version: i.protocol_version,
         stale: blocked(i).is_some(),
         // `Connection` tracks the link, not the keystore, so it cannot
