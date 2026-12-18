@@ -9,7 +9,7 @@
 //! observed the oldest owned saved list upstream. Its original receipt time
 //! survives reconnect and restart without being replaced by arrival time.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
@@ -67,7 +67,7 @@ pub struct Report {
 struct Inner {
     state: State,
     desktop: Option<String>,
-    last_poll: Option<DateTime<Utc>>,
+    last_poll: Option<Timestamp>,
     protocol_version: Option<u32>,
 }
 
@@ -126,7 +126,7 @@ impl Connection {
 
     /// The desktop this phone is paired with (or not), set at load, at
     /// pairing, and at unpairing. Does not change `state`.
-    pub fn set_desktop(&self, name: Option<String>, last_poll: Option<DateTime<Utc>>) {
+    pub fn set_desktop(&self, name: Option<String>, last_poll: Option<Timestamp>) {
         self.update(|i| {
             i.desktop = name;
             i.last_poll = last_poll;
@@ -134,7 +134,7 @@ impl Connection {
         });
     }
 
-    pub fn mark_poll(&self, at: Option<DateTime<Utc>>) {
+    pub fn mark_poll(&self, at: Option<Timestamp>) {
         self.update(|i| {
             i.last_poll = at;
             true
@@ -223,7 +223,7 @@ fn report_of(i: &Inner) -> Report {
         desktop: i.desktop.clone(),
         last_poll: i
             .last_poll
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            .map(crate::clock::rfc3339_secs_z),
         protocol_version: i.protocol_version,
         stale: blocked(i).is_some(),
         // `Connection` tracks the link, not the keystore, so it cannot

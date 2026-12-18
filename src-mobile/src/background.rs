@@ -467,7 +467,6 @@ mod tests {
     use crate::store::MemoryStore;
     use crate::testing::{Reply, TestServer};
     use base64::Engine;
-    use chrono::Utc;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1302,7 +1301,7 @@ mod tests {
             Reply::sse(&[("prs-updated", r#"[{"number":1347}]"#), ("source-poll-status", r#"{"session":"fixture-session","source":{"provider":"github","host":"github.com"},"list":"authored","owner":"alice","receipt_revision":1,"prs":[{"number":1347}],"last_received_at":"2025-12-31T00:00:00Z","coverage":"complete"}"#)], true),
         );
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 32]);
-        let qr = server.qr(&token, Utc::now().timestamp() + 120);
+        let qr = server.qr(&token, crate::clock::now().as_second() + 120);
         c.pair(&qr, None).await.unwrap();
         let fp = server.requests()[0].peer_fp.clone();
         server.pair(&fp);

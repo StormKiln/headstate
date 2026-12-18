@@ -38,6 +38,7 @@
 
 // Platform-neutral core only; phone preference/share adapters land separately.
 pub mod background;
+mod clock;
 mod client;
 mod companion;
 mod connection;
