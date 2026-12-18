@@ -407,6 +407,48 @@ If you are unsure, copy the directory somewhere first. Nothing about it
 can be recovered afterwards.`,
   },
 
+  "update-schedule": {
+    title: "Keeping repositories current on a schedule",
+    body: `Runs the same **Update repositories** action as the button, for you,
+every N minutes, every N hours, or once a day.
+
+### Fast-forward only, with the same skips
+
+Each repository's default branch is moved only if git can fast-forward
+it. A repository with uncommitted changes, on another branch, ahead of
+its remote or diverged is skipped and left exactly as it was. Local
+commits on a default branch are never rewritten.
+
+### When it runs
+
+It runs while Headstate is running, **including when the window is
+hidden to the tray**, and not while the app is quit. Turn it on, and the
+first run is one interval later, not at once.
+
+If the computer slept through one or more runs, it runs **once** when
+it wakes, within about a minute, not once per missed interval.
+
+It never runs two updates at once. If one is going, the scheduled run
+waits for it. **Stop** stops a scheduled run too.
+
+### What you see
+
+The line under the control shows the last automatic run, which a manual
+click does not replace, and when the next is due. *Not yet run* means no
+automatic run has happened, not that nothing needed updating.
+
+A run that reached no remote is logged once, with a reminder every ten
+minutes while it keeps failing, and shows in System Health after two in
+a row. It never raises a pop-up.
+
+### Times
+
+*Daily at* is the desktop's local time. A phone in another time zone
+shows the next run in its own, so the clock time can differ.
+
+The schedule can be changed from the phone, and runs on the desktop.`,
+  },
+
   "update-checkout": {
     title: "Two buttons, two questions",
     body: `Two buttons, because they answer different questions.

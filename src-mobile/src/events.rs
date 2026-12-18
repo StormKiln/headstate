@@ -129,6 +129,9 @@ pub const EVENT_NAMES: &[&str] = &[
     // Update All's progress (#1946), counts only. Without it a phone sat
     // on "Checking repository scope…" for a run of up to ~22 minutes.
     "update-all-progress",
+    // The scheduled Update All started, ended or was reconfigured (#2108).
+    // No payload.
+    "repo-update-schedule",
 ];
 
 /// The event whose payload is the PR list, cached as the snapshot.

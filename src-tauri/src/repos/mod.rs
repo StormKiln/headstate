@@ -86,6 +86,7 @@
 /// AppHandle and no state by design, which is what keeps it testable
 /// without a running app.
 pub mod runs;
+pub mod schedule;
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};

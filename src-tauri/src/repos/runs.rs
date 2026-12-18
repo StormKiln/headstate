@@ -43,6 +43,51 @@ use crate::worktrees::{RepoUpdateOutcome, UpdateAllReport, UpdateResult};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Another Update All run holds the slot.
+///
+/// A type of its own so the scheduler can wait for the slot (#2108) without
+/// matching on the words the user is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an update run is already going")
+    }
+}
+
+/// Why an Update All run did not produce a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAllError {
+    /// Another run holds the slot; nothing was started.
+    Busy,
+    /// The run could not be started or did not finish, in words for the user.
+    Failed(String),
+}
+
+impl std::fmt::Display for UpdateAllError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateAllError::Busy => Busy.fmt(f),
+            UpdateAllError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<Busy> for UpdateAllError {
+    fn from(_: Busy) -> Self {
+        UpdateAllError::Busy
+    }
+}
+
+/// Who asked for an Update All run. Only the log line tells them apart:
+/// the registry and the report are the same for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Manual,
+    Scheduled,
+}
+
 /// A run in flight, or the outcome of the last one to finish.
 ///
 /// Both live in the same slot, on `RunState`'s reasoning: a client asking
@@ -172,14 +217,14 @@ impl UpdateAllRuns {
 
     /// Claim the slot for a new run over `paths`.
     ///
-    /// `Err` when one is already going: two runs pulling the same 45
-    /// repositories is not something to discover afterwards. The message
+    /// `Err(Busy)` when one is already going: two runs pulling the same 45
+    /// repositories is not something to discover afterwards. Its `Display`
     /// is user-facing, since this is what the command returns.
-    pub fn start(&self, paths: &[String]) -> Result<RunClaim<'_>, String> {
+    pub fn start(&self, paths: &[String]) -> Result<RunClaim<'_>, Busy> {
         let mut slot = self.lock();
         if let Some(e) = slot.as_ref() {
             if matches!(e.state, UpdateAllState::Running { .. }) {
-                return Err("an update run is already going".into());
+                return Err(Busy);
             }
         }
         let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
@@ -327,6 +372,20 @@ mod tests {
             runs.start(&paths(45)).is_err(),
             "two runs would put two git pulls in the same repository"
         );
+    }
+
+    #[test]
+    fn the_refusal_is_the_typed_busy_and_reads_as_it_always_did() {
+        let runs = UpdateAllRuns::default();
+        let claim = runs.start(&paths(2)).expect("first");
+        assert_eq!(runs.start(&paths(2)).err(), Some(Busy));
+        assert_eq!(
+            UpdateAllError::from(Busy).to_string(),
+            "an update run is already going"
+        );
+        assert_eq!(UpdateAllError::Failed("x".into()).to_string(), "x");
+        claim.finished(report());
+        assert!(runs.start(&paths(2)).is_ok(), "free again once it ended");
     }
 
     #[test]

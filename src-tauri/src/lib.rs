@@ -388,6 +388,8 @@ pub fn run() {
             commands::cleanup_log,
             commands::get_cleanup_prefs,
             commands::set_cleanup_prefs,
+            commands::get_repo_update_schedule,
+            commands::set_repo_update_schedule,
             // apply_package_updates and open_update_pr were registered
             // here and are gone (#964). #626 replaced the two-phase flow
             // with apply_updates_in_background below, which does both
@@ -1110,6 +1112,9 @@ pub fn run() {
             // Jira statuses into the cache every ten minutes, window open
             // or not (#2036). Parks, spawning nothing, while Jira is off.
             jira::refresh::spawn(handle.clone());
+            // Update All on the user's schedule (#2108), window open or
+            // not. Parks while the schedule is off.
+            repos::schedule::spawn(handle.clone());
 
             if let Some(client) = gh_client {
                 // WHICH account, not just that there is one. A reported
@@ -1210,6 +1215,7 @@ pub fn run() {
                     if let Some(control) = window.try_state::<Arc<gitlab::poll::Control>>() {
                         control.wake();
                     }
+                    repos::schedule::wake();
                 }
             }
             _ => {}

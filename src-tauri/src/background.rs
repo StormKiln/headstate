@@ -398,6 +398,10 @@ pub static CLAUDE_ACTIVITY: Task = Task::new("claude-activity");
 /// cache every ten minutes, window open or not. Parked while Jira is off.
 pub static JIRA_REFRESH: Task = Task::new("jira-refresh");
 
+/// The scheduled Update All (#2108): fast-forwards default branches on the
+/// user's schedule, window open or not. Parked while the schedule is off.
+pub static REPO_SCHEDULE: Task = Task::new("repo-update-schedule");
+
 /// Every tracked task, for the command.
 ///
 /// Still a fixed list rather than a registry, now of eight: every
@@ -419,6 +423,7 @@ pub fn snapshot_all() -> Vec<TaskHealth> {
         GITLAB_POLL.snapshot(),
         CLAUDE_ACTIVITY.snapshot(),
         JIRA_REFRESH.snapshot(),
+        REPO_SCHEDULE.snapshot(),
     ]
 }
 
@@ -635,8 +640,10 @@ mod tests {
         // untracked, so the page said "healthy" while PR polling stopped.
         //
         // Eight since #2036: the Jira status refresh.
+        //
+        // Nine since #2108: the scheduled repository update.
         let all = snapshot_all();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         let names: Vec<&str> = all.iter().map(|t| t.task.as_str()).collect();
         for name in [
             "health-sampler",
@@ -647,6 +654,7 @@ mod tests {
             "gitlab-poll",
             "claude-activity",
             "jira-refresh",
+            "repo-update-schedule",
         ] {
             assert!(names.contains(&name), "{name} missing from {names:?}");
         }

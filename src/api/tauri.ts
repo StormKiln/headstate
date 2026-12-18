@@ -2121,6 +2121,51 @@ export type UpdateAllState =
 
 export const updateAllState = () => call<UpdateAllState | null>("update_all_state");
 
+/// How often Update All runs by itself (#2108). Mirrors
+/// `repos::schedule::Schedule`; `daily.at` is `HH:MM` in the desktop's
+/// local time.
+export type RepoUpdateSchedule =
+  | { kind: "off" }
+  | { kind: "minutes"; every: number }
+  | { kind: "hours"; every: number }
+  | { kind: "daily"; at: string };
+
+/// How a scheduled run ended. A `failed` run keeps the partial report the
+/// desktop recorded, when it has one.
+export type RepoUpdateLastOutcome =
+  | { state: "done"; report: UpdateAllReport }
+  | { state: "failed"; reason: string; report: UpdateAllReport | null };
+
+export interface RepoUpdateLastRun {
+  startedMs: number;
+  finishedMs: number;
+  outcome: RepoUpdateLastOutcome;
+}
+
+/// The scheduled Update All, as the desktop reports it.
+///
+/// `last` keeps three states apart: never run (`notYetRun`, which is not
+/// "updated 0"), a record that could not be read (`unreadable`), and a run
+/// (`ran`). `nextDueMs` is null only when the schedule is off; in the past
+/// it means due now. `running` is any Update All run, scheduled or not.
+export interface RepoUpdateScheduleStatus {
+  schedule: RepoUpdateSchedule;
+  sinceMs: number;
+  last:
+    | { state: "notYetRun" }
+    | { state: "unreadable"; reason: string }
+    | ({ state: "ran" } & RepoUpdateLastRun);
+  nextDueMs: number | null;
+  running: boolean;
+}
+
+export const getRepoUpdateSchedule = () =>
+  call<RepoUpdateScheduleStatus>("get_repo_update_schedule");
+
+/// Rejects with the desktop's own message when the value is out of range.
+export const setRepoUpdateSchedule = (schedule: RepoUpdateSchedule) =>
+  call<RepoUpdateScheduleStatus>("set_repo_update_schedule", { schedule });
+
 // ---------------------------------------------------------------------
 // Phone pairing (mobile companion). Rust side: src-tauri/src/remote/pairing.rs
 // Callers: the pairing hooks in hooks.ts, behind Settings > Phone.

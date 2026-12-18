@@ -2801,6 +2801,49 @@ fn set_cleanup_prefs_blocking(
     settings::set(&conn, settings::keys::CLEANUP_PREFS, &prefs).map_err(|e| e.to_string())
 }
 
+/// The scheduled Update All: the setting, the last automatic run and when
+/// the next is due (#2108).
+#[tauri::command]
+pub async fn get_repo_update_schedule(app: AppHandle) -> crate::repos::schedule::Status {
+    off_main_thread(move || repo_update_schedule_status(&app)).await
+}
+
+fn repo_update_schedule_status(app: &AppHandle) -> crate::repos::schedule::Status {
+    use crate::repos::schedule;
+    let running = matches!(
+        app.state::<crate::repos::runs::UpdateAllRuns>().state(),
+        Some(crate::repos::runs::UpdateAllState::Running { .. })
+    );
+    let (pref, last) = match open_db(&db_path(app)) {
+        Ok(conn) => (schedule::load_pref(&conn), schedule::load_last(&conn)),
+        Err(e) => (Default::default(), Err(e.to_string())),
+    };
+    schedule::status(&pref, last, running, &chrono::Local::now())
+}
+
+/// Change the schedule. Validated, not clamped; the backend stamps when it
+/// was set, since that anchors the first run.
+#[tauri::command]
+pub async fn set_repo_update_schedule(
+    app: AppHandle,
+    schedule: crate::repos::schedule::Schedule,
+) -> Result<crate::repos::schedule::Status, String> {
+    off_main_thread(move || {
+        use crate::repos::schedule;
+        schedule::validate(&schedule)?;
+        let conn = open_db(&db_path(&app)).map_err(|e| e.to_string())?;
+        let pref = schedule::SchedulePref {
+            schedule,
+            since_ms: crate::background::now_ms(),
+        };
+        schedule::store_pref(&conn, &pref)?;
+        schedule::wake();
+        let _ = app.emit(schedule::EVENT, ());
+        Ok(repo_update_schedule_status(&app))
+    })
+    .await
+}
+
 /// Which dependencies are out of date in one repository.
 ///
 /// On demand, never on a timer: these commands hit package registries and
@@ -8269,13 +8312,29 @@ pub async fn update_all_repositories(
     app: AppHandle,
     expected_paths: Option<Vec<String>>,
 ) -> Result<crate::worktrees::UpdateAllReport, String> {
-    let scope = discovery_scope(&app).await?;
+    run_update_all(&app, expected_paths, crate::repos::runs::Origin::Manual)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The whole Update All run, for the button's command and for the
+/// scheduler (#2108): one implementation, so a scheduled run has exactly
+/// the refusal set of a click. The error is typed so the scheduler can
+/// tell "another run is going" (wait) from "this run failed" (report it)
+/// without matching on words.
+pub(crate) async fn run_update_all(
+    app: &AppHandle,
+    expected_paths: Option<Vec<String>>,
+    origin: crate::repos::runs::Origin,
+) -> Result<crate::worktrees::UpdateAllReport, crate::repos::runs::UpdateAllError> {
+    use crate::repos::runs::UpdateAllError;
+    let scope = discovery_scope(app).await.map_err(UpdateAllError::Failed)?;
 
     // The scan first, and on the blocking pool: it walks the scan roots
     // and spawns a `git worktree list` per repository.
     let scan = tauri::async_runtime::spawn_blocking(move || scope.scan())
         .await
-        .map_err(|e| format!("could not scan for repositories: {e}"))?;
+        .map_err(|e| UpdateAllError::Failed(format!("could not scan for repositories: {e}")))?;
 
     // The MAIN CHECKOUT of each repository, which is what the button is
     // about. A repository's other worktrees are branches the user is
@@ -8356,9 +8415,9 @@ pub async fn update_all_repositories(
                 .take(run_total)
                 .filter(|o| !matches!(o.result, crate::worktrees::UpdateResult::NotAttempted))
                 .count();
-            return Err(format!(
+            return Err(UpdateAllError::Failed(format!(
                 "the update run failed to finish after {attempted} of {run_total} repositories: {e}"
-            ));
+            )));
         }
     };
     report.diagnostics = diagnostics;
@@ -8377,7 +8436,11 @@ pub async fn update_all_repositories(
     // The log line distinguishes could-not from did-not, for the same
     // reason the UI's summary must: "12 of 45" would say nothing.
     log::info!(
-        "update all: {updated} updated, {failed} could not be reached, of {} repositories{}",
+        "update all{}: {updated} updated, {failed} could not be reached, of {} repositories{}",
+        match origin {
+            crate::repos::runs::Origin::Manual => "",
+            crate::repos::runs::Origin::Scheduled => " (scheduled)",
+        },
         report.outcomes.len(),
         if report.is_partial() {
             format!(

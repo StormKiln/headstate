@@ -1,0 +1,79 @@
+import { describe, expect, it } from "vitest";
+import type { RepoUpdateScheduleStatus, UpdateAllReport } from "@/api/tauri";
+import { describeLast, describeNext } from "./updateSchedule";
+
+const NOW = new Date(2026, 11, 18, 12, 0, 0).getTime();
+const HOUR = 3_600_000;
+
+const report = (): UpdateAllReport => ({
+  outcomes: [
+    { path: "/a", result: { state: "updated", message: "m" } },
+    { path: "/b", result: { state: "alreadyLevel" } },
+    { path: "/c", result: { state: "skipped", reason: "dirty" } },
+  ],
+  cancelled: false,
+  timedOut: false,
+  unreadable: [],
+});
+
+const status = (over: Partial<RepoUpdateScheduleStatus> = {}): RepoUpdateScheduleStatus => ({
+  schedule: { kind: "hours", every: 1 },
+  sinceMs: NOW - HOUR,
+  last: { state: "notYetRun" },
+  nextDueMs: NOW + HOUR,
+  running: false,
+  ...over,
+});
+
+describe("describeLast", () => {
+  it("says nothing while the schedule is off", () => {
+    expect(describeLast(status({ schedule: { kind: "off" }, nextDueMs: null }), NOW)).toBeNull();
+  });
+
+  it("says not yet run, never a count of zero", () => {
+    const text = describeLast(status(), NOW)!;
+    expect(text).toBe("Last automatic run: not yet run");
+    expect(text).not.toMatch(/0|updated/i);
+  });
+
+  it("states why a record could not be read instead of calling it not yet run", () => {
+    const text = describeLast(status({ last: { state: "unreadable", reason: "bad json" } }), NOW)!;
+    expect(text).toContain("could not be read (bad json)");
+    expect(text).not.toContain("not yet run");
+  });
+
+  it("reuses the run summary for a finished run", () => {
+    const text = describeLast(
+      status({
+        last: { state: "ran", startedMs: NOW - HOUR, finishedMs: NOW - HOUR + 5_000, outcome: { state: "done", report: report() } },
+      }),
+      NOW,
+    )!;
+    expect(text).toMatch(/^Last automatic run: today .+ — Updated 1 · 1 already level · 1 skipped$/);
+  });
+
+  it("names the reason a run did not finish", () => {
+    const text = describeLast(
+      status({
+        last: { state: "ran", startedMs: NOW - HOUR, finishedMs: NOW - HOUR, outcome: { state: "failed", reason: "no scan roots", report: null } },
+      }),
+      NOW,
+    )!;
+    expect(text).toContain("did not finish: no scan roots");
+  });
+});
+
+describe("describeNext", () => {
+  it("says nothing while off", () => {
+    expect(describeNext(status({ schedule: { kind: "off" }, nextDueMs: null }), NOW)).toBeNull();
+  });
+
+  it("says due now when the time has passed", () => {
+    expect(describeNext(status({ nextDueMs: NOW - 1_000 }), NOW)).toBe("Next: due now");
+  });
+
+  it("says today or tomorrow with the time", () => {
+    expect(describeNext(status({ nextDueMs: NOW + HOUR }), NOW)).toMatch(/^Next: today /);
+    expect(describeNext(status({ nextDueMs: NOW + 24 * HOUR }), NOW)).toMatch(/^Next: tomorrow /);
+  });
+});

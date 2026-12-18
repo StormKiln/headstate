@@ -181,6 +181,10 @@ pub const EVENT_NAMES: &[&str] = &[
     // `update_all_state`, an allowlisted Read, already returns these same
     // counts, so the event opens nothing the command has not.
     "update-all-progress",
+    // The scheduled Update All started, ended or was reconfigured (#2108):
+    // no payload at all. `get_repo_update_schedule`, an allowlisted Read,
+    // already returns far more than "something changed".
+    "repo-update-schedule",
 ];
 
 /// The event name the opening snapshot frame is sent under, so the

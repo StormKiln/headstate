@@ -124,6 +124,8 @@ import {
   updateAllRepositories,
   cancelUpdateAll,
   updateAllState,
+  getRepoUpdateSchedule,
+  setRepoUpdateSchedule,
   type UpdateAllState,
   removeOrphan,
   assessedWorktrees,
@@ -3818,6 +3820,58 @@ export function useUpdateAllState(): { data: UpdateAllState | null | undefined; 
     data,
     refetch: useCallback(() => refetch().then((r) => r.data), [refetch]),
   };
+}
+
+const REPO_UPDATE_SCHEDULE_KEY = ["repo-update-schedule"] as const;
+
+/// How often the schedule is re-read while it is on, so a missed event
+/// delays the page by at most this long (#2108).
+const REPO_UPDATE_SCHEDULE_POLL_MS = 60_000;
+
+/// The scheduled Update All: the setting, the last automatic run and when
+/// the next is due (#2108).
+///
+/// The desktop emits `repo-update-schedule` when a scheduled run starts or
+/// ends and when the setting changes. It carries nothing, so the answer is
+/// re-read. The Update All registry is re-read too: a run the user did not
+/// start shows as running on an open page as soon as it begins, instead of
+/// once its first repository finishes.
+export function useRepoUpdateSchedule() {
+  const qc = useQueryClient();
+  const query = useQuery({
+    queryKey: REPO_UPDATE_SCHEDULE_KEY,
+    queryFn: getRepoUpdateSchedule,
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchInterval: (q) => (q.state.data && q.state.data.schedule.kind !== "off" ? REPO_UPDATE_SCHEDULE_POLL_MS : false),
+  });
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let cancelled = false;
+    listen("repo-update-schedule", () => {
+      void qc.invalidateQueries({ queryKey: REPO_UPDATE_SCHEDULE_KEY });
+      void qc.invalidateQueries({ queryKey: UPDATE_ALL_STATE_KEY });
+    }).then(
+      (fn) => {
+        if (cancelled) safeUnlisten(fn);
+        else unlisten = fn;
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+      safeUnlisten(unlisten);
+    };
+  }, [qc]);
+  const set = useCallback(
+    async (schedule: Parameters<typeof setRepoUpdateSchedule>[0]) => {
+      const status = await setRepoUpdateSchedule(schedule);
+      qc.setQueryData(REPO_UPDATE_SCHEDULE_KEY, status);
+      return status;
+    },
+    [qc],
+  );
+  return { data: query.data, error: query.error, set };
 }
 
 /// Ask the Update All run to stop.

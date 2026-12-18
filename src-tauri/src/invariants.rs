@@ -2708,6 +2708,71 @@ mod tests {
         );
     }
 
+    /// What is wrong with the scheduler's production text, one line per
+    /// problem (#2108).
+    ///
+    /// The schedule decides WHEN Update All runs and nothing else. If it
+    /// grew its own pull, a scheduled run would have a different refusal
+    /// set from the button's, silently and in the one place nobody is
+    /// watching. So it may not name the pull, may not start a process,
+    /// and must reach the update through `run_update_all`, the function
+    /// the button's command calls.
+    fn scheduler_violations(production_text: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (n, line) in production_text.lines().enumerate() {
+            if is_comment(line) {
+                continue;
+            }
+            for banned in ["pull_checkout", "Command::new", "\"pull\""] {
+                if line.contains(banned) {
+                    problems.push(format!(
+                        "line {}: `{banned}` -- the scheduler must not pull itself; \
+                         call `run_update_all`",
+                        n + 1
+                    ));
+                }
+            }
+        }
+        let calls = production_text
+            .lines()
+            .filter(|l| !is_comment(l))
+            .any(|l| l.contains("run_update_all("));
+        if !calls {
+            problems.push("never calls `run_update_all(`".to_string());
+        }
+        problems
+    }
+
+    #[test]
+    fn the_scheduler_reuses_the_buttons_update_and_has_no_pull_of_its_own() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/repos/schedule.rs");
+        let src = std::fs::read_to_string(&file)
+            .expect("read repos/schedule.rs")
+            .replace("\r\n", "\n");
+        let problems = scheduler_violations(&production(&file, &src));
+        assert!(
+            problems.is_empty(),
+            "src/repos/schedule.rs: {}",
+            problems.join("; ")
+        );
+    }
+
+    #[test]
+    fn the_scheduler_scan_flags_each_bypass_and_nothing_safe() {
+        let own_pull = "fn go() { crate::worktrees::pull_checkout(p); }\n\
+                        fn call() { run_update_all(a); }\n";
+        assert_eq!(scheduler_violations(own_pull).len(), 1);
+        let process = "fn go() { Command::new(\"git\"); run_update_all(a); }\n";
+        assert_eq!(scheduler_violations(process).len(), 1);
+        let literal = "fn go() { args([\"pull\"]); run_update_all(a); }\n";
+        assert_eq!(scheduler_violations(literal).len(), 1);
+        let never_calls = "fn go() {}\n";
+        assert_eq!(scheduler_violations(never_calls).len(), 1);
+        let safe = "// pull_checkout and Command::new in prose are mentions\n\
+                    fn go() { run_update_all(a); }\n";
+        assert!(scheduler_violations(safe).is_empty());
+    }
+
     #[test]
     fn the_claude_crash_notifier_is_wired_and_reads_first_observations() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
