@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useRepoUpdateSchedule } from "@/api/hooks";
 import type { RepoUpdateSchedule } from "@/api/tauri";
-import { describeLast, describeNext, HOURS_BOUNDS, lastReport as reportOf, MINUTES_BOUNDS } from "@/lib/updateSchedule";
+import { describeLast, describeNext, HOURS_BOUNDS, lastReport, MINUTES_BOUNDS } from "@/lib/updateSchedule";
 import { HelpButton } from "./HelpButton";
 import { UpdateAllReportPanel } from "./UpdateAllReportPanel";
 
@@ -35,6 +35,10 @@ export function UpdateScheduleControl() {
   const [details, setDetails] = useState(false);
   // The text last sent, so the blur after an Enter does not send it again.
   const committed = useRef<string | null>(null);
+  // Moved on by every save and every edit. A save's answer may touch the
+  // field or the error only while it is still the newest: an earlier save
+  // lands after later edits, and its result is about a value since replaced.
+  const generation = useRef(0);
   // The clock the status line is read against, moved on twice a minute so
   // "Next: due now" is not frozen at the moment of the last render.
   const [now, setNow] = useState(() => Date.now());
@@ -62,10 +66,15 @@ export function UpdateScheduleControl() {
   const schedule = data.schedule;
 
   const save = (next: RepoUpdateSchedule) => {
+    const mine = ++generation.current;
     setError(null);
     set(next).then(
-      () => setDraft(null),
-      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+      () => {
+        if (mine === generation.current) setDraft(null);
+      },
+      (e: unknown) => {
+        if (mine === generation.current) setError(e instanceof Error ? e.message : String(e));
+      },
     );
   };
 
@@ -78,6 +87,7 @@ export function UpdateScheduleControl() {
   const bounds = interval?.kind === "minutes" ? MINUTES_BOUNDS : HOURS_BOUNDS;
 
   const changeEvery = (text: string) => {
+    generation.current++;
     committed.current = null;
     setError(null);
     setDraft(text);
@@ -101,7 +111,7 @@ export function UpdateScheduleControl() {
   const last = describeLast(data, now);
   const next = describeNext(data, now);
   const line = [last, next].filter(Boolean).join(" · ");
-  const lastReport = reportOf(data);
+  const report = lastReport(data);
 
   return (
     <div className="mt-2 text-xs text-[#8b949e]">
@@ -153,7 +163,7 @@ export function UpdateScheduleControl() {
       ) : null}
       <p aria-live="polite" className="mt-1">
         {line}
-        {lastReport ? (
+        {report ? (
           <>
             {" "}
             <button
@@ -167,7 +177,7 @@ export function UpdateScheduleControl() {
           </>
         ) : null}
       </p>
-      {details && lastReport ? <UpdateAllReportPanel report={lastReport} /> : null}
+      {details && report ? <UpdateAllReportPanel report={report} /> : null}
     </div>
   );
 }

@@ -2141,7 +2141,9 @@ export interface RepoUpdateLastRun {
   finishedMs: number;
   outcome: RepoUpdateLastOutcome;
   /// Scheduled runs in a row, this one included, that reached no remote; 0
-  /// for a run that reached one. Drives the retry backoff.
+  /// for a run that reached one. Drives the retry backoff. A failed run
+  /// stored before the count existed reads 0 here; the scheduler counts it
+  /// as 1.
   consecutiveFailed: number;
 }
 

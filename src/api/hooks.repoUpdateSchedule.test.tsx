@@ -116,4 +116,60 @@ describe("useRepoUpdateSchedule", () => {
     });
     await waitFor(() => expect(result.current.data?.schedule).toEqual({ kind: "hours", every: 3 }));
   });
+
+  /// A save whose answer never comes (a phone link that dropped mid-call)
+  /// must not hold every later save behind it for as long as the page is
+  /// open. It is reported as unanswered, not as refused: it may still land.
+  it("a save that is never answered gives up after a bound, says so, and lets the next one through", async () => {
+    // The re-read the give-up asks for is still in flight, holding the value
+    // from before, when the next save lands.
+    const reads: Array<() => void> = [];
+    let firstRead = true;
+    invoke.mockImplementation((cmd: string, args?: { schedule: unknown }) => {
+      if (cmd !== "set_repo_update_schedule") {
+        if (firstRead) {
+          firstRead = false;
+          return Promise.resolve(status);
+        }
+        return new Promise((resolve) => reads.push(() => resolve(status)));
+      }
+      return (args!.schedule as { every: number }).every === 2
+        ? new Promise(() => {})
+        : Promise.resolve({ ...status, schedule: args!.schedule });
+    });
+    const { result } = renderHook(() => useRepoUpdateSchedule(), { wrapper });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    let first!: Promise<unknown>;
+    let second!: Promise<unknown>;
+    act(() => {
+      first = result.current.set({ kind: "hours", every: 2 });
+      second = result.current.set({ kind: "hours", every: 3 });
+    });
+    const firstOutcome = first.then(
+      () => "saved",
+      (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_000);
+    });
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "set_repo_update_schedule")).toHaveLength(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(await firstOutcome).toBe(
+      "The desktop did not answer within 30 seconds; the change may or may not have been saved",
+    );
+    await act(async () => {
+      await second;
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(reads.length).toBeGreaterThan(0);
+    await act(async () => {
+      for (const read of reads) read();
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.schedule).toEqual({ kind: "hours", every: 3 });
+  });
 });

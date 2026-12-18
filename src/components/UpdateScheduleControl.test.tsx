@@ -165,6 +165,58 @@ describe("UpdateScheduleControl", () => {
     expect(set.mock.calls).toEqual([[{ kind: "hours", every: 12 }]]);
   });
 
+  /// The saves land in order, but each one's answer arrives after later
+  /// edits: an earlier save's refusal must not be shown over a later save
+  /// that succeeded.
+  it("a refusal of an earlier save is not shown once a later save was made", async () => {
+    let refuse!: (reason: unknown) => void;
+    const set = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => (refuse = reject)))
+      .mockResolvedValue(off());
+    hook({ ...off(), schedule: { kind: "minutes", every: 30 } }, set);
+    render(<UpdateScheduleControl />);
+    const input = screen.getByLabelText("Minutes between updates");
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "3" } });
+      fireEvent.blur(input);
+      fireEvent.change(screen.getByLabelText("Update automatically"), { target: { value: "hours" } });
+    });
+    expect(set.mock.calls).toEqual([[{ kind: "minutes", every: 3 }], [{ kind: "hours", every: 1 }]]);
+    await act(async () => {
+      refuse("minutes must be between 5 and 1440");
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  /// Over the phone link a save can take a moment: what is typed after
+  /// pressing Enter must not be wiped when that save lands.
+  it("typing after Enter is kept when the earlier save lands, and is saved on leaving", async () => {
+    let land!: (value: unknown) => void;
+    const set = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise((resolve) => (land = resolve)))
+      .mockResolvedValue(off());
+    hook({ ...off(), schedule: { kind: "minutes", every: 15 } }, set);
+    render(<UpdateScheduleControl />);
+    const input = screen.getByLabelText("Minutes between updates") as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "30" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.change(input, { target: { value: "300" } });
+    });
+    await act(async () => {
+      land({ ...off(), schedule: { kind: "minutes", every: 30 } });
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("300");
+    await act(async () => {
+      fireEvent.blur(input);
+    });
+    expect(set.mock.calls).toEqual([[{ kind: "minutes", every: 30 }], [{ kind: "minutes", every: 300 }]]);
+  });
+
   /// Every save re-stamps when the setting was made, which pushes the next
   /// run out: leaving the field unchanged must not do that.
   it("leaving the field without a change saves nothing", async () => {

@@ -235,7 +235,7 @@ fn failures(record: &LastRun) -> u32 {
 /// cap, so a long streak cannot overflow.
 fn backoff_ms(n: u32) -> i64 {
     let doublings = n.saturating_sub(1).min(20);
-    (RETRY.as_millis() as i64).saturating_mul(1 << doublings)
+    (RETRY.as_millis() as i64).saturating_mul(1_i64 << doublings)
 }
 
 /// The no-remote streak a run at `now` continues: the last run's, when it
@@ -249,7 +249,7 @@ fn streak_before(pref: &SchedulePref, last: Option<&LastRun>, now: &ZonedDateTim
     if let Schedule::Daily { at } = &pref.schedule {
         let slot_since = parse_time(at)
             .and_then(|hm| slots_around(now, hm))
-            .is_some_and(|(prev, _)| millis(&prev) > l.started_ms.min(i64::MAX as u64) as i64);
+            .is_some_and(|(prev, _)| millis(&prev) > ms_i64(l.started_ms));
         if slot_since {
             return 0;
         }
@@ -299,8 +299,7 @@ pub fn plan(pref: &SchedulePref, last: Option<&LastRun>, now: &ZonedDateTime) ->
     };
     // From the later of "set" and "last finished": a long run is not
     // followed straight away by another.
-    let anchor = stamp(pref.since_ms, now_ms)
-        .max(last.map_or(0, |l| l.finished_ms.min(i64::MAX as u64) as i64));
+    let anchor = stamp(pref.since_ms, now_ms).max(last.map_or(0, |l| ms_i64(l.finished_ms)));
     if last.is_some_and(|l| ahead_of(l.finished_ms, now_ms)) {
         return Some(Due {
             at: now.clone(),
@@ -318,10 +317,16 @@ pub fn plan(pref: &SchedulePref, last: Option<&LastRun>, now: &ZonedDateTime) ->
     })
 }
 
+/// A stored time as the clock's type. Past i64 is corrupt; it reads as the
+/// largest time rather than wrapping into the past.
+fn ms_i64(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
 /// Whether a recorded time is further ahead of the clock than ordinary
 /// correction explains.
 fn ahead_of(recorded_ms: u64, now_ms: i64) -> bool {
-    recorded_ms.min(i64::MAX as u64) as i64 > now_ms.saturating_add(CLOCK_SLACK_MS)
+    ms_i64(recorded_ms) > now_ms.saturating_add(CLOCK_SLACK_MS)
 }
 
 /// When the setting was saved, as the clock now reads. A stamp ahead of the
@@ -334,13 +339,13 @@ fn stamp(since_ms: u64, now_ms: i64) -> i64 {
     if ahead_of(since_ms, now_ms) {
         0
     } else {
-        since_ms as i64
+        ms_i64(since_ms)
     }
 }
 
 /// The last run failed, and was made under the current setting.
 fn retrying(pref: &SchedulePref, last: Option<&LastRun>, now_ms: i64) -> bool {
-    last.is_some_and(|l| failed(l) && l.finished_ms as i64 >= stamp(pref.since_ms, now_ms))
+    last.is_some_and(|l| failed(l) && ms_i64(l.finished_ms) >= stamp(pref.since_ms, now_ms))
 }
 
 /// The daily slot at or before `now`, and the one after it.
@@ -365,8 +370,7 @@ fn daily_due(
     let (prev, next) = slots_around(now, hm)?;
     let now_ms = millis(now);
     let ordinary = |at| Some(Due { at, retry: false });
-    let latest = stamp(pref.since_ms, now_ms)
-        .max(last.map_or(0, |l| l.started_ms.min(i64::MAX as u64) as i64));
+    let latest = stamp(pref.since_ms, now_ms).max(last.map_or(0, |l| ms_i64(l.started_ms)));
     if last.is_some_and(|l| ahead_of(l.started_ms, now_ms)) {
         return ordinary(now.clone());
     }
@@ -379,7 +383,7 @@ fn daily_due(
     // nothing, never past that slot.
     match last.filter(|_| retrying(pref, last, now_ms)) {
         Some(l) => {
-            let finished = l.finished_ms.min(i64::MAX as u64) as i64;
+            let finished = ms_i64(l.finished_ms);
             let retry = zoned_from_ms(finished.saturating_add(backoff_ms(failures(l))), tz)?;
             if retry < next {
                 Some(Due {
@@ -1240,6 +1244,25 @@ mod tests {
     // ---- backoff after runs that reached no remote ----
 
     /// A run that reached no remote, the `n`th in a row.
+    /// A stored time past i64 is corrupt, but every reader must read it the
+    /// same way: `retrying` wrapped it negative while the others saturated.
+    #[test]
+    fn a_finish_time_past_i64_reads_as_the_largest_time_everywhere() {
+        let now = at(18, 12, 0);
+        let p = pref(Schedule::Hours { every: 1 }, &at(18, 9, 0));
+        let mut wrapped = offline_run(&at(18, 11, 0));
+        wrapped.finished_ms = u64::MAX;
+        let mut saturated = wrapped.clone();
+        saturated.finished_ms = i64::MAX as u64;
+        assert_eq!(
+            retrying(&p, Some(&wrapped), millis(&now)),
+            retrying(&p, Some(&saturated), millis(&now))
+        );
+        assert!(retrying(&p, Some(&wrapped), millis(&now)));
+        assert_eq!(ms_i64(u64::MAX), i64::MAX);
+        assert_eq!(ms_i64(7), 7);
+    }
+
     fn offline_nth(finished: &ZonedDateTime, n: u32) -> LastRun {
         LastRun {
             consecutive_failed: n,

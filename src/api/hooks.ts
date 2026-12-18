@@ -3828,6 +3828,16 @@ const REPO_UPDATE_SCHEDULE_KEY = ["repo-update-schedule"] as const;
 /// delays the page by at most this long (#2108).
 const REPO_UPDATE_SCHEDULE_POLL_MS = 60_000;
 
+/// The schedule saves in flight, one after another. The desktop runs each
+/// off its main thread, so two sent together can land in either order and
+/// leave the earlier value stored; sent in turn, the last one made wins.
+/// Module-wide, since every control writes the same one setting.
+let repoScheduleSaves: Promise<unknown> = Promise.resolve();
+
+/// How long one save may hold the queue. A remote call whose link dropped
+/// may never settle, and every later save would wait behind it.
+const REPO_SCHEDULE_SAVE_TIMEOUT_MS = 30_000;
+
 /// The scheduled Update All: the setting, the last automatic run and when
 /// the next is due (#2108).
 ///
@@ -3836,12 +3846,6 @@ const REPO_UPDATE_SCHEDULE_POLL_MS = 60_000;
 /// re-read. The Update All registry is re-read too: a run the user did not
 /// start shows as running on an open page as soon as it begins, instead of
 /// once its first repository finishes.
-/// The schedule saves in flight, one after another. The desktop runs each
-/// off its main thread, so two sent together can land in either order and
-/// leave the earlier value stored; sent in turn, the last one made wins.
-/// Module-wide, since every control writes the same one setting.
-let repoScheduleSaves: Promise<unknown> = Promise.resolve();
-
 export function useRepoUpdateSchedule() {
   const qc = useQueryClient();
   const query = useQuery({
@@ -3877,9 +3881,28 @@ export function useRepoUpdateSchedule() {
   const set = useCallback(
     (schedule: Parameters<typeof setRepoUpdateSchedule>[0]) => {
       const run = repoScheduleSaves.then(async () => {
-        const status = await setRepoUpdateSchedule(schedule);
-        qc.setQueryData(REPO_UPDATE_SCHEDULE_KEY, status);
-        return status;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        // Unanswered is not refused: the save may still land, so the page
+        // re-reads what the desktop holds instead of assuming either way.
+        const unanswered = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            void qc.invalidateQueries({ queryKey: REPO_UPDATE_SCHEDULE_KEY });
+            reject(
+              new Error(
+                `The desktop did not answer within ${REPO_SCHEDULE_SAVE_TIMEOUT_MS / 1000} seconds; the change may or may not have been saved`,
+              ),
+            );
+          }, REPO_SCHEDULE_SAVE_TIMEOUT_MS);
+        });
+        try {
+          const status = await Promise.race([setRepoUpdateSchedule(schedule), unanswered]);
+          // A read sent before this save stored its value would overwrite it.
+          await qc.cancelQueries({ queryKey: REPO_UPDATE_SCHEDULE_KEY });
+          qc.setQueryData(REPO_UPDATE_SCHEDULE_KEY, status);
+          return status;
+        } finally {
+          clearTimeout(timer);
+        }
       });
       repoScheduleSaves = run.catch(() => undefined);
       return run;
