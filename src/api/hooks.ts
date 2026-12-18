@@ -3843,7 +3843,12 @@ export function useRepoUpdateSchedule() {
     queryFn: getRepoUpdateSchedule,
     staleTime: 0,
     refetchOnMount: "always",
-    refetchInterval: (q) => (q.state.data && q.state.data.schedule.kind !== "off" ? REPO_UPDATE_SCHEDULE_POLL_MS : false),
+    // Also while the last read failed: no event comes to retry it while the
+    // schedule is off or the settings stay unreadable.
+    refetchInterval: (q) =>
+      q.state.status === "error" || (q.state.data && q.state.data.schedule.kind !== "off")
+        ? REPO_UPDATE_SCHEDULE_POLL_MS
+        : false,
   });
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;

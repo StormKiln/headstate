@@ -47,10 +47,15 @@ pub const RECHECK: Duration = Duration::from_secs(60);
 /// would then leave the branches stale until the next slot.
 pub const RETRY: Duration = Duration::from_secs(15 * 60);
 
-/// How long a run may take before System Health calls the loop stalled.
-/// The ceiling is 45 repositories at the 30 s git timeout, about 22 minutes
-/// (`runs.rs`); the grace on top of it is the loop's own.
-pub const RUN_BUDGET: Duration = Duration::from_secs(25 * 60);
+/// How long a run may take before System Health calls the loop stalled: the
+/// run's own ceiling, checked before each repository, plus a margin for the
+/// scan and the repository in progress when it fires. A run is not cut off
+/// by this; it only decides when a still-working loop is reported stuck. The
+/// 45 repositories at the 30 s git timeout (about 22 minutes, `runs.rs`) is
+/// one machine's measurement and not a bound: the ceiling is what bounds a
+/// run.
+pub const RUN_BUDGET: Duration =
+    crate::worktrees::RUN_CEILING.saturating_add(Duration::from_secs(5 * 60));
 
 /// How far ahead of the clock a recorded time may be before the clock is
 /// taken to have been set back. Smaller steps are ordinary NTP correction.
@@ -186,11 +191,12 @@ fn failed(record: &LastRun) -> bool {
 ///
 /// A result at or before `now` means due now.
 ///
-/// A recorded time well ahead of the clock means the clock was set back, so
-/// the record cannot say when to run: due now. That is stateless on
-/// purpose; the run writes a record on the corrected clock, and every
-/// later turn is ordinary. Capping the anchor instead would be recomputed,
-/// and pushed out again, on every turn.
+/// A recorded time (the last run's, or the setting's own stamp) well ahead
+/// of the clock means the clock was set back, so it cannot say when to run:
+/// due now. That is stateless on purpose; the run writes a record on the
+/// corrected clock, which is the only thing that counts from then on, so
+/// every later turn is ordinary. Capping the anchor instead would be
+/// recomputed, and pushed out again, on every turn.
 pub fn next_due<Tz: TimeZone>(
     pref: &SchedulePref,
     last: Option<&LastRun>,
@@ -205,14 +211,12 @@ pub fn next_due<Tz: TimeZone>(
     };
     // From the later of "set" and "last finished": a long run is not
     // followed straight away by another.
-    let anchor = pref
-        .since_ms
-        .max(last.map_or(0, |l| l.finished_ms))
-        .min(i64::MAX as u64) as i64;
-    if anchor > now_ms.saturating_add(CLOCK_SLACK_MS) {
+    let anchor = stamp(pref.since_ms, now_ms)
+        .max(last.map_or(0, |l| l.finished_ms.min(i64::MAX as u64) as i64));
+    if last.is_some_and(|l| ahead_of(l.finished_ms, now_ms)) {
         return Some(now.clone());
     }
-    let interval_ms = if retrying(pref, last) {
+    let interval_ms = if retrying(pref, last, now_ms) {
         interval_ms.min(RETRY.as_millis() as i64)
     } else {
         interval_ms
@@ -222,9 +226,29 @@ pub fn next_due<Tz: TimeZone>(
         .single()
 }
 
+/// Whether a recorded time is further ahead of the clock than ordinary
+/// correction explains.
+fn ahead_of(recorded_ms: u64, now_ms: i64) -> bool {
+    recorded_ms.min(i64::MAX as u64) as i64 > now_ms.saturating_add(CLOCK_SLACK_MS)
+}
+
+/// When the setting was saved, as the clock now reads. A stamp ahead of the
+/// clock was written by a clock that has since been set back, so it says
+/// nothing about when to wait: it counts as "long ago", which makes the
+/// first run due at once. Clamping it to now instead would be recomputed,
+/// and pushed out again, on every turn, and keeping it would hold the anchor
+/// in the future after the run that was due has run.
+fn stamp(since_ms: u64, now_ms: i64) -> i64 {
+    if ahead_of(since_ms, now_ms) {
+        0
+    } else {
+        since_ms as i64
+    }
+}
+
 /// The last run failed, and was made under the current setting.
-fn retrying(pref: &SchedulePref, last: Option<&LastRun>) -> bool {
-    last.is_some_and(|l| failed(l) && l.finished_ms >= pref.since_ms)
+fn retrying(pref: &SchedulePref, last: Option<&LastRun>, now_ms: i64) -> bool {
+    last.is_some_and(|l| failed(l) && l.finished_ms as i64 >= stamp(pref.since_ms, now_ms))
 }
 
 fn daily_due<Tz: TimeZone>(
@@ -241,11 +265,10 @@ fn daily_due<Tz: TimeZone>(
     } else {
         (slot(&tz, today.pred_opt()?, h, m)?, todays)
     };
-    let latest = pref
-        .since_ms
-        .max(last.map_or(0, |l| l.started_ms))
-        .min(i64::MAX as u64) as i64;
-    if latest > now.timestamp_millis().saturating_add(CLOCK_SLACK_MS) {
+    let now_ms = now.timestamp_millis();
+    let latest = stamp(pref.since_ms, now_ms)
+        .max(last.map_or(0, |l| l.started_ms.min(i64::MAX as u64) as i64));
+    if last.is_some_and(|l| ahead_of(l.started_ms, now_ms)) {
         return Some(now.clone());
     }
     // A slot that passed since the last run (or since the setting was
@@ -255,7 +278,7 @@ fn daily_due<Tz: TimeZone>(
     }
     // Otherwise the next slot, or an earlier retry of a run that reached
     // nothing.
-    match last.filter(|_| retrying(pref, last)) {
+    match last.filter(|_| retrying(pref, last, now_ms)) {
         Some(l) => {
             let retry = tz
                 .timestamp_millis_opt(l.finished_ms as i64 + RETRY.as_millis() as i64)
@@ -473,8 +496,18 @@ pub fn status_at<Tz: TimeZone>(
     running: bool,
     now: &DateTime<Tz>,
 ) -> Result<Status, String> {
-    let conn = open_db(db).map_err(|e| format!("could not read the update schedule: {e}"))?;
-    Ok(status(&load_pref(&conn), load_last(&conn), running, now))
+    let conn = open_db(db).map_err(|e| e.to_string())?;
+    Ok(status_of(&conn, running, now))
+}
+
+/// [`status`] from a connection already held, so a command that has just
+/// written the setting reports from that write's own connection.
+pub fn status_of<Tz: TimeZone>(
+    conn: &rusqlite::Connection,
+    running: bool,
+    now: &DateTime<Tz>,
+) -> Status {
+    status(&load_pref(conn), load_last(conn), running, now)
 }
 
 type Stored = (SchedulePref, Result<Option<LastRun>, String>);
@@ -840,6 +873,40 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_stamped_by_a_clock_that_was_ahead_does_not_make_runs_back_to_back() {
+        // Saved a week "ahead", then the clock was corrected back.
+        let future_since = at(25, 0, 0);
+        for schedule in [
+            Schedule::Hours { every: 1 },
+            Schedule::Minutes { every: 5 },
+            Schedule::Daily { at: "09:00".into() },
+        ] {
+            let p = pref(schedule.clone(), &future_since);
+            // Never run: due at once, since the stamp cannot say when to wait.
+            let now = at(18, 12, 0);
+            assert!(next_due(&p, None, &now).unwrap() <= now, "{schedule:?}");
+            // Then the run happened and was recorded on the corrected clock:
+            // every following turn is ordinary, not due again.
+            let fresh = ran(&at(18, 12, 0), &at(18, 12, 1));
+            for minute in [2, 3, 4] {
+                let later = at(18, 12, minute);
+                let due = next_due(&p, Some(&fresh), &later).unwrap();
+                assert!(
+                    due > later,
+                    "{schedule:?} at {later}: due {due} is not ahead"
+                );
+                assert!(
+                    due <= at(19, 12, minute),
+                    "within one interval or slot: {due}"
+                );
+            }
+            // A record ahead of the clock as well changes nothing about that.
+            let ahead = ran(&at(25, 1, 0), &at(25, 1, 1));
+            assert!(next_due(&p, Some(&ahead), &now).unwrap() <= now);
+        }
+    }
+
+    #[test]
     fn a_few_seconds_of_clock_correction_is_not_a_set_back() {
         let p = pref(Schedule::Hours { every: 1 }, &at(18, 0, 0));
         let last = ran(&at(18, 11, 59), &at(18, 12, 0));
@@ -1132,16 +1199,13 @@ mod tests {
         task.tick(RECHECK);
         let (p, now) = due_now();
         let mut stalled_during = None;
-        let (_, _, _, _) = {
-            let (next, rec, crossed) = turn(&task, &p, None, &now, || async {
-                // Ten minutes into a long run, as System Health would see it.
-                let later = crate::background::mono_ms() + 10 * 60_000;
-                stalled_during = Some(task.snapshot_at(later).stalled);
-                Attempt::Done(report(vec![UpdateResult::AlreadyLevel]))
-            })
-            .await;
-            (next, rec, crossed, ())
-        };
+        let _ = turn(&task, &p, None, &now, || async {
+            // Ten minutes into a long run, as System Health would see it.
+            let later = crate::background::mono_ms() + 10 * 60_000;
+            stalled_during = Some(task.snapshot_at(later).stalled);
+            Attempt::Done(report(vec![UpdateResult::AlreadyLevel]))
+        })
+        .await;
         assert_eq!(stalled_during, Some(false), "a working run is not a stall");
     }
 
@@ -1205,7 +1269,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         // A directory is not a database file.
         let got = status_at(dir.path(), false, &at(18, 9, 0));
-        assert!(got.is_err(), "{got:?}");
+        let why = got.expect_err("not a database");
+        // The page prefixes it once; the cause must not repeat the sentence.
+        assert!(!why.to_lowercase().contains("update schedule"), "{why}");
         let (_d, path) = db();
         open_db(&path).unwrap();
         let ok = status_at(&path, false, &at(18, 9, 0)).expect("readable");

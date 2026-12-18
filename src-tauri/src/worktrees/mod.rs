@@ -54,5 +54,5 @@ pub use scan::{
 #[allow(unused_imports)]
 pub use update::{
     reconcile_update_scope, repository_update_paths, update_all_observed, RepoUpdateOutcome,
-    UpdateAllReport, UpdateResult,
+    UpdateAllReport, UpdateResult, RUN_CEILING,
 };

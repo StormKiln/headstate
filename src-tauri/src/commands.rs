@@ -2814,11 +2814,18 @@ pub async fn get_repo_update_schedule(
 /// known, and answering "Off" would be a confident statement about a
 /// setting nobody read.
 fn repo_update_schedule_status(app: &AppHandle) -> Result<crate::repos::schedule::Status, String> {
-    let running = matches!(
+    crate::repos::schedule::status_at(
+        &db_path(app),
+        update_all_running(app),
+        &chrono::Local::now(),
+    )
+}
+
+fn update_all_running(app: &AppHandle) -> bool {
+    matches!(
         app.state::<crate::repos::runs::UpdateAllRuns>().state(),
         Some(crate::repos::runs::UpdateAllState::Running { .. })
-    );
-    crate::repos::schedule::status_at(&db_path(app), running, &chrono::Local::now())
+    )
 }
 
 /// Change the schedule. Validated, not clamped; the backend stamps when it
@@ -2839,7 +2846,13 @@ pub async fn set_repo_update_schedule(
         schedule::store_pref(&conn, &pref)?;
         schedule::wake();
         let _ = app.emit(schedule::EVENT, ());
-        repo_update_schedule_status(&app)
+        // From the connection that saved it: a second open failing must not
+        // report a setting that was saved as a failed save.
+        Ok(schedule::status_of(
+            &conn,
+            update_all_running(&app),
+            &chrono::Local::now(),
+        ))
     })
     .await
 }
