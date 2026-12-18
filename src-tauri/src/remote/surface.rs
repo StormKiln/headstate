@@ -1244,7 +1244,7 @@ async fn call(
         "preview_cleanup" => res(commands::preview_cleanup(app.clone()).await),
         "cleanup_log" => res(commands::cleanup_log(app.clone()).await),
         "get_cleanup_prefs" => ok(commands::get_cleanup_prefs(app.clone()).await),
-        "get_repo_update_schedule" => ok(commands::get_repo_update_schedule(app.clone()).await),
+        "get_repo_update_schedule" => res(commands::get_repo_update_schedule(app.clone()).await),
         // `async` since #1090: it ran `git rev-parse HEAD` once per
         // assessed worktree inline on this listener's worker.
         "assessed_worktrees" => ok(commands::assessed_worktrees(app.clone()).await),

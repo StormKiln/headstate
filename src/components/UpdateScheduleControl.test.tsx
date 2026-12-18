@@ -54,10 +54,20 @@ beforeEach(() => {
 });
 
 describe("UpdateScheduleControl", () => {
-  it("draws nothing until the desktop has answered", () => {
+  it("shows a skeleton, not Off, until the desktop has answered", () => {
     hook(undefined);
-    const { container } = render(<UpdateScheduleControl />);
-    expect(container.textContent).toBe("");
+    render(<UpdateScheduleControl />);
+    expect(screen.getByLabelText("Loading the update schedule").getAttribute("aria-busy")).toBe("true");
+    expect(screen.queryByLabelText("Update automatically")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says the schedule could not be read, with the reason, rather than drawing nothing or Off", () => {
+    useRepoUpdateSchedule.mockReturnValue({ data: undefined, error: new Error("settings unavailable"), set: vi.fn() });
+    render(<UpdateScheduleControl />);
+    expect(screen.getByRole("alert").textContent).toBe("Could not read the update schedule: settings unavailable");
+    expect(screen.queryByLabelText("Update automatically")).toBeNull();
+    expect(screen.queryByLabelText("Loading the update schedule")).toBeNull();
   });
 
   it("defaults to Off with no status line", () => {

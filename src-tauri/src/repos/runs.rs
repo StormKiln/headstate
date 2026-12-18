@@ -57,19 +57,36 @@ impl std::fmt::Display for Busy {
 }
 
 /// Why an Update All run did not produce a report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UpdateAllError {
     /// Another run holds the slot; nothing was started.
     Busy,
-    /// The run could not be started or did not finish, in words for the user.
-    Failed(String),
+    /// The run could not be started or did not finish.
+    Failed {
+        /// In words for the user.
+        reason: String,
+        /// What the run had already done when it died, from THIS run's own
+        /// claim: a failure before the claim has none, and must not borrow
+        /// an earlier run's report from the shared slot.
+        partial: Option<UpdateAllReport>,
+    },
+}
+
+impl UpdateAllError {
+    /// A failure with nothing to show for it.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        UpdateAllError::Failed {
+            reason: reason.into(),
+            partial: None,
+        }
+    }
 }
 
 impl std::fmt::Display for UpdateAllError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UpdateAllError::Busy => Busy.fmt(f),
-            UpdateAllError::Failed(why) => f.write_str(why),
+            UpdateAllError::Failed { reason, .. } => f.write_str(reason),
         }
     }
 }
@@ -383,7 +400,16 @@ mod tests {
             UpdateAllError::from(Busy).to_string(),
             "an update run is already going"
         );
-        assert_eq!(UpdateAllError::Failed("x".into()).to_string(), "x");
+        assert_eq!(UpdateAllError::failed("x").to_string(), "x");
+        let with_report = UpdateAllError::Failed {
+            reason: "died".into(),
+            partial: Some(report()),
+        };
+        assert_eq!(
+            with_report.to_string(),
+            "died",
+            "the report is not in the words"
+        );
         claim.finished(report());
         assert!(runs.start(&paths(2)).is_ok(), "free again once it ended");
     }

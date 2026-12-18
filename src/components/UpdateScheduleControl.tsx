@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { useRepoUpdateSchedule } from "@/api/hooks";
 import type { RepoUpdateSchedule } from "@/api/tauri";
-import { describeLast, describeNext } from "@/lib/updateSchedule";
+import { describeLast, describeNext, HOURS_BOUNDS, MINUTES_BOUNDS } from "@/lib/updateSchedule";
 import { HelpButton } from "./HelpButton";
 import { UpdateAllReportPanel } from "./UpdateAllReportPanel";
 
@@ -23,7 +23,7 @@ const DEFAULTS: Record<Exclude<Kind, "off">, RepoUpdateSchedule> = {
 /// shown as it came -- the inputs carry the same bounds, but the desktop
 /// is the authority and nothing here clamps what was typed.
 export function UpdateScheduleControl() {
-  const { data, set } = useRepoUpdateSchedule();
+  const { data, error: readError, set } = useRepoUpdateSchedule();
   const selectId = useId();
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,9 +36,22 @@ export function UpdateScheduleControl() {
     return () => clearInterval(t);
   }, []);
 
-  // Nothing is drawn until the desktop has answered: a control defaulting
-  // to Off before it knows would be a claim about a setting not yet read.
-  if (!data) return null;
+  // Not read yet is a skeleton, and could not be read is a failure: a
+  // control defaulting to Off in either case would be a claim about a
+  // setting nobody has read.
+  if (!data) {
+    return readError ? (
+      <p role="alert" className="mt-2 text-xs text-[#f85149]">
+        Could not read the update schedule: {readError instanceof Error ? readError.message : String(readError)}
+      </p>
+    ) : (
+      <div
+        aria-busy="true"
+        aria-label="Loading the update schedule"
+        className="mt-2 h-6 w-64 animate-pulse rounded bg-[#21262d]"
+      />
+    );
+  }
   const schedule = data.schedule;
 
   const save = (next: RepoUpdateSchedule) => {
@@ -58,6 +71,9 @@ export function UpdateScheduleControl() {
     setDraft(text);
     if (/^\d+$/.test(text)) save({ kind, every: Number(text) });
   };
+
+  const interval = schedule.kind === "minutes" || schedule.kind === "hours" ? schedule : null;
+  const bounds = interval?.kind === "minutes" ? MINUTES_BOUNDS : HOURS_BOUNDS;
 
   const last = describeLast(data, now);
   const next = describeNext(data, now);
@@ -80,14 +96,14 @@ export function UpdateScheduleControl() {
           <option value="hours">Every N hours</option>
           <option value="daily">Daily at</option>
         </select>
-        {schedule.kind === "minutes" || schedule.kind === "hours" ? (
+        {interval ? (
           <input
             type="number"
-            aria-label={schedule.kind === "minutes" ? "Minutes between updates" : "Hours between updates"}
-            min={schedule.kind === "minutes" ? 5 : 1}
-            max={schedule.kind === "minutes" ? 1440 : 168}
-            value={draft ?? String(schedule.every)}
-            onChange={(e) => changeEvery(schedule.kind as "minutes" | "hours", e.target.value)}
+            aria-label={interval.kind === "minutes" ? "Minutes between updates" : "Hours between updates"}
+            min={bounds.min}
+            max={bounds.max}
+            value={draft ?? String(interval.every)}
+            onChange={(e) => changeEvery(interval.kind, e.target.value)}
             className="w-20 rounded-md border border-[#30363d] bg-transparent px-2 py-1 text-[#e6edf3]"
           />
         ) : null}

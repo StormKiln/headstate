@@ -41,8 +41,23 @@ pub const MAX_HOURS: u32 = 168;
 /// The longest the loop waits before looking at the clock again.
 pub const RECHECK: Duration = Duration::from_secs(60);
 
+/// How long after a run that reached no remote the next attempt is made,
+/// when the ordinary schedule would wait longer. A laptop that wakes before
+/// its network is up fails every fetch, and a daily or six-hourly schedule
+/// would then leave the branches stale until the next slot.
+pub const RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// How long a run may take before System Health calls the loop stalled.
+/// The ceiling is 45 repositories at the 30 s git timeout, about 22 minutes
+/// (`runs.rs`); the grace on top of it is the loop's own.
+pub const RUN_BUDGET: Duration = Duration::from_secs(25 * 60);
+
+/// How far ahead of the clock a recorded time may be before the clock is
+/// taken to have been set back. Smaller steps are ordinary NTP correction.
+const CLOCK_SLACK_MS: i64 = 60_000;
+
 /// The log-dedup key for a scheduled run that reached nothing.
-pub const FAILED_KEY: &str = "repo_schedule.failed";
+const FAILED_KEY: &str = "repo_schedule.failed";
 
 /// The event the page and the phone listen for: a scheduled run started or
 /// ended, or the setting changed. No payload.
@@ -157,10 +172,25 @@ fn slot<Tz: TimeZone>(tz: &Tz, date: NaiveDate, h: u32, m: u32) -> Option<DateTi
     resolve_local(date.and_hms_opt(h, m, 0)?, |t| tz.from_local_datetime(t))
 }
 
+/// Whether the last run counts as a failure for scheduling, health and the
+/// log: it did not finish, or every repository it tried failed.
+fn failed(record: &LastRun) -> bool {
+    match &record.outcome {
+        LastOutcome::Failed { .. } => true,
+        LastOutcome::Done { report } => reached_nothing(report),
+    }
+}
+
 /// When the next run is due, or `None` when the schedule is off (or holds
 /// a time that cannot be read, which [`load_pref`] already turns into Off).
 ///
 /// A result at or before `now` means due now.
+///
+/// A recorded time well ahead of the clock means the clock was set back, so
+/// the record cannot say when to run: due now. That is stateless on
+/// purpose; the run writes a record on the corrected clock, and every
+/// later turn is ordinary. Capping the anchor instead would be recomputed,
+/// and pushed out again, on every turn.
 pub fn next_due<Tz: TimeZone>(
     pref: &SchedulePref,
     last: Option<&LastRun>,
@@ -175,17 +205,26 @@ pub fn next_due<Tz: TimeZone>(
     };
     // From the later of "set" and "last finished": a long run is not
     // followed straight away by another.
-    let mut anchor = pref
+    let anchor = pref
         .since_ms
         .max(last.map_or(0, |l| l.finished_ms))
         .min(i64::MAX as u64) as i64;
-    // A clock set back would otherwise park the next run far in the future.
-    if anchor > now_ms.saturating_add(interval_ms) {
-        anchor = now_ms;
+    if anchor > now_ms.saturating_add(CLOCK_SLACK_MS) {
+        return Some(now.clone());
     }
+    let interval_ms = if retrying(pref, last) {
+        interval_ms.min(RETRY.as_millis() as i64)
+    } else {
+        interval_ms
+    };
     now.timezone()
         .timestamp_millis_opt(anchor + interval_ms)
         .single()
+}
+
+/// The last run failed, and was made under the current setting.
+fn retrying(pref: &SchedulePref, last: Option<&LastRun>) -> bool {
+    last.is_some_and(|l| failed(l) && l.finished_ms >= pref.since_ms)
 }
 
 fn daily_due<Tz: TimeZone>(
@@ -206,12 +245,24 @@ fn daily_due<Tz: TimeZone>(
         .since_ms
         .max(last.map_or(0, |l| l.started_ms))
         .min(i64::MAX as u64) as i64;
+    if latest > now.timestamp_millis().saturating_add(CLOCK_SLACK_MS) {
+        return Some(now.clone());
+    }
     // A slot that passed since the last run (or since the setting was
-    // saved) is missed, so due now; otherwise the next slot.
+    // saved) is missed, so due now.
     if latest < prev.timestamp_millis() {
-        Some(prev)
-    } else {
-        Some(next)
+        return Some(prev);
+    }
+    // Otherwise the next slot, or an earlier retry of a run that reached
+    // nothing.
+    match last.filter(|_| retrying(pref, last)) {
+        Some(l) => {
+            let retry = tz
+                .timestamp_millis_opt(l.finished_ms as i64 + RETRY.as_millis() as i64)
+                .single()?;
+            Some(retry.min(next))
+        }
+        None => Some(next),
     }
 }
 
@@ -365,6 +416,9 @@ where
         return (Next::Wait(wait), None, false);
     }
     let started_ms = now_ms();
+    // A long run is working, not stalled: give System Health the run's own
+    // budget before it calls the loop stuck.
+    task.tick(RUN_BUDGET);
     let attempt = run().await;
     let finished_ms = now_ms().max(started_ms);
     let (outcome, cycle) = match attempt {
@@ -397,113 +451,166 @@ where
     (Next::Again, Some(record), crossed)
 }
 
-/// Whether a recorded run counts as a failure for the log and for health.
-fn failed(record: &LastRun) -> bool {
-    match &record.outcome {
-        LastOutcome::Failed { .. } => true,
-        LastOutcome::Done { report } => reached_nothing(report),
+/// The record the next turn anchors on: the newest run this process made,
+/// else the stored one. Preferring the in-memory record is what keeps a
+/// failed write from re-arming the schedule: the store would still hold the
+/// run before, and the loop would run again at once.
+fn anchor_record(held: Option<&LastRun>, stored: Option<LastRun>) -> Option<LastRun> {
+    held.cloned().or(stored)
+}
+
+/// Whether an Update All run holds the slot. Checked before a scheduled run
+/// scans anything, so a long manual run is not rescanned every minute just
+/// to be refused.
+fn is_busy(runs: &super::runs::UpdateAllRuns) -> bool {
+    matches!(runs.state(), Some(UpdateAllState::Running { .. }))
+}
+
+/// [`status`] from the settings database at `db`. `Err` when it cannot be
+/// opened: the schedule is then unknown, which is not the same as Off.
+pub fn status_at<Tz: TimeZone>(
+    db: &std::path::Path,
+    running: bool,
+    now: &DateTime<Tz>,
+) -> Result<Status, String> {
+    let conn = open_db(db).map_err(|e| format!("could not read the update schedule: {e}"))?;
+    Ok(status(&load_pref(&conn), load_last(&conn), running, now))
+}
+
+type Stored = (SchedulePref, Result<Option<LastRun>, String>);
+
+async fn read_store(app: &tauri::AppHandle) -> Result<Stored, String> {
+    let db = crate::commands::db_path(app);
+    crate::commands::off_main_thread(move || {
+        let conn = open_db(&db).map_err(|e| e.to_string())?;
+        Ok((load_pref(&conn), load_last(&conn)))
+    })
+    .await
+}
+
+async fn persist(app: &tauri::AppHandle, record: LastRun) -> Result<(), String> {
+    let db = crate::commands::db_path(app);
+    crate::commands::off_main_thread(move || {
+        let conn = open_db(&db).map_err(|e| e.to_string())?;
+        store_last(&conn, &record)
+    })
+    .await
+}
+
+/// Log the settings becoming unreadable once, with reminders, and once when
+/// they can be read again.
+fn note_store_read(error: Option<&str>) {
+    use crate::log_dedup::{log_cleared, log_while};
+    match error {
+        Some(e) => log_while!(warn, "repo_schedule.read", "scheduled update: {e}"),
+        None => log_cleared!(
+            "repo_schedule.read",
+            "scheduled update can read its settings again"
+        ),
+    }
+}
+
+/// Log a run that could not be recorded once, with reminders. The loop
+/// still waits for the next interval, from the record it holds.
+fn note_store_write(result: &Result<(), String>) {
+    use crate::log_dedup::{log_cleared, log_while};
+    match result {
+        Err(e) => log_while!(
+            warn,
+            "repo_schedule.write",
+            "scheduled update: could not record the run: {e}"
+        ),
+        Ok(()) => log_cleared!(
+            "repo_schedule.write",
+            "scheduled update can record runs again"
+        ),
+    }
+}
+
+/// Log how a run ended: a failure once, with reminders, and its recovery.
+fn note_run(record: &LastRun) {
+    use crate::log_dedup::{log_cleared, log_while};
+    if failed(record) {
+        log_while!(
+            warn,
+            FAILED_KEY,
+            "scheduled repository update reached no remote"
+        );
+    } else {
+        log_cleared!(
+            FAILED_KEY,
+            "scheduled repository update reached its remotes again"
+        );
+    }
+}
+
+async fn pause(next: Next) {
+    match next {
+        Next::Park => WAKE.notified().await,
+        Next::Wait(wait) => {
+            tokio::select! {
+                _ = WAKE.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        Next::Again => {}
     }
 }
 
 /// Start once at desktop setup.
 pub fn spawn(app: tauri::AppHandle) {
     use crate::background::{announce_degraded, REPO_SCHEDULE};
-    use crate::log_dedup::{log_cleared, log_while};
     use tauri::Emitter;
     tauri::async_runtime::spawn(async move {
+        // The newest run this process made, kept even if it could not be
+        // written down.
+        let mut held: Option<LastRun> = None;
         loop {
-            let db = crate::commands::db_path(&app);
-            let read = crate::commands::off_main_thread(move || {
-                let conn = open_db(&db).map_err(|e| e.to_string())?;
-                Ok::<_, String>((load_pref(&conn), load_last(&conn)))
-            })
-            .await;
-            let (pref, last) = match read {
-                Ok(read) => read,
+            let (pref, stored) = match read_store(&app).await {
+                Ok(stored) => stored,
                 Err(e) => {
-                    log_while!(warn, "repo_schedule.store", "scheduled update: {e}");
-                    tokio::select! {
-                        _ = WAKE.notified() => {}
-                        _ = tokio::time::sleep(RECHECK) => {}
-                    }
+                    note_store_read(Some(&e));
+                    pause(Next::Wait(RECHECK)).await;
                     continue;
                 }
             };
-            log_cleared!(
-                "repo_schedule.store",
-                "scheduled update can read its settings again"
-            );
+            note_store_read(None);
             // An unreadable record anchors on the setting alone.
-            let anchor = last.as_ref().ok().and_then(Option::as_ref);
-            let run_app = app.clone();
+            let anchor = anchor_record(held.as_ref(), stored.ok().flatten());
             let (next, record, crossed) = turn(
                 &REPO_SCHEDULE,
                 &pref,
-                anchor,
+                anchor.as_ref(),
                 &chrono::Local::now(),
-                || async move {
-                    let _ = run_app.emit(EVENT, ());
-                    attempt(&run_app).await
-                },
+                || attempt(&app),
             )
             .await;
             if let Some(record) = record {
-                let db = crate::commands::db_path(&app);
-                let stored = crate::commands::off_main_thread(move || {
-                    open_db(&db)
-                        .map_err(|e| e.to_string())
-                        .and_then(|c| store_last(&c, &record))
-                        .map(|()| record)
-                })
-                .await;
-                match stored {
-                    Ok(record) => {
-                        if failed(&record) {
-                            log_while!(
-                                warn,
-                                FAILED_KEY,
-                                "scheduled repository update reached no remote"
-                            );
-                        } else {
-                            log_cleared!(
-                                FAILED_KEY,
-                                "scheduled repository update reached its remotes again"
-                            );
-                        }
-                    }
-                    Err(e) => log::warn!("scheduled update: could not record the run: {e}"),
-                }
+                note_run(&record);
+                note_store_write(&persist(&app, record.clone()).await);
+                held = Some(record);
                 let _ = app.emit(EVENT, ());
             }
             announce_degraded(&app, &REPO_SCHEDULE, crossed);
-            match next {
-                Next::Park => WAKE.notified().await,
-                Next::Wait(wait) => {
-                    tokio::select! {
-                        _ = WAKE.notified() => {}
-                        _ = tokio::time::sleep(wait) => {}
-                    }
-                }
-                Next::Again => {}
-            }
+            pause(next).await;
         }
     });
 }
 
 /// One scheduled run, through the same function the button uses.
 async fn attempt(app: &tauri::AppHandle) -> Attempt {
-    use tauri::Manager;
+    use tauri::{Emitter, Manager};
+    if is_busy(&app.state::<super::runs::UpdateAllRuns>()) {
+        return Attempt::Busy;
+    }
+    let _ = app.emit(EVENT, ());
     match crate::commands::run_update_all(app, None, Origin::Scheduled).await {
         Ok(report) => Attempt::Done(report),
         Err(UpdateAllError::Busy) => Attempt::Busy,
-        Err(UpdateAllError::Failed(reason)) => {
-            // The registry keeps what a run that died had already done.
-            let report = match app.state::<super::runs::UpdateAllRuns>().state() {
-                Some(UpdateAllState::Failed { report, .. }) => Some(*report),
-                _ => None,
-            };
-            Attempt::Failed { reason, report }
-        }
+        Err(UpdateAllError::Failed { reason, partial }) => Attempt::Failed {
+            reason,
+            report: partial,
+        },
     }
 }
 
@@ -562,7 +669,7 @@ mod tests {
         }
     }
 
-    // ---- types and validation (step 1) ----
+    // ---- types and validation ----
 
     #[test]
     fn the_setting_round_trips_through_json() {
@@ -605,7 +712,7 @@ mod tests {
         assert!(validate(&Schedule::Off).is_ok());
     }
 
-    // ---- next_due (step 2) ----
+    // ---- next_due ----
 
     #[test]
     fn off_is_never_due() {
@@ -708,15 +815,96 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_set_back_does_not_park_the_next_run_in_the_future() {
-        let p = pref(Schedule::Hours { every: 1 }, &at(18, 0, 0));
+    fn a_clock_set_back_still_runs_on_the_next_turns_not_when_the_old_clock_returns() {
+        // The last run is recorded a week ahead of the (corrected) clock.
         let last = ran(&at(25, 10, 0), &at(25, 10, 5));
-        let now = at(18, 12, 0);
-        let due = next_due(&p, Some(&last), &now).unwrap();
-        assert_eq!(due, at(18, 13, 0));
+        for schedule in [
+            Schedule::Hours { every: 1 },
+            Schedule::Minutes { every: 5 },
+            Schedule::Daily { at: "09:00".into() },
+        ] {
+            let p = pref(schedule, &at(18, 0, 0));
+            // Every minute turn: the run is due now each time, until a run
+            // writes a record on the new clock.
+            for minute in 0..5 {
+                let now = at(18, 12, minute);
+                let due = next_due(&p, Some(&last), &now).unwrap();
+                assert!(due <= now, "{p:?} at {now}: due {due} is still ahead");
+            }
+            // A run on the new clock makes the following due time ordinary.
+            let fresh = ran(&at(18, 12, 5), &at(18, 12, 6));
+            let due = next_due(&p, Some(&fresh), &at(18, 12, 7)).unwrap();
+            assert!(due > at(18, 12, 7), "{p:?}");
+            assert!(due <= at(19, 12, 7), "within one interval or day: {due}");
+        }
     }
 
-    // ---- persistence (step 3) ----
+    #[test]
+    fn a_few_seconds_of_clock_correction_is_not_a_set_back() {
+        let p = pref(Schedule::Hours { every: 1 }, &at(18, 0, 0));
+        let last = ran(&at(18, 11, 59), &at(18, 12, 0));
+        // The clock stepped back 20 s after the run finished.
+        let now = tz().with_ymd_and_hms(2026, 12, 18, 11, 59, 40).unwrap();
+        assert_eq!(next_due(&p, Some(&last), &now), Some(at(18, 13, 0)));
+    }
+
+    fn offline_run(finished: &DateTime<FixedOffset>) -> LastRun {
+        LastRun {
+            started_ms: ms(finished),
+            finished_ms: ms(finished),
+            outcome: LastOutcome::Done {
+                report: report(vec![UpdateResult::Failed { error: "x".into() }]),
+            },
+        }
+    }
+
+    #[test]
+    fn a_run_that_reached_no_remote_is_retried_within_fifteen_minutes() {
+        let p = pref(Schedule::Hours { every: 6 }, &at(18, 0, 0));
+        let off = offline_run(&at(18, 9, 0));
+        assert_eq!(next_due(&p, Some(&off), &at(18, 9, 1)), Some(at(18, 9, 15)));
+        // A run that did reach its remotes keeps the ordinary interval.
+        let ok = ran(&at(18, 9, 0), &at(18, 9, 0));
+        assert_eq!(next_due(&p, Some(&ok), &at(18, 9, 1)), Some(at(18, 15, 0)));
+        // A short interval is never stretched to the retry delay.
+        let five = pref(Schedule::Minutes { every: 5 }, &at(18, 0, 0));
+        assert_eq!(
+            next_due(&five, Some(&off), &at(18, 9, 1)),
+            Some(at(18, 9, 5))
+        );
+        // Nor is a run that failed before it could start.
+        let died = LastRun {
+            outcome: LastOutcome::Failed {
+                reason: "no scan roots".into(),
+                report: None,
+            },
+            ..ran(&at(18, 9, 0), &at(18, 9, 0))
+        };
+        assert_eq!(
+            next_due(&p, Some(&died), &at(18, 9, 1)),
+            Some(at(18, 9, 15))
+        );
+    }
+
+    #[test]
+    fn a_daily_run_that_reached_no_remote_is_retried_before_the_next_slot() {
+        let p = pref(Schedule::Daily { at: "09:00".into() }, &at(17, 0, 0));
+        // Opened the laptop at 09:30 with no network yet.
+        let off = offline_run(&at(18, 9, 30));
+        assert_eq!(
+            next_due(&p, Some(&off), &at(18, 9, 31)),
+            Some(at(18, 9, 45))
+        );
+        // A failure right before the next slot waits for the slot, not past it.
+        let late = offline_run(&at(18, 8, 55));
+        let due = next_due(&p, Some(&late), &at(18, 8, 56)).unwrap();
+        assert_eq!(due, at(18, 9, 0));
+        // And success goes to tomorrow as before.
+        let ok = ran(&at(18, 9, 30), &at(18, 9, 30));
+        assert_eq!(next_due(&p, Some(&ok), &at(18, 9, 31)), Some(at(19, 9, 0)));
+    }
+
+    // ---- persistence ----
 
     fn db() -> (TempDir, std::path::PathBuf) {
         let dir = TempDir::new().unwrap();
@@ -795,7 +983,7 @@ mod tests {
         assert_eq!(off.next_due_ms, None);
     }
 
-    // ---- the loop (step 5) ----
+    // ---- the loop ----
 
     async fn turn_with(
         task: &Task,
@@ -935,6 +1123,93 @@ mod tests {
         let (_, _, first, _) = turn_with(&task, &p, None, &now, fail()).await;
         let (_, _, second, _) = turn_with(&task, &p, None, &now, fail()).await;
         assert_eq!((first, second), (false, true));
+    }
+
+    #[tokio::test]
+    async fn a_run_longer_than_the_stall_grace_is_not_reported_as_stalled() {
+        let task = Task::new("t");
+        // The previous turn's wait set a deadline of a minute plus the grace.
+        task.tick(RECHECK);
+        let (p, now) = due_now();
+        let mut stalled_during = None;
+        let (_, _, _, _) = {
+            let (next, rec, crossed) = turn(&task, &p, None, &now, || async {
+                // Ten minutes into a long run, as System Health would see it.
+                let later = crate::background::mono_ms() + 10 * 60_000;
+                stalled_during = Some(task.snapshot_at(later).stalled);
+                Attempt::Done(report(vec![UpdateResult::AlreadyLevel]))
+            })
+            .await;
+            (next, rec, crossed, ())
+        };
+        assert_eq!(stalled_during, Some(false), "a working run is not a stall");
+    }
+
+    #[test]
+    fn the_newest_run_in_memory_anchors_the_schedule_over_the_stored_one() {
+        let older = ran(&at(18, 8, 0), &at(18, 8, 1));
+        let newer = ran(&at(18, 9, 0), &at(18, 9, 1));
+        assert_eq!(
+            anchor_record(Some(&newer), Some(older.clone())),
+            Some(newer)
+        );
+        assert_eq!(anchor_record(None, Some(older.clone())), Some(older));
+        assert_eq!(anchor_record(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_could_not_be_recorded_does_not_start_another_at_once() {
+        // The store still holds the run before; the loop holds the new one.
+        let task = Task::new("t");
+        let p = pref(Schedule::Hours { every: 2 }, &at(18, 0, 0));
+        let stored = ran(&at(18, 6, 0), &at(18, 6, 1));
+        let now = at(18, 10, 0);
+        let (_, record, _, called) = turn_with(
+            &task,
+            &p,
+            Some(&stored),
+            &now,
+            Attempt::Done(report(vec![UpdateResult::AlreadyLevel])),
+        )
+        .await;
+        assert!(called, "due, so it ran");
+        assert!(
+            record.is_some(),
+            "a record, even though the write will fail"
+        );
+        // The loop keeps it as the run that just happened, on the test's clock.
+        let held = ran(&now, &now);
+        let anchor = anchor_record(Some(&held), Some(stored.clone()));
+        let (next, _, _, called) =
+            turn_with(&task, &p, anchor.as_ref(), &at(18, 10, 1), Attempt::Busy).await;
+        assert!(!called, "nothing runs straight after a run");
+        assert_eq!(next, Next::Wait(RECHECK));
+        // Without the held record the stale store would have re-armed it.
+        let (_, _, _, called) =
+            turn_with(&task, &p, Some(&stored), &at(18, 10, 1), Attempt::Busy).await;
+        assert!(called, "the defect this guards against");
+    }
+
+    #[test]
+    fn a_running_update_is_busy_before_anything_is_scanned() {
+        let runs = super::super::runs::UpdateAllRuns::default();
+        assert!(!is_busy(&runs));
+        let claim = runs.start(&["/r".to_string()]).expect("claim");
+        assert!(is_busy(&runs));
+        claim.finished(report(vec![UpdateResult::AlreadyLevel]));
+        assert!(!is_busy(&runs), "a finished run does not hold the slot");
+    }
+
+    #[test]
+    fn an_unopenable_settings_database_is_an_error_not_off() {
+        let dir = TempDir::new().unwrap();
+        // A directory is not a database file.
+        let got = status_at(dir.path(), false, &at(18, 9, 0));
+        assert!(got.is_err(), "{got:?}");
+        let (_d, path) = db();
+        open_db(&path).unwrap();
+        let ok = status_at(&path, false, &at(18, 9, 0)).expect("readable");
+        assert_eq!(ok.schedule, Schedule::Off);
     }
 
     #[test]

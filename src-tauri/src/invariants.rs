@@ -2723,11 +2723,20 @@ mod tests {
             if is_comment(line) {
                 continue;
             }
-            for banned in ["pull_checkout", "Command::new", "\"pull\""] {
+            for banned in [
+                "pull_checkout",
+                "Command::new",
+                "\"pull\"",
+                // A bare log call on a loop that ticks every few minutes is
+                // the storm #1966 removed: go through `log_while!`.
+                "log::warn!(",
+                "log::error!(",
+            ] {
                 if line.contains(banned) {
                     problems.push(format!(
-                        "line {}: `{banned}` -- the scheduler must not pull itself; \
-                         call `run_update_all`",
+                        "line {}: `{banned}` -- the scheduler must not pull itself (call \
+                         `run_update_all`) or log a recurring warning directly \
+                         (use `log_while!`)",
                         n + 1
                     ));
                 }
@@ -2739,6 +2748,16 @@ mod tests {
             .any(|l| l.contains("run_update_all("));
         if !calls {
             problems.push("never calls `run_update_all(`".to_string());
+        }
+        let dedups_failures = production_text
+            .lines()
+            .filter(|l| !is_comment(l))
+            .any(|l| l.contains("log_while!("))
+            && production_text.contains("FAILED_KEY,");
+        if !dedups_failures {
+            problems.push(
+                "does not log a failed run through `log_while!(.., FAILED_KEY, ..)`".to_string(),
+            );
         }
         problems
     }
@@ -2759,18 +2778,42 @@ mod tests {
 
     #[test]
     fn the_scheduler_scan_flags_each_bypass_and_nothing_safe() {
-        let own_pull = "fn go() { crate::worktrees::pull_checkout(p); }\n\
-                        fn call() { run_update_all(a); }\n";
-        assert_eq!(scheduler_violations(own_pull).len(), 1);
-        let process = "fn go() { Command::new(\"git\"); run_update_all(a); }\n";
-        assert_eq!(scheduler_violations(process).len(), 1);
-        let literal = "fn go() { args([\"pull\"]); run_update_all(a); }\n";
-        assert_eq!(scheduler_violations(literal).len(), 1);
-        let never_calls = "fn go() {}\n";
-        assert_eq!(scheduler_violations(never_calls).len(), 1);
-        let safe = "// pull_checkout and Command::new in prose are mentions\n\
-                    fn go() { run_update_all(a); }\n";
-        assert!(scheduler_violations(safe).is_empty());
+        // Each fixture is otherwise safe, so it carries the one thing the
+        // scan requires besides the call.
+        let log = "fn note() { log_while!(warn, FAILED_KEY, \"x\"); }\n";
+        let call = "fn call() { run_update_all(a); }\n";
+        let with = |extra: &str| format!("{call}{log}{extra}\n");
+        let count = |text: String| scheduler_violations(&text).len();
+
+        assert_eq!(
+            count(with("fn go() { crate::worktrees::pull_checkout(p); }")),
+            1
+        );
+        assert_eq!(count(with("fn go() { Command::new(\"git\"); }")), 1);
+        assert_eq!(count(with("fn go() { args([\"pull\"]); }")), 1);
+        assert_eq!(count(with("fn go() { log::warn!(\"storm\"); }")), 1);
+        assert_eq!(
+            count(format!("{log}fn go() {{}}\n")),
+            1,
+            "never calls the update"
+        );
+        assert_eq!(
+            count(format!("{call}fn go() {{}}\n")),
+            1,
+            "no deduplicated failure log"
+        );
+        assert_eq!(
+            count(format!("{call}fn go() {{ log::warn!(\"x\"); }}\n")),
+            2,
+            "a bare log call is both a storm and not the dedup call"
+        );
+
+        let safe = with("// pull_checkout, Command::new and log::warn!( in prose are mentions");
+        assert!(scheduler_violations(&safe).is_empty());
+        assert!(
+            scheduler_violations(&with("fn go() { log::info!(\"one per run\"); }")).is_empty(),
+            "an info line is not a warning storm"
+        );
     }
 
     #[test]
