@@ -1,5 +1,6 @@
 //! Diagnostic lineage follows accepted rows; it never grants publication authority.
 use super::*;
+use crate::clock::SpanExt;
 use crate::measurement::{self as m, Acceptance, Event, Key, OpaqueId, Recorder};
 
 #[derive(Default)]
@@ -115,10 +116,10 @@ impl SourcePolls {
         let age = status
             .last_received_at
             .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|s| crate::clock::parse_rfc3339(s).ok())
             .and_then(|at| {
                 u64::try_from(
-                    chrono::Utc::now()
+                    crate::clock::now()
                         .signed_duration_since(at)
                         .num_milliseconds(),
                 )

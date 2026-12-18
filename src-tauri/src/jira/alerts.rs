@@ -32,15 +32,17 @@ use super::cache::Cached;
 use super::drift::{self, ExpectationMap, Fate};
 use super::lookup::KeyLookup;
 use super::model::{JiraLink, LinkTarget, PrRole};
+use crate::clock::ClockExt;
 use crate::identity::Source;
 use crate::poll::{Breakage, NoticeKind};
-use chrono::{DateTime, Duration, Utc};
+use jiff::SignedDuration as Duration;
+use jiff::Timestamp;
 use std::collections::{HashMap, HashSet};
 
 /// How long after an own pull request left its list R2 is still looked
 /// for. A ticket left behind for a week is old news, not an event.
 pub fn recent() -> Duration {
-    Duration::days(7)
+    crate::clock::days(7)
 }
 
 /// Lookups one pass may run for R2.
@@ -49,8 +51,8 @@ pub const MAX_LOOKUPS: usize = 5;
 /// How old an issue's status may be and still decide a notice: read by
 /// this pass or the one before, never one served from an old cache.
 fn fresh() -> Duration {
-    Duration::from_std(super::refresh::CADENCE).unwrap_or(Duration::minutes(10))
-        + Duration::minutes(5)
+    jiff::SignedDuration::try_from(super::refresh::CADENCE).unwrap_or(crate::clock::minutes(10))
+        + crate::clock::minutes(5)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,7 +124,7 @@ impl Observer {
 fn usable<'a>(
     issues: &'a HashMap<String, Cached>,
     key: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<&'a Cached> {
     issues.get(key).filter(|c| now - c.read_at <= fresh())
 }
@@ -145,7 +147,7 @@ pub fn open_facts(
     links: &[JiraLink],
     issues: &HashMap<String, Cached>,
     map: &ExpectationMap,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<Firing> {
     links
         .iter()
@@ -183,7 +185,7 @@ pub fn merged_facts(
     lookups: &[KeyLookup],
     issues: &HashMap<String, Cached>,
     map: &ExpectationMap,
-    now: DateTime<Utc>,
+    now: Timestamp,
     grace: Duration,
 ) -> Vec<Firing> {
     lookups
@@ -225,7 +227,7 @@ pub fn r2_candidates(
     links: &[JiraLink],
     issues: &HashMap<String, Cached>,
     map: &ExpectationMap,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<String> {
     let still_open: HashSet<&str> = links
         .iter()
@@ -257,7 +259,7 @@ pub async fn sweep(
     ui: &crate::poll::UiPrefs,
     observer: &mut Observer,
 ) -> Result<Vec<Firing>, String> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let excluded: HashSet<String> = ui.jira_excluded_projects.iter().cloned().collect();
     let path = db.to_path_buf();
     let since = (now - recent()).to_rfc3339();
@@ -285,7 +287,7 @@ pub async fn sweep(
     .await
     .map_err(|e| e.to_string())??;
     let map: ExpectationMap = ui.jira_status_expectations.clone();
-    let grace = Duration::minutes(i64::from(ui.jira_merge_grace_mins));
+    let grace = crate::clock::minutes(i64::from(ui.jira_merge_grace_mins));
     let mut lookups = Vec::new();
     for key in r2_candidates(&left, &links, &issues, &map, now) {
         match super::lookup::find(client.clone(), glab.clone(), db, &key, true).await {
@@ -306,10 +308,8 @@ mod tests {
     use crate::jira::lookup::Search;
     use crate::jira::model::{JiraIssue, JiraIssueType, JiraStatus, PrState, StatusCategory};
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> Timestamp {
+        crate::clock::parse_rfc3339("2026-01-02T12:00:00Z").unwrap()
     }
 
     fn cached(category: StatusCategory, read_mins_ago: i64) -> Cached {
@@ -336,7 +336,7 @@ mod tests {
                 read_at: None,
                 stale: false,
             },
-            read_at: now() - Duration::minutes(read_mins_ago),
+            read_at: now() - crate::clock::minutes(read_mins_ago),
             parent_read_at: None,
         }
     }
@@ -462,7 +462,7 @@ mod tests {
     fn r2_fires_only_as_fact() {
         let m = ExpectationMap::new();
         let doing = issues(cached(StatusCategory::InProgress, 1));
-        let g = Duration::minutes(15);
+        let g = crate::clock::minutes(15);
         let got = merged_facts(&[lookup(whole())], &doing, &m, now(), g);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].breakage().kind, NoticeKind::JiraNotMoved);
@@ -481,7 +481,14 @@ mod tests {
         };
         assert!(merged_facts(&[lookup(not_asked)], &doing, &m, now(), g).is_empty());
         // Within the grace period.
-        assert!(merged_facts(&[lookup(whole())], &doing, &m, now(), Duration::hours(2)).is_empty());
+        assert!(merged_facts(
+            &[lookup(whole())],
+            &doing,
+            &m,
+            now(),
+            crate::clock::hours(2)
+        )
+        .is_empty());
         let done = issues(cached(StatusCategory::Done, 1));
         assert!(merged_facts(&[lookup(whole())], &done, &m, now(), g).is_empty());
     }
@@ -505,7 +512,7 @@ mod tests {
                 &doing,
                 &ExpectationMap::new(),
                 now(),
-                Duration::minutes(15)
+                crate::clock::minutes(15)
             )
             .is_empty(),
             "a teammate's merge is shown on the page, not announced"

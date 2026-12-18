@@ -1,5 +1,6 @@
 //! Qualified observations shared by provider inventories.
-use chrono::{DateTime, Utc};
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +33,8 @@ pub enum DetailField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowObservation {
     pub state: ObservationState,
-    pub last_observed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::clock::serde_utc_opt")]
+    pub last_observed_at: Option<Timestamp>,
     pub unknown_fields: Vec<ReadinessField>,
     pub retained_fields: Vec<ReadinessField>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -143,7 +145,7 @@ impl InventoryRow for crate::gitlab::queues::MergeRequest {
                 self.needs_my_review = Some(false);
                 if let Some(observation) = self.observation.as_mut() {
                     let mut qualified = effect.clone();
-                    qualify_review_effect(&mut qualified, Utc::now());
+                    qualify_review_effect(&mut qualified, crate::clock::now());
                     observation.confirmed_review = Some(qualified);
                 }
             }
@@ -165,7 +167,7 @@ pub fn reconcile<T: InventoryRow>(
     previous: Vec<T>,
     incoming: Vec<T>,
     complete: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<T> {
     reconcile_rows(previous, incoming, complete, false, now)
 }
@@ -174,7 +176,7 @@ pub fn reconcile<T: InventoryRow>(
 pub fn reconcile_delta<T: InventoryRow>(
     previous: Vec<T>,
     incoming: Vec<T>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<T> {
     reconcile_rows(previous, incoming, false, true, now)
 }
@@ -184,7 +186,7 @@ fn reconcile_rows<T: InventoryRow>(
     incoming: Vec<T>,
     complete: bool,
     delta: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<T> {
     let mut prior: std::collections::HashMap<_, _> =
         previous.into_iter().map(|r| (r.identity(), r)).collect();
@@ -394,7 +396,7 @@ pub fn github_observation(node: &serde_json::Value, partial: bool) -> RowObserva
             nodes.last().is_none_or(|event| {
                 event["createdAt"]
                     .as_str()
-                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .and_then(|value| crate::clock::parse_rfc3339(value).ok())
                     .is_some()
             })
         })
@@ -414,7 +416,8 @@ pub fn github_observation(node: &serde_json::Value, partial: bool) -> RowObserva
 pub struct ConfirmedReview {
     pub head_oid: String,
     pub review: crate::github::model::ReviewState,
-    pub confirmed_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub confirmed_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<crate::github::mutate::SubmittedReview>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -485,9 +488,9 @@ fn review_effect_resolved(
 ) -> bool {
     reconciled_review_effect(effect, head, reviews).is_none()
 }
-pub fn qualify_review_effect(effect: &mut ConfirmedReview, now: DateTime<Utc>) {
+pub fn qualify_review_effect(effect: &mut ConfirmedReview, now: Timestamp) {
     if !effect.confirmed_by_read
-        && now.signed_duration_since(effect.confirmed_at) >= chrono::Duration::minutes(15)
+        && now.signed_duration_since(effect.confirmed_at) >= crate::clock::minutes(15)
     {
         effect.unresolved = true;
     }
@@ -505,7 +508,7 @@ pub fn reconcile_detail_review(
     let previous = effect.clone();
     let mut next = reconciled_review_effect(effect, &detail.head_oid, &detail.latest_reviews);
     if let Some(effect) = &mut next {
-        qualify_review_effect(effect, Utc::now());
+        qualify_review_effect(effect, crate::clock::now());
     }
     let changed = next.as_ref() != Some(&previous);
     observation.confirmed_review = next;
@@ -670,7 +673,7 @@ pub fn apply_gitlab_action(
         observation.confirmed_review = Some(ConfirmedReview {
             head_oid: head.into(),
             review,
-            confirmed_at: Utc::now(),
+            confirmed_at: crate::clock::now(),
             receipt: None,
             unresolved: false,
             confirmed_by_read: false,
@@ -715,7 +718,7 @@ mod tests {
         let now = contract["time"]
             .as_str()
             .unwrap()
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .unwrap();
         let assert_contract = |name: &str, row: &crate::github::model::PullRequest| {
             let actual = serde_json::to_value(row).unwrap();
@@ -837,8 +840,11 @@ mod tests {
             row.number,
             &proof
         ));
-        assert!(reconcile(inventory.clone(), vec![], false, Utc::now()).is_empty());
-        assert_eq!(reconcile(inventory, vec![row], true, Utc::now()).len(), 1);
+        assert!(reconcile(inventory.clone(), vec![], false, crate::clock::now()).is_empty());
+        assert_eq!(
+            reconcile(inventory, vec![row], true, crate::clock::now()).len(),
+            1
+        );
     }
 
     #[test]
@@ -848,7 +854,7 @@ mod tests {
         b.repo = "fixture/other".into();
         let mut update = a.clone();
         update.title = "updated".into();
-        let merged = reconcile(vec![a, b.clone()], vec![update], false, Utc::now());
+        let merged = reconcile(vec![a, b.clone()], vec![update], false, crate::clock::now());
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].title, "updated");
         assert_eq!(merged[1].repo, b.repo);
@@ -867,14 +873,19 @@ mod tests {
         let mut incoming = old.clone();
         incoming.ci = crate::github::model::CiState::None;
         incoming.observation.as_mut().unwrap().unknown_fields = vec![ReadinessField::Ci];
-        let same = reconcile(vec![old.clone()], vec![incoming.clone()], false, Utc::now());
+        let same = reconcile(
+            vec![old.clone()],
+            vec![incoming.clone()],
+            false,
+            crate::clock::now(),
+        );
         assert_eq!(same[0].ci, crate::github::model::CiState::Success);
         assert_eq!(
             same[0].observation.as_ref().unwrap().retained_fields,
             vec![ReadinessField::Ci]
         );
         incoming.head_oid = "head-b".into();
-        let changed = reconcile(vec![old], vec![incoming], false, Utc::now());
+        let changed = reconcile(vec![old], vec![incoming], false, crate::clock::now());
         assert_eq!(
             changed[0].observation.as_ref().unwrap().unknown_fields,
             vec![ReadinessField::Ci]
@@ -883,7 +894,7 @@ mod tests {
     }
     #[test]
     fn ready_date_retains_only_across_positive_compatible_facts() {
-        let date = "2026-08-19T15:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let date = "2026-08-19T15:30:00Z".parse::<Timestamp>().unwrap();
         let qualified = |row: &mut crate::github::model::PullRequest| {
             row.head_oid = "head-a".into();
             row.base_ref = "main".into();
@@ -902,7 +913,12 @@ mod tests {
         let mut refused = old.clone();
         refused.ready_at = None;
         refused.observation.as_mut().unwrap().ready_at_state = None;
-        let retained = reconcile(vec![old.clone()], vec![refused.clone()], true, Utc::now());
+        let retained = reconcile(
+            vec![old.clone()],
+            vec![refused.clone()],
+            true,
+            crate::clock::now(),
+        );
         assert_eq!(retained[0].ready_at, Some(date));
         assert_eq!(
             retained[0].observation.as_ref().unwrap().ready_at_state,
@@ -917,7 +933,7 @@ mod tests {
         {
             let mut changed = refused.clone();
             mutate(&mut changed);
-            let result = reconcile(vec![old.clone()], vec![changed], true, Utc::now());
+            let result = reconcile(vec![old.clone()], vec![changed], true, crate::clock::now());
             assert_eq!(result[0].ready_at, None);
             assert_eq!(result[0].observation.as_ref().unwrap().ready_at_state, None);
         }
@@ -925,7 +941,7 @@ mod tests {
         let mut first_seen = refused.clone();
         first_seen.observation.as_mut().unwrap().ready_at_state = None;
         assert_eq!(
-            reconcile(vec![], vec![first_seen], true, Utc::now())[0].ready_at,
+            reconcile(vec![], vec![first_seen], true, crate::clock::now())[0].ready_at,
             None
         );
 
@@ -937,7 +953,7 @@ mod tests {
             vec![prior_draft],
             vec![newly_ready_without_timeline],
             true,
-            Utc::now(),
+            crate::clock::now(),
         );
         assert_eq!(after_draft[0].ready_at, None);
         assert_eq!(
@@ -952,14 +968,19 @@ mod tests {
             .unwrap()
             .unknown_fields
             .push(ReadinessField::Draft);
-        let unknown_draft = reconcile(vec![old.clone()], vec![unknown_draft], true, Utc::now());
+        let unknown_draft = reconcile(
+            vec![old.clone()],
+            vec![unknown_draft],
+            true,
+            crate::clock::now(),
+        );
         assert_eq!(unknown_draft[0].ready_at, None);
 
-        let newer = "2026-09-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let newer = "2026-09-01T12:00:00Z".parse::<Timestamp>().unwrap();
         let mut observed = refused;
         observed.ready_at = Some(newer);
         observed.observation.as_mut().unwrap().ready_at_state = Some(ObservationState::Observed);
-        let observed = reconcile(retained, vec![observed], true, Utc::now());
+        let observed = reconcile(retained, vec![observed], true, crate::clock::now());
         assert_eq!(observed[0].ready_at, Some(newer));
         assert_eq!(
             observed[0].observation.as_ref().unwrap().ready_at_state,
@@ -968,7 +989,7 @@ mod tests {
     }
     #[test]
     fn ready_date_provider_reconcile_fixture_matches_frontend_contract() {
-        let now = "2026-10-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let now = "2026-10-03T12:00:00Z".parse::<Timestamp>().unwrap();
         let mut response: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/search.json")).unwrap();
         let template = response["authored"]["nodes"][0].clone();
@@ -1033,7 +1054,7 @@ mod tests {
         let effect = ConfirmedReview {
             head_oid: old.head_oid.clone(),
             review: crate::github::model::ReviewState::Approved,
-            confirmed_at: Utc::now(),
+            confirmed_at: crate::clock::now(),
             receipt: None,
             unresolved: false,
             confirmed_by_read: false,
@@ -1041,7 +1062,7 @@ mod tests {
         assert!(apply_confirmed_review(&mut old, &effect));
         let persisted = serde_json::to_vec(&old).unwrap();
         let old: crate::github::model::PullRequest = serde_json::from_slice(&persisted).unwrap();
-        let retained = reconcile(vec![old.clone()], vec![], false, Utc::now());
+        let retained = reconcile(vec![old.clone()], vec![], false, crate::clock::now());
         assert_eq!(
             retained[0].review,
             crate::github::model::ReviewState::ReviewRequired
@@ -1061,7 +1082,12 @@ mod tests {
         let mut lagging = old.clone();
         lagging.observation = None;
         lagging.review = crate::github::model::ReviewState::ReviewRequired;
-        let lag = reconcile(vec![old.clone()], vec![lagging.clone()], true, Utc::now());
+        let lag = reconcile(
+            vec![old.clone()],
+            vec![lagging.clone()],
+            true,
+            crate::clock::now(),
+        );
         assert_eq!(
             lag[0].review,
             crate::github::model::ReviewState::ReviewRequired
@@ -1073,7 +1099,7 @@ mod tests {
             .confirmed_review
             .is_some());
         lagging.head_oid = "head-b".into();
-        let changed = reconcile(vec![old], vec![lagging], true, Utc::now());
+        let changed = reconcile(vec![old], vec![lagging], true, crate::clock::now());
         assert_eq!(
             changed[0].review,
             crate::github::model::ReviewState::ReviewRequired
@@ -1222,12 +1248,12 @@ mod tests {
     fn partial_omission_retains_qualified_rows_but_complete_removes_them() {
         let previous = rows();
         assert!(!previous.is_empty());
-        let next = reconcile(previous.clone(), vec![], false, Utc::now());
+        let next = reconcile(previous.clone(), vec![], false, crate::clock::now());
         assert_eq!(next.len(), previous.len());
         assert!(next
             .iter()
             .all(|r| r.observation.as_ref().unwrap().state == ObservationState::Retained));
-        assert!(reconcile(next, vec![], true, Utc::now()).is_empty());
+        assert!(reconcile(next, vec![], true, crate::clock::now()).is_empty());
     }
     #[test]
     fn review_receipt_authority_survives_restart_lag_and_expires_to_qualification() {
@@ -1235,7 +1261,7 @@ mod tests {
             model::{ReviewState, ReviewerVerdict},
             mutate::SubmittedReview,
         };
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut effect = ConfirmedReview {
             head_oid: "head".into(),
             review: ReviewState::Approved,
@@ -1261,12 +1287,11 @@ mod tests {
         };
         assert!(!review_effect_resolved(&effect, "head", &[read.clone()]));
         read.id = Some("older-review".into());
-        read.submitted_at = Some(now - chrono::Duration::seconds(1));
+        read.submitted_at = Some(now - crate::clock::seconds(1));
         assert!(!review_effect_resolved(&effect, "head", &[read.clone()]));
         let mut newer_effect = effect.clone();
         newer_effect.receipt.as_mut().unwrap().review_id = "newer-ack".into();
-        newer_effect.receipt.as_mut().unwrap().submitted_at =
-            Some(now + chrono::Duration::seconds(2));
+        newer_effect.receipt.as_mut().unwrap().submitted_at = Some(now + crate::clock::seconds(2));
         assert!(
             !review_effect_resolved(&newer_effect, "head", &[read.clone()]),
             "old readback cannot clear a newer acknowledgement"
@@ -1274,13 +1299,13 @@ mod tests {
         read.id = Some("review".into());
         assert!(review_effect_resolved(&effect, "head", &[read.clone()]));
         read.id = Some("newer-review".into());
-        read.submitted_at = Some(now + chrono::Duration::seconds(1));
+        read.submitted_at = Some(now + crate::clock::seconds(1));
         assert!(review_effect_resolved(&effect, "head", &[read]));
         assert!(!review_effect_resolved(&effect, "", &[]));
         assert!(review_effect_resolved(&effect, "new-head", &[]));
-        qualify_review_effect(&mut effect, now + chrono::Duration::minutes(14));
+        qualify_review_effect(&mut effect, now + crate::clock::minutes(14));
         assert!(!effect.unresolved);
-        qualify_review_effect(&mut effect, now + chrono::Duration::minutes(15));
+        qualify_review_effect(&mut effect, now + crate::clock::minutes(15));
         assert!(effect.unresolved);
         assert!(!review_effect_resolved(&effect, "head", &[]));
     }
@@ -1290,7 +1315,7 @@ mod tests {
             model::{ReviewState, ReviewerVerdict},
             mutate::SubmittedReview,
         };
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut row = rows().remove(0);
         row.head_oid = "head".into();
         row.review = ReviewState::ReviewRequired;
@@ -1333,7 +1358,7 @@ mod tests {
                 .confirmed_by_read
         );
         assert_eq!(converged[0].review, ReviewState::ReviewRequired);
-        let retained = reconcile(converged, vec![], false, now + chrono::Duration::hours(1));
+        let retained = reconcile(converged, vec![], false, now + crate::clock::hours(1));
         let own = retained[0]
             .observation
             .as_ref()

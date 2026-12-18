@@ -5,6 +5,7 @@
 //! React never talks to GitHub directly: it renders whatever snapshot is on
 //! disk and listens for the `prs-updated` event.
 
+use crate::clock::ClockExt;
 use crate::github::client::{ClientError, FetchedList, GitHubClient};
 use crate::github::model::{needs_attention_count, CiState, MergeState, PullRequest, ReviewState};
 use crate::identity::Source;
@@ -1293,7 +1294,7 @@ async fn continue_queues(
                     crate::queue_scan::load(&conn, &Source::default(), list, &owner).ok()?;
                 Some(queue_continuation_due(
                     &loaded.state,
-                    chrono::Utc::now().timestamp(),
+                    crate::clock::now().timestamp(),
                     visible,
                     visible,
                     true,
@@ -1893,7 +1894,7 @@ mod tests {
             },
             id: "id".into(),
             head: "h".into(),
-            created_at: chrono::Utc::now(),
+            created_at: crate::clock::now(),
             negative_at: None,
             eligible_at: 1015,
             failures: 0,
@@ -2563,7 +2564,6 @@ mod tests {
         assert!(FETCH_TIMEOUT >= Duration::from_secs(30));
     }
     use crate::github::model::{CiState, Label, ReviewState};
-    use chrono::Utc;
 
     fn pr(repo: &str, number: u64, merge: MergeState) -> PullRequest {
         PullRequest {
@@ -2581,9 +2581,9 @@ mod tests {
             base_ref: "main".into(),
             author: "octocat".into(),
             is_draft: false,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             ready_at: None,
-            updated_at: Utc::now(),
+            updated_at: crate::clock::now(),
             ci: CiState::Success,
             merge,
             merge_status: MergeStateStatus::Clean,
@@ -3296,9 +3296,7 @@ mod tests {
     }
 
     fn pr_full(repo: &str, number: u64, ci: CiState, merge: MergeState) -> PullRequest {
-        let t = chrono::DateTime::parse_from_rfc3339("2026-08-20T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let t = crate::clock::parse_rfc3339("2026-08-20T00:00:00Z").unwrap();
         PullRequest {
             observation: None,
             source: Default::default(),
@@ -3498,7 +3496,7 @@ mod tests {
                 vec![gh.clone()],
                 vec![other],
                 false,
-                chrono::Utc::now(),
+                crate::clock::now(),
             );
             assert!(merged
                 .iter()

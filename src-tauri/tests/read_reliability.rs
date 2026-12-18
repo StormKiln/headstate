@@ -378,9 +378,9 @@ async fn successful_exhausted_reads_keep_the_last_answer() {
             ResponseTemplate::new(200).insert_header("x-ratelimit-remaining", "0")
         } else {
             body["data"]["rateLimit"]["remaining"] = 0.into();
-            body["data"]["rateLimit"]["resetAt"] = (chrono::Utc::now()
-                + chrono::Duration::minutes(1))
-            .to_rfc3339()
+            body["data"]["rateLimit"]["resetAt"] = headstate_lib::clock::rfc3339(
+                headstate_lib::clock::now() + headstate_lib::clock::minutes(1),
+            )
             .into();
             ResponseTemplate::new(200)
         };

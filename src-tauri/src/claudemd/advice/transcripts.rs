@@ -216,6 +216,7 @@
 use super::{Check, Context, Evidence, Finding, Locator, Producer, Severity, Subject};
 use crate::claude::preview::{blocks_of, Block, ToolArgs};
 use crate::claudemd::{skill_files, EffectiveScan, ImportNode, Scope};
+use crate::clock::ClockExt;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -505,7 +506,7 @@ fn analyse(conn: &Connection, cx: &Context, cap: usize) -> Result<Vec<Finding>, 
     }
 
     let remaining = todo.len().saturating_sub(cap);
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     for (s, size, mtime) in todo.into_iter().take(cap) {
         let path = s.transcript_path.as_deref().unwrap_or("");
         let (body, cut) = match read_bounded(Path::new(path), BUDGET_BYTES) {
@@ -756,7 +757,7 @@ fn sessions_under(
             has_prompt: prompt.is_some_and(|p| !p.trim().is_empty()),
             started: first_seen
                 .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .and_then(|t| crate::clock::parse_rfc3339(t).ok())
                 .map(|t| t.timestamp()),
         });
     }
@@ -2088,7 +2089,7 @@ fn under(started: Option<i64>, version: Option<&Version>) -> Under {
 
 /// A Unix time as the day it fell on, UTC.
 fn day(at: i64) -> String {
-    chrono::DateTime::from_timestamp(at, 0)
+    crate::clock::from_secs(at)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| at.to_string())
 }

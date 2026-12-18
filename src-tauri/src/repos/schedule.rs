@@ -25,7 +25,9 @@ use super::runs::{Origin, UpdateAllError, UpdateAllState};
 use crate::background::{Cycle, Task};
 use crate::store::{open_db, settings};
 use crate::worktrees::{UpdateAllReport, UpdateResult};
-use chrono::{DateTime, Duration as Span, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::time::Duration;
@@ -156,25 +158,46 @@ fn parse_time(at: &str) -> Option<(u32, u32)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
-/// The local time `t`, or the first valid minute after it when a DST gap
-/// skips it. An ambiguous time (clocks went back) takes the earlier one.
-fn resolve_local<T>(
-    mut t: NaiveDateTime,
-    resolve: impl Fn(&NaiveDateTime) -> LocalResult<T>,
-) -> Option<T> {
+/// The local time `h:m` on `date` in `tz`. A time a DST gap skips moves to
+/// the first valid minute after it (the transition instant itself), not
+/// jiff's own rule, which would shift it by the gap's length. A time clocks
+/// repeat (they went back) takes the earlier of the two.
+fn slot(tz: &TimeZone, date: Date, h: u32, m: u32) -> Option<ZonedDateTime> {
+    let mut t = DateTime::new(
+        date.year(),
+        date.month(),
+        date.day(),
+        h as i8,
+        m as i8,
+        0,
+        0,
+    )
+    .ok()?;
     // No gap is longer than a few hours.
     for _ in 0..=240 {
-        match resolve(&t) {
-            LocalResult::Single(d) => return Some(d),
-            LocalResult::Ambiguous(earliest, _) => return Some(earliest),
-            LocalResult::None => t += Span::minutes(1),
+        let ambiguous = tz.to_ambiguous_timestamp(t);
+        if !matches!(ambiguous.offset(), AmbiguousOffset::Gap { .. }) {
+            return ambiguous
+                .earlier()
+                .ok()
+                .map(|at| at.to_zoned_datetime(tz.clone()));
         }
+        t = t.checked_add(SignedDuration::from_mins(1)).ok()?;
     }
     None
 }
 
-fn slot<Tz: TimeZone>(tz: &Tz, date: NaiveDate, h: u32, m: u32) -> Option<DateTime<Tz>> {
-    resolve_local(date.and_hms_opt(h, m, 0)?, |t| tz.from_local_datetime(t))
+/// `ms` since the epoch, read in `tz`.
+fn zoned_from_ms(ms: i64, tz: &TimeZone) -> Option<ZonedDateTime> {
+    Some(
+        Timestamp::from_millisecond(ms)
+            .ok()?
+            .to_zoned_datetime(tz.clone()),
+    )
+}
+
+fn millis(t: &ZonedDateTime) -> i64 {
+    t.timestamp().as_millisecond()
 }
 
 /// Whether the last run counts as a failure for scheduling, health and the
@@ -197,12 +220,12 @@ fn failed(record: &LastRun) -> bool {
 /// corrected clock, which is the only thing that counts from then on, so
 /// every later turn is ordinary. Capping the anchor instead would be
 /// recomputed, and pushed out again, on every turn.
-pub fn next_due<Tz: TimeZone>(
+pub fn next_due(
     pref: &SchedulePref,
     last: Option<&LastRun>,
-    now: &DateTime<Tz>,
-) -> Option<DateTime<Tz>> {
-    let now_ms = now.timestamp_millis();
+    now: &ZonedDateTime,
+) -> Option<ZonedDateTime> {
+    let now_ms = millis(now);
     let interval_ms = match &pref.schedule {
         Schedule::Off => return None,
         Schedule::Minutes { every } => i64::from(*every) * 60_000,
@@ -221,9 +244,7 @@ pub fn next_due<Tz: TimeZone>(
     } else {
         interval_ms
     };
-    now.timezone()
-        .timestamp_millis_opt(anchor + interval_ms)
-        .single()
+    zoned_from_ms(anchor + interval_ms, now.time_zone())
 }
 
 /// Whether a recorded time is further ahead of the clock than ordinary
@@ -251,21 +272,21 @@ fn retrying(pref: &SchedulePref, last: Option<&LastRun>, now_ms: i64) -> bool {
     last.is_some_and(|l| failed(l) && l.finished_ms as i64 >= stamp(pref.since_ms, now_ms))
 }
 
-fn daily_due<Tz: TimeZone>(
+fn daily_due(
     pref: &SchedulePref,
     last: Option<&LastRun>,
-    now: &DateTime<Tz>,
+    now: &ZonedDateTime,
     (h, m): (u32, u32),
-) -> Option<DateTime<Tz>> {
-    let tz = now.timezone();
-    let today = now.date_naive();
-    let todays = slot(&tz, today, h, m)?;
+) -> Option<ZonedDateTime> {
+    let tz = now.time_zone();
+    let today = now.date();
+    let todays = slot(tz, today, h, m)?;
     let (prev, next) = if todays <= *now {
-        (todays, slot(&tz, today.succ_opt()?, h, m)?)
+        (todays, slot(tz, today.tomorrow().ok()?, h, m)?)
     } else {
-        (slot(&tz, today.pred_opt()?, h, m)?, todays)
+        (slot(tz, today.yesterday().ok()?, h, m)?, todays)
     };
-    let now_ms = now.timestamp_millis();
+    let now_ms = millis(now);
     let latest = stamp(pref.since_ms, now_ms)
         .max(last.map_or(0, |l| l.started_ms.min(i64::MAX as u64) as i64));
     if last.is_some_and(|l| ahead_of(l.started_ms, now_ms)) {
@@ -273,16 +294,14 @@ fn daily_due<Tz: TimeZone>(
     }
     // A slot that passed since the last run (or since the setting was
     // saved) is missed, so due now.
-    if latest < prev.timestamp_millis() {
+    if latest < millis(&prev) {
         return Some(prev);
     }
     // Otherwise the next slot, or an earlier retry of a run that reached
     // nothing.
     match last.filter(|_| retrying(pref, last, now_ms)) {
         Some(l) => {
-            let retry = tz
-                .timestamp_millis_opt(l.finished_ms as i64 + RETRY.as_millis() as i64)
-                .single()?;
+            let retry = zoned_from_ms(l.finished_ms as i64 + RETRY.as_millis() as i64, tz)?;
             Some(retry.min(next))
         }
         None => Some(next),
@@ -339,14 +358,14 @@ pub struct Status {
     pub running: bool,
 }
 
-pub fn status<Tz: TimeZone>(
+pub fn status(
     pref: &SchedulePref,
     last: Result<Option<LastRun>, String>,
     running: bool,
-    now: &DateTime<Tz>,
+    now: &ZonedDateTime,
 ) -> Status {
     let anchor = last.as_ref().ok().and_then(Option::as_ref);
-    let next_due_ms = next_due(pref, anchor, now).map(|d| d.timestamp_millis().max(0) as u64);
+    let next_due_ms = next_due(pref, anchor, now).map(|d| millis(&d).max(0) as u64);
     Status {
         schedule: pref.schedule.clone(),
         since_ms: pref.since_ms,
@@ -416,15 +435,14 @@ fn now_ms() -> u64 {
 /// run is due. Returns what to do next, the record to store (none when
 /// nothing ran or the slot was busy), and whether the task crossed into
 /// degraded.
-pub async fn turn<Tz, F, Fut>(
+pub async fn turn<F, Fut>(
     task: &Task,
     pref: &SchedulePref,
     last: Option<&LastRun>,
-    now: &DateTime<Tz>,
+    now: &ZonedDateTime,
     run: F,
 ) -> (Next, Option<LastRun>, bool)
 where
-    Tz: TimeZone,
     F: FnOnce() -> Fut,
     Fut: Future<Output = Attempt>,
 {
@@ -432,7 +450,7 @@ where
         task.park();
         return (Next::Park, None, false);
     };
-    let until = due.timestamp_millis() - now.timestamp_millis();
+    let until = millis(&due) - millis(now);
     if until > 0 {
         let wait = Duration::from_millis(until as u64).min(RECHECK);
         task.tick(wait);
@@ -491,10 +509,10 @@ fn is_busy(runs: &super::runs::UpdateAllRuns) -> bool {
 
 /// [`status`] from the settings database at `db`. `Err` when it cannot be
 /// opened: the schedule is then unknown, which is not the same as Off.
-pub fn status_at<Tz: TimeZone>(
+pub fn status_at(
     db: &std::path::Path,
     running: bool,
-    now: &DateTime<Tz>,
+    now: &ZonedDateTime,
 ) -> Result<Status, String> {
     let conn = open_db(db).map_err(|e| e.to_string())?;
     Ok(status_of(&conn, running, now))
@@ -502,11 +520,7 @@ pub fn status_at<Tz: TimeZone>(
 
 /// [`status`] from a connection already held, so a command that has just
 /// written the setting reports from that write's own connection.
-pub fn status_of<Tz: TimeZone>(
-    conn: &rusqlite::Connection,
-    running: bool,
-    now: &DateTime<Tz>,
-) -> Status {
+pub fn status_of(conn: &rusqlite::Connection, running: bool, now: &ZonedDateTime) -> Status {
     status(&load_pref(conn), load_last(conn), running, now)
 }
 
@@ -614,7 +628,7 @@ pub fn spawn(app: tauri::AppHandle) {
                 &REPO_SCHEDULE,
                 &pref,
                 anchor.as_ref(),
-                &chrono::Local::now(),
+                &ZonedDateTime::now(),
                 || attempt(&app),
             )
             .await;
@@ -652,23 +666,29 @@ mod tests {
     use super::*;
     use crate::log_dedup::{Gate, Line, REMINDER_EVERY};
     use crate::worktrees::RepoUpdateOutcome;
-    use chrono::{FixedOffset, Utc};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
 
-    fn tz() -> FixedOffset {
-        FixedOffset::east_opt(0).unwrap()
+    fn tz() -> TimeZone {
+        TimeZone::UTC
     }
 
-    fn at(day: u32, h: u32, m: u32) -> DateTime<FixedOffset> {
-        tz().with_ymd_and_hms(2026, 12, day, h, m, 0).unwrap()
+    fn local(zone: &TimeZone, y: i16, mo: i8, d: i8, h: i8, mi: i8) -> ZonedDateTime {
+        DateTime::new(y, mo, d, h, mi, 0, 0)
+            .unwrap()
+            .to_zoned_datetime(zone.clone())
+            .unwrap()
     }
 
-    fn ms(d: &DateTime<FixedOffset>) -> u64 {
-        d.timestamp_millis() as u64
+    fn at(day: u32, h: u32, m: u32) -> ZonedDateTime {
+        local(&tz(), 2026, 12, day as i8, h as i8, m as i8)
     }
 
-    fn pref(schedule: Schedule, since: &DateTime<FixedOffset>) -> SchedulePref {
+    fn ms(d: &ZonedDateTime) -> u64 {
+        millis(d) as u64
+    }
+
+    fn pref(schedule: Schedule, since: &ZonedDateTime) -> SchedulePref {
         SchedulePref {
             schedule,
             since_ms: ms(since),
@@ -692,7 +712,7 @@ mod tests {
         }
     }
 
-    fn ran(started: &DateTime<FixedOffset>, finished: &DateTime<FixedOffset>) -> LastRun {
+    fn ran(started: &ZonedDateTime, finished: &ZonedDateTime) -> LastRun {
         LastRun {
             started_ms: ms(started),
             finished_ms: ms(finished),
@@ -817,34 +837,73 @@ mod tests {
         assert_eq!(next_due(&p, None, &at(18, 10, 5)), Some(at(19, 9, 0)));
     }
 
+    fn new_york() -> TimeZone {
+        TimeZone::get("America/New_York").unwrap()
+    }
+
     #[test]
     fn a_time_inside_a_dst_gap_moves_to_the_first_valid_minute_after_it() {
-        let east = FixedOffset::east_opt(3600).unwrap();
-        let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
-        // 02:00..03:00 does not exist on this day.
-        let resolve = |t: &NaiveDateTime| {
-            if t.format("%H").to_string() == "02" {
-                LocalResult::None
-            } else {
-                east.from_local_datetime(t)
-            }
-        };
-        let got = resolve_local(day.and_hms_opt(2, 30, 0).unwrap(), resolve).unwrap();
-        assert_eq!(got.format("%H:%M").to_string(), "03:00");
+        // 2027-03-14: clocks jump from 02:00 EST to 03:00 EDT, so 02:30 does
+        // not exist. The first valid minute is 03:00 -- not jiff's own
+        // reading of 02:30, which would be 03:30.
+        let ny = new_york();
+        let date = Date::new(2027, 3, 14).unwrap();
+        let got = slot(&ny, date, 2, 30).unwrap();
+        assert_eq!(got, local(&ny, 2027, 3, 14, 3, 0));
+        assert_eq!(got.timestamp().to_string(), "2027-03-14T07:00:00Z");
+        // The edges of the gap: the last valid minute before, and a plain one.
+        assert_eq!(
+            slot(&ny, date, 1, 59).unwrap().timestamp().to_string(),
+            "2027-03-14T06:59:00Z"
+        );
+        assert_eq!(
+            slot(&ny, date, 3, 0).unwrap().timestamp().to_string(),
+            "2027-03-14T07:00:00Z"
+        );
     }
 
     #[test]
     fn an_ambiguous_time_takes_the_earlier_one() {
-        let early = Utc.with_ymd_and_hms(2026, 10, 25, 0, 30, 0).unwrap();
-        let late = Utc.with_ymd_and_hms(2026, 10, 25, 1, 30, 0).unwrap();
-        let got = resolve_local(
-            NaiveDate::from_ymd_opt(2026, 10, 25)
-                .unwrap()
-                .and_hms_opt(2, 30, 0)
-                .unwrap(),
-            |_| LocalResult::Ambiguous(early, late),
+        // 2027-11-07: 01:30 happens twice, first in EDT (05:30Z), then in EST.
+        let ny = new_york();
+        let got = slot(&ny, Date::new(2027, 11, 7).unwrap(), 1, 30).unwrap();
+        assert_eq!(got.timestamp().to_string(), "2027-11-07T05:30:00Z");
+    }
+
+    #[test]
+    fn a_daily_schedule_across_a_real_dst_change_keeps_the_local_time() {
+        let ny = new_york();
+        // Saturday evening before the spring-forward: the next 09:00 is
+        // Sunday's, which is 13:00Z (EDT), a day less an hour away.
+        let now = local(&ny, 2027, 3, 13, 20, 0);
+        let p = pref(
+            Schedule::Daily { at: "09:00".into() },
+            &local(&ny, 2027, 3, 1, 0, 0),
         );
-        assert_eq!(got, Some(early));
+        let last = LastRun {
+            started_ms: ms(&local(&ny, 2027, 3, 13, 9, 0)),
+            finished_ms: ms(&local(&ny, 2027, 3, 13, 9, 5)),
+            outcome: LastOutcome::Done {
+                report: report(vec![UpdateResult::AlreadyLevel]),
+            },
+        };
+        let due = next_due(&p, Some(&last), &now).unwrap();
+        assert_eq!(due, local(&ny, 2027, 3, 14, 9, 0));
+        assert_eq!(due.timestamp().to_string(), "2027-03-14T13:00:00Z");
+        // A slot in the gap is due at the transition itself.
+        let gap = pref(
+            Schedule::Daily { at: "02:30".into() },
+            &local(&ny, 2027, 3, 1, 0, 0),
+        );
+        let ran_yesterday = LastRun {
+            started_ms: ms(&local(&ny, 2027, 3, 13, 2, 30)),
+            finished_ms: ms(&local(&ny, 2027, 3, 13, 2, 35)),
+            outcome: LastOutcome::Done {
+                report: report(vec![UpdateResult::AlreadyLevel]),
+            },
+        };
+        let due = next_due(&gap, Some(&ran_yesterday), &local(&ny, 2027, 3, 14, 1, 0)).unwrap();
+        assert_eq!(due.timestamp().to_string(), "2027-03-14T07:00:00Z");
     }
 
     #[test]
@@ -911,11 +970,11 @@ mod tests {
         let p = pref(Schedule::Hours { every: 1 }, &at(18, 0, 0));
         let last = ran(&at(18, 11, 59), &at(18, 12, 0));
         // The clock stepped back 20 s after the run finished.
-        let now = tz().with_ymd_and_hms(2026, 12, 18, 11, 59, 40).unwrap();
+        let now = at(18, 11, 59) + SignedDuration::from_secs(40);
         assert_eq!(next_due(&p, Some(&last), &now), Some(at(18, 13, 0)));
     }
 
-    fn offline_run(finished: &DateTime<FixedOffset>) -> LastRun {
+    fn offline_run(finished: &ZonedDateTime) -> LastRun {
         LastRun {
             started_ms: ms(finished),
             finished_ms: ms(finished),
@@ -1056,7 +1115,7 @@ mod tests {
         task: &Task,
         p: &SchedulePref,
         last: Option<&LastRun>,
-        now: &DateTime<FixedOffset>,
+        now: &ZonedDateTime,
         attempt: Attempt,
     ) -> (Next, Option<LastRun>, bool, bool) {
         let called = AtomicBool::new(false);
@@ -1068,7 +1127,7 @@ mod tests {
         (next, rec, crossed, called.load(Ordering::SeqCst))
     }
 
-    fn due_now() -> (SchedulePref, DateTime<FixedOffset>) {
+    fn due_now() -> (SchedulePref, ZonedDateTime) {
         (
             pref(Schedule::Minutes { every: 5 }, &at(18, 9, 0)),
             at(18, 9, 10),
@@ -1102,7 +1161,7 @@ mod tests {
         assert!(rec.is_none() && !called);
         // Closer than a minute: waits only until due.
         let p = pref(Schedule::Minutes { every: 5 }, &at(18, 9, 0));
-        let now = tz().with_ymd_and_hms(2026, 12, 18, 9, 4, 40).unwrap();
+        let now = at(18, 9, 4) + SignedDuration::from_secs(40);
         let (next, _, _, called) = turn_with(&task, &p, None, &now, Attempt::Busy).await;
         assert_eq!(next, Next::Wait(Duration::from_secs(20)));
         assert!(!called);

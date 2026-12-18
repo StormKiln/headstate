@@ -11,6 +11,7 @@
 //! mapping, the event stream, and revocation -- everything up to the
 //! `commands::*` call, which `surface.rs` covers on the source.
 
+use crate::clock::ClockExt;
 use crate::remote::events::tests::SseClient;
 use crate::remote::events::Hub;
 use crate::remote::identity::testing::is_ml_dsa_65_certificate;
@@ -312,7 +313,7 @@ async fn a_phone_pairs_calls_listens_and_is_revoked() {
     assert_eq!(reply.body, stepup::StepUpError::Missing.to_string());
 
     // Destructive with a valid hybrid signature: dispatched and announced.
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now().timestamp();
     let sig = phone.signature("remove_worktree", &args, &[1u8; 16], now);
     let reply = desktop
         .call(

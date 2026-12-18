@@ -67,6 +67,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::clock::ClockExt;
 use rusqlite::Connection;
 
 /// The record version this reader understands.
@@ -586,7 +587,7 @@ fn write_record_observed(
     let ts = rec
         .ts
         .clone()
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        .unwrap_or_else(|| crate::clock::now().to_rfc3339());
 
     conn.execute(
         // Existing value FIRST in every COALESCE: the importer owns these
@@ -699,7 +700,7 @@ fn write_record_observed(
     // confirm it -- migration 11's "cannot confirm", which the liveness
     // layer reports as Unknown rather than Running.
     let pid_start = start_time
-        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .and_then(crate::clock::from_secs)
         .map(|d| d.to_rfc3339());
 
     if rec.is_end() {
@@ -949,7 +950,7 @@ pub(super) fn consume_measured(
                                 sid,
                                 rec.ts
                                     .as_deref()
-                                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                                    .and_then(|t| crate::clock::parse_rfc3339(t).ok())
                                     .map(|t| t.timestamp_millis()),
                                 rows > 0,
                             ));
@@ -1350,7 +1351,7 @@ mod tests {
     /// as Unknown and never as Running. A zero or a guess here would make
     /// a crashed session look alive and hide its Resume button.
     ///
-    /// Sabotage: defaulting to `chrono::Utc::now()` makes this fail with
+    /// Sabotage: defaulting to `crate::clock::now()` makes this fail with
     /// a present timestamp, and the value would be a lie about when the
     /// process started.
     #[test]

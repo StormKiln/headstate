@@ -61,6 +61,7 @@
 //! session, blows the 1.5s budget, and fights the real app for the
 //! listener port.
 
+use crate::clock::ClockExt;
 use std::io::Read;
 use std::path::Path;
 
@@ -147,10 +148,10 @@ pub fn parent_pid() -> u32 {
 
 /// The current time as RFC 3339 in UTC, which is what a record's `ts` is.
 ///
-/// `chrono` is already a direct dependency, and this is the same spelling
-/// the rest of the tree uses for a stored timestamp.
+/// The same spelling the rest of the tree uses for a stored timestamp
+/// (`clock::rfc3339`).
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    crate::clock::now().to_rfc3339()
 }
 
 /// Run the hook and exit the process.

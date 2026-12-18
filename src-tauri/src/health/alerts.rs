@@ -45,6 +45,7 @@
 //! still true".
 
 use super::Sample;
+use crate::clock::ClockExt;
 
 /// The spacing above which two samples are not comparable.
 ///
@@ -328,8 +329,8 @@ fn recent_intervals(samples: &[Sample]) -> Vec<Interval> {
             break;
         };
         let (Ok(ta), Ok(tb)) = (
-            chrono::DateTime::parse_from_rfc3339(&a.sampled_at),
-            chrono::DateTime::parse_from_rfc3339(&b.sampled_at),
+            crate::clock::parse_rfc3339(&a.sampled_at),
+            crate::clock::parse_rfc3339(&b.sampled_at),
         ) else {
             break;
         };
@@ -445,6 +446,7 @@ pub fn low_percent(configured: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::health::{Battery, Memory, Sample};
 
     /// A series at the sampler's own cadence, ending now.
@@ -452,12 +454,12 @@ mod tests {
     /// Each entry is `(percent, on_ac)`, oldest first, one minute
     /// apart -- so a test only says the thing it is about.
     fn series(points: &[(f64, bool)]) -> Vec<Sample> {
-        let end = chrono::Utc::now();
+        let end = crate::clock::now();
         points
             .iter()
             .enumerate()
             .map(|(i, (percent, on_ac))| {
-                let at = end - chrono::Duration::minutes((points.len() - 1 - i) as i64);
+                let at = end - crate::clock::minutes((points.len() - 1 - i) as i64);
                 let mut s = bare(&at.to_rfc3339());
                 s.battery = Some(Battery {
                     percent: *percent,
@@ -517,8 +519,8 @@ mod tests {
     /// every user who closes their lid gets a false alarm on waking.
     #[test]
     fn no_rate_alert_is_computed_across_a_gap() {
-        let end = chrono::Utc::now();
-        let at = |mins: i64| (end - chrono::Duration::minutes(mins)).to_rfc3339();
+        let end = crate::clock::now();
+        let at = |mins: i64| (end - crate::clock::minutes(mins)).to_rfc3339();
         let mut samples = Vec::new();
         for (mins, percent) in [(722, 95.0), (721, 95.0), (720, 95.0)] {
             let mut s = bare(&at(mins));
@@ -662,7 +664,7 @@ mod tests {
     /// A machine with no battery is not a flat battery.
     #[test]
     fn no_battery_is_no_alert() {
-        let s = vec![bare(&chrono::Utc::now().to_rfc3339())];
+        let s = vec![bare(&crate::clock::now().to_rfc3339())];
         assert!(evaluate(&s, 25).is_empty());
     }
 

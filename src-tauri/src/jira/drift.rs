@@ -16,7 +16,8 @@ use super::model::{
     ExpectedCategory, JiraIssue, JiraLink, JiraStatus, LinkTarget, PrRole, PrState, StatusCategory,
     StatusExpectation, StatusExpectations,
 };
-use chrono::{DateTime, Duration, Utc};
+use jiff::SignedDuration as Duration;
+use jiff::Timestamp;
 use std::collections::{BTreeMap, HashMap};
 
 /// Expectations by project key, as `UiPrefs::jira_status_expectations`.
@@ -192,7 +193,7 @@ pub fn merged_not_moved(
     prs: &[KnownPr],
     complete: bool,
     map: &ExpectationMap,
-    now: DateTime<Utc>,
+    now: Timestamp,
     grace: Duration,
 ) -> bool {
     if !complete || issue.status.category == StatusCategory::Unknown {
@@ -205,14 +206,10 @@ pub fn merged_not_moved(
     if !left_behind(issue, map) {
         return false;
     }
-    let times: Option<Vec<DateTime<Utc>>> = prs
+    let times: Option<Vec<Timestamp>> = prs
         .iter()
         .filter(|p| p.fate == Fate::Merged)
-        .map(|p| {
-            DateTime::parse_from_rfc3339(p.merged_at.as_deref()?)
-                .ok()
-                .map(|t| t.with_timezone(&Utc))
-        })
+        .map(|p| crate::clock::parse_rfc3339(p.merged_at.as_deref()?).ok())
         .collect();
     match times.and_then(|t| t.into_iter().max()) {
         Some(latest) => now - latest >= grace,
@@ -324,9 +321,7 @@ mod tests {
                     authored: true,
                 })
                 .collect();
-            let now = DateTime::parse_from_rfc3339(&c.now)
-                .unwrap()
-                .with_timezone(&Utc);
+            let now = crate::clock::parse_rfc3339(&c.now).unwrap();
             assert_eq!(
                 merged_not_moved(
                     &issue(c.category, &c.status),
@@ -334,7 +329,7 @@ mod tests {
                     c.complete,
                     &c.expectations,
                     now,
-                    Duration::minutes(c.grace_mins),
+                    crate::clock::minutes(c.grace_mins),
                 ),
                 c.fact,
                 "{}",

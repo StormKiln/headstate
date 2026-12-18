@@ -3,6 +3,7 @@
 //! [`crate::poll`] emits in the background.
 
 use crate::artifacts::scan::ArtifactScan;
+use crate::clock::ClockExt;
 
 #[tauri::command]
 pub async fn save_markdown(
@@ -984,7 +985,7 @@ pub async fn review_pr_at_head(
                 crate::inventory::ConfirmedReview {
                     head_oid: receipt.commit_oid.clone(),
                     review,
-                    confirmed_at: chrono::Utc::now(),
+                    confirmed_at: crate::clock::now(),
                     receipt: Some(receipt.clone()),
                     unresolved: false,
                     confirmed_by_read: false,
@@ -2739,7 +2740,7 @@ fn clear_assessed_blocking(app: AppHandle, worktree_path: String) -> Result<(), 
 pub async fn preview_cleanup(app: AppHandle) -> Result<Vec<crate::cleanup::LedgerEntry>, String> {
     let scope = discovery_scope(&app).await?;
     let db = db_path(&app);
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_db(&db).map_err(|e| e.to_string())?;
         let prefs = crate::cleanup::prefs(&conn);
@@ -2817,7 +2818,7 @@ fn repo_update_schedule_status(app: &AppHandle) -> Result<crate::repos::schedule
     crate::repos::schedule::status_at(
         &db_path(app),
         update_all_running(app),
-        &chrono::Local::now(),
+        &jiff::ZonedDateTime::now(),
     )
 }
 
@@ -2851,7 +2852,7 @@ pub async fn set_repo_update_schedule(
         Ok(schedule::status_of(
             &conn,
             update_all_running(&app),
-            &chrono::Local::now(),
+            &jiff::ZonedDateTime::now(),
         ))
     })
     .await
@@ -3317,7 +3318,7 @@ pub async fn claude_md_advice(
             definitions: Some(&inv),
             conn: conn.as_ref(),
         };
-        crate::claudemd::advice::cache::serve(&cx, mode, &chrono::Utc::now().to_rfc3339())
+        crate::claudemd::advice::cache::serve(&cx, mode, &crate::clock::now().to_rfc3339())
     })
     .await
     .map_err(|e| e.to_string())
@@ -4966,7 +4967,7 @@ pub async fn claude_propose_stop(
         let runs = stop_runs(&db);
         let (registry, probe) = registry_and_probe(runs.as_ref().ok());
         let conn = open_db(&db).ok();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now().timestamp();
         let runs = runs.as_ref().map_err(String::as_str);
         let proposals = crate::claude::stop::propose(
             &probe,
@@ -6669,7 +6670,7 @@ pub async fn claude_import_transcripts(
         // Taken BEFORE the scan reads a byte: a transcript appended while
         // the scan runs has an mtime after this, so the live pass's
         // incremental link read covers it (#1557).
-        let since_ms = chrono::Utc::now().timestamp_millis();
+        let since_ms = crate::clock::now().timestamp_millis();
         let root = crate::claude::transcript::projects_dir()
             .ok_or_else(|| "no home directory".to_string())?;
         let mut conn = open_db(&db).map_err(|e| e.to_string())?;
@@ -6865,7 +6866,7 @@ pub async fn claude_session_digest(
     let db = db_path(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_db(&db).map_err(|e| e.to_string())?;
-        crate::claude::digest::read(&conn, chrono::Utc::now()).map_err(|e| e.to_string())
+        crate::claude::digest::read(&conn, crate::clock::now()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -7509,7 +7510,7 @@ pub async fn claude_overview(
         // so this page cannot offer Resume on a row the list calls "could
         // not tell".
         let conn = open_db(&db).map_err(|e| e.to_string())?;
-        crate::claude::overview::report(&conn, chrono::Utc::now()).map_err(|e| e.to_string())
+        crate::claude::overview::report(&conn, crate::clock::now()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -7775,7 +7776,7 @@ pub async fn claude_plugins(
     let db = db_path(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_db(&db).map_err(|e| e.to_string())?;
-        crate::claude::plugins::report(&conn, chrono::Utc::now()).map_err(|e| e.to_string())
+        crate::claude::plugins::report(&conn, crate::clock::now()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -10129,9 +10130,11 @@ pub async fn system_health(
     collector: State<'_, std::sync::Arc<crate::health::collect::Collector>>,
 ) -> Result<crate::health::Sample, String> {
     let collector = collector.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || collector.sample(&chrono::Utc::now().to_rfc3339()))
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        collector.sample(&crate::clock::now().to_rfc3339())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The last 24 hours, downsampled.
@@ -10399,7 +10402,7 @@ pub async fn system_footprint(
 ) -> Result<crate::health::Footprint, String> {
     let footprints = footprints.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        footprints.sample(&chrono::Utc::now().to_rfc3339())
+        footprints.sample(&crate::clock::now().to_rfc3339())
     })
     .await
     .map_err(|e| e.to_string())
@@ -11350,7 +11353,7 @@ pub(crate) mod enterprise_corpus {
                 id,
                 registry: &self.registry,
             };
-            let since_ms = chrono::Utc::now().timestamp_millis();
+            let since_ms = crate::clock::now().timestamp_millis();
             let scan = crate::claude::transcript::scan_controlled(root.root(), &control);
             if scan.is_partial() || scan.absent_root.is_some() || !scan.sessions.is_empty() {
                 return Err("empty corpus changed during initialization".into());

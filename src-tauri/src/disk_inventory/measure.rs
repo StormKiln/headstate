@@ -5,6 +5,7 @@ use super::{
     model::{Comparison, Coverage, Observation, Volume, METHOD},
     platform,
 };
+use crate::clock::ClockExt;
 #[cfg(test)]
 use std::sync::Arc;
 use std::{
@@ -83,7 +84,7 @@ impl Scan {
             volumes,
             configuration,
             run: run.into(),
-            started_at: chrono::Utc::now().timestamp(),
+            started_at: crate::clock::now().timestamp(),
             stack,
             owners,
             seen_dirs: BTreeSet::new(),
@@ -485,7 +486,7 @@ impl Scan {
                     method: METHOD.into(),
                     configuration: configuration.clone(),
                     started_at,
-                    finished_at: chrono::Utc::now().timestamp(),
+                    finished_at: crate::clock::now().timestamp(),
                     status: if stop.load(Ordering::Relaxed) {
                         "canceled"
                     } else if limited

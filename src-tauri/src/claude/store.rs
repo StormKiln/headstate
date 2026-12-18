@@ -47,6 +47,8 @@
 //! therefore has zero runs, which the liveness layer reports as unknown
 //! rather than dead -- honest, because we never watched that process.
 
+use crate::clock::ClockExt;
+
 mod graph;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -461,7 +463,7 @@ pub(crate) fn usage_pass(
         control,
         generation,
         &mut out,
-        &chrono::Utc::now().to_rfc3339(),
+        &crate::clock::now().to_rfc3339(),
     )?;
     Ok(out)
 }
@@ -488,7 +490,7 @@ pub(crate) fn metadata_pass(
     progress.phase = PopulationPhase::Metadata;
     progress.failed = scan.unreadable_files.len() as u64;
     persist_progress(conn, "metadata", generation, &progress)?;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let mut todo = Vec::new();
     for source in &scan.sessions {
         if control.stopped() || !generation_current(conn, "metadata", generation)? {
@@ -778,7 +780,7 @@ fn import_generation(
 ) -> Result<Imported, rusqlite::Error> {
     let complete =
         !scan.is_partial() && scan.absent_root.is_none() && scan.subagents.unreadable.is_empty();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let mut out = Imported {
         population: scan.population_progress(),
         subagent_files_skipped: scan.subagent_files_skipped,

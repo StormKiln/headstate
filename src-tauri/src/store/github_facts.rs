@@ -6,7 +6,7 @@ use crate::{
     github::model::{PullRequest, ReviewState},
     inventory::ReadinessField,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -52,8 +52,10 @@ pub struct Fact {
     #[serde(default)]
     pub operation: Option<Operation>,
     pub head_oid: String,
-    pub updated_at: Option<DateTime<Utc>>,
-    pub observed_at: DateTime<Utc>,
+    #[serde(default, with = "crate::clock::serde_utc_opt")]
+    pub updated_at: Option<Timestamp>,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub observed_at: Timestamp,
     pub value: Value,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +64,7 @@ pub struct Observation {
     pub facts: Vec<Fact>,
 }
 impl Observation {
-    pub fn from_node(node: &serde_json::Value, observed_at: DateTime<Utc>) -> Option<Self> {
+    pub fn from_node(node: &serde_json::Value, observed_at: Timestamp) -> Option<Self> {
         let id = node["id"].as_str().filter(|s| !s.is_empty())?.to_owned();
         let head = node["headRefOid"].as_str().filter(|s| !s.is_empty())?;
         let updated_at = node["updatedAt"].as_str().and_then(|s| s.parse().ok());
@@ -415,7 +417,7 @@ mod tests {
             "viewer",
             &row.repo,
             row.number,
-            &Observation::from_node(node, Utc::now()).unwrap(),
+            &Observation::from_node(node, crate::clock::now()).unwrap(),
         )
         .unwrap();
     }
@@ -618,7 +620,7 @@ mod ordering_tests {
     use super::*;
     use serde_json::json;
     fn observation(sequence: u64, queued: bool) -> Observation {
-        let mut o=Observation::from_node(&json!({"id":"PR_order","headRefOid":"head-a","updatedAt":"2026-10-01T00:00:00Z","isInMergeQueue":queued,"mergeQueueEntry":{"state":"QUEUED"}}),Utc::now()).unwrap();
+        let mut o=Observation::from_node(&json!({"id":"PR_order","headRefOid":"head-a","updatedAt":"2026-10-01T00:00:00Z","isInMergeQueue":queued,"mergeQueueEntry":{"state":"QUEUED"}}),crate::clock::now()).unwrap();
         for fact in &mut o.facts {
             fact.operation = Some(Operation {
                 session: "process-a".into(),

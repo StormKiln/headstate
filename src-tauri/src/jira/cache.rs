@@ -7,8 +7,9 @@
 //! answer is kept for hours.
 
 use super::model::JiraIssue;
+use crate::clock::ClockExt;
 use crate::store::{settings, StoreError};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,9 +18,9 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cached {
     pub issue: JiraIssue,
-    pub read_at: DateTime<Utc>,
+    pub read_at: Timestamp,
     /// `None`: the parent has never been read. Not "has no parent".
-    pub parent_read_at: Option<DateTime<Utc>>,
+    pub parent_read_at: Option<Timestamp>,
 }
 
 impl Cached {
@@ -40,7 +41,8 @@ impl Cached {
 pub struct AssignedList {
     pub keys: Vec<String>,
     pub truncated: bool,
-    pub read_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub read_at: Timestamp,
 }
 
 pub fn save_assigned(conn: &Connection, list: &AssignedList) -> Result<(), StoreError> {
@@ -52,10 +54,8 @@ pub fn load_assigned(conn: &Connection) -> Result<Option<AssignedList>, StoreErr
     settings::get(conn, settings::keys::JIRA_ASSIGNED)
 }
 
-fn when(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn when(s: &str) -> Option<Timestamp> {
+    crate::clock::parse_rfc3339(s).ok()
 }
 
 pub fn load(conn: &Connection, keys: &[String]) -> Result<HashMap<String, Cached>, StoreError> {
@@ -105,7 +105,7 @@ pub fn load(conn: &Connection, keys: &[String]) -> Result<HashMap<String, Cached
 pub fn save_read(
     conn: &Connection,
     issues: &[JiraIssue],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), StoreError> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO jira_issue (key, payload, read_at) VALUES (?1, ?2, ?3)
@@ -124,7 +124,7 @@ pub fn save_parent(
     conn: &Connection,
     key: &str,
     parent: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE jira_issue SET parent_key = ?2, parent_read_at = ?3 WHERE key = ?1",
@@ -136,6 +136,7 @@ pub fn save_parent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::jira::model::{JiraIssueType, JiraStatus, StatusCategory};
 
     fn db() -> Connection {
@@ -172,7 +173,7 @@ mod tests {
     #[test]
     fn a_parent_never_read_is_not_no_parent() {
         let conn = db();
-        let now = Utc::now();
+        let now = crate::clock::now();
         save_read(&conn, &[issue("ABC-1")], now).unwrap();
         let got = &load(&conn, &["ABC-1".into()]).unwrap()["ABC-1"];
         assert_eq!(got.parent_read_at, None);
@@ -187,7 +188,7 @@ mod tests {
     #[test]
     fn a_later_search_keeps_the_parent_it_cannot_see() {
         let conn = db();
-        let now = Utc::now();
+        let now = crate::clock::now();
         save_read(&conn, &[issue("ABC-1")], now).unwrap();
         save_parent(&conn, "ABC-1", Some("ABC-2"), now).unwrap();
         let mut moved = issue("ABC-1");
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn a_served_row_says_when_it_was_read() {
         let conn = db();
-        let now = Utc::now();
+        let now = crate::clock::now();
         save_read(&conn, &[issue("ABC-1")], now).unwrap();
         let got = load(&conn, &["ABC-1".into()]).unwrap()["ABC-1"].resolved();
         assert_eq!(got.read_at, Some(now.to_rfc3339()));
@@ -215,7 +216,7 @@ mod tests {
         let list = AssignedList {
             keys: vec!["ABC-1".into()],
             truncated: false,
-            read_at: Utc::now(),
+            read_at: crate::clock::now(),
         };
         save_assigned(&conn, &list).unwrap();
         assert_eq!(load_assigned(&conn).unwrap(), Some(list));

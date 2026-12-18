@@ -117,21 +117,146 @@ pub fn utc_date(t: Timestamp) -> civil::Date {
     t.to_zoned_datetime(TimeZone::UTC).date()
 }
 
-pub fn minutes(n: i64) -> SignedDuration {
+pub const fn minutes(n: i64) -> SignedDuration {
     SignedDuration::from_mins(n)
 }
 
-pub fn hours(n: i64) -> SignedDuration {
+pub const fn hours(n: i64) -> SignedDuration {
     SignedDuration::from_hours(n)
 }
 
-pub fn days(n: i64) -> SignedDuration {
+pub const fn days(n: i64) -> SignedDuration {
     // A UTC day is exactly 24 hours.
     SignedDuration::from_hours(24 * n)
 }
 
-pub fn seconds(n: i64) -> SignedDuration {
+pub const fn seconds(n: i64) -> SignedDuration {
     SignedDuration::from_secs(n)
+}
+
+/// Any RFC 3339 instant; the error is the library's, for callers that
+/// `let Ok(..) else`.
+pub fn parse_rfc3339(s: &str) -> Result<Timestamp, jiff::Error> {
+    static PARSER: DateTimeParser = DateTimeParser::new();
+    PARSER.parse_timestamp(s)
+}
+
+/// An RFC 2822 date, as HTTP headers carry (`Retry-After`, `Date`).
+pub fn parse_rfc2822(s: &str) -> Option<Timestamp> {
+    jiff::fmt::rfc2822::parse(s).ok().map(|z| z.timestamp())
+}
+
+/// `2026-08-21 21:39:15 -0400`, as `docker` prints it, as RFC 3339 **keeping
+/// its offset** (`2026-08-21T21:39:15-04:00`): what is stored is the stamp as
+/// the producer wrote it, not the instant normalized to UTC.
+pub fn rfc3339_keeping_offset(s: &str) -> Option<String> {
+    let parsed = jiff::fmt::strtime::parse("%Y-%m-%d %H:%M:%S %z", s).ok()?;
+    let offset = parsed.offset()?;
+    let t = parsed.to_timestamp().ok()?;
+    let mut out = String::with_capacity(25);
+    DateTimePrinter::new()
+        .precision(Some(0))
+        .print_timestamp_with_offset(&t, offset, &mut out)
+        .ok()?;
+    Some(out)
+}
+
+/// A ctime-style stamp read in this machine's zone. A time the zone skipped
+/// is `None`; one it repeated is the first of the two.
+pub fn parse_ctime_local(s: &str) -> Option<Timestamp> {
+    use jiff::tz::AmbiguousOffset;
+    let dt = civil::DateTime::strptime("%a %b %e %H:%M:%S %Y", s).ok()?;
+    let ambiguous = TimeZone::system().to_ambiguous_timestamp(dt);
+    match ambiguous.offset() {
+        AmbiguousOffset::Gap { .. } => None,
+        _ => ambiguous.earlier().ok(),
+    }
+}
+
+pub const fn milliseconds(n: i64) -> SignedDuration {
+    SignedDuration::from_millis(n)
+}
+
+/// The method spellings call sites used on the previous library's instants, so
+/// that no call site reaches for jiff's own `Display` (which prints a
+/// different, text-incomparable form).
+pub trait ClockExt {
+    fn to_rfc3339(&self) -> String;
+    fn to_rfc3339_secs_z(&self) -> String;
+    /// Whole seconds since the epoch, rounded toward the past.
+    fn timestamp(&self) -> i64;
+    /// Whole milliseconds since the epoch, rounded toward the past.
+    fn timestamp_millis(&self) -> i64;
+    fn timestamp_subsec_nanos(&self) -> u32;
+    fn timestamp_nanos_opt(&self) -> Option<i64>;
+    /// `strftime` in UTC.
+    fn format(&self, fmt: &str) -> String;
+    /// The UTC calendar day.
+    fn date_naive(&self) -> civil::Date;
+    fn signed_duration_since(&self, earlier: Timestamp) -> SignedDuration;
+    fn to_rfc2822(&self) -> String;
+}
+
+impl ClockExt for Timestamp {
+    fn to_rfc3339(&self) -> String {
+        rfc3339(*self)
+    }
+    fn to_rfc3339_secs_z(&self) -> String {
+        rfc3339_secs_z(*self)
+    }
+    fn timestamp(&self) -> i64 {
+        self.as_nanosecond().div_euclid(NANOS) as i64
+    }
+    fn timestamp_millis(&self) -> i64 {
+        self.as_nanosecond().div_euclid(1_000_000) as i64
+    }
+    fn timestamp_subsec_nanos(&self) -> u32 {
+        self.as_nanosecond().rem_euclid(NANOS) as u32
+    }
+    fn timestamp_nanos_opt(&self) -> Option<i64> {
+        i64::try_from(self.as_nanosecond()).ok()
+    }
+    fn format(&self, fmt: &str) -> String {
+        format_utc(*self, fmt)
+    }
+    fn date_naive(&self) -> civil::Date {
+        utc_date(*self)
+    }
+    fn signed_duration_since(&self, earlier: Timestamp) -> SignedDuration {
+        self.duration_since(earlier)
+    }
+    fn to_rfc2822(&self) -> String {
+        jiff::fmt::rfc2822::DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(self)
+            .unwrap_or_default()
+    }
+}
+
+/// Whole-unit readings of a span between two instants, truncated toward zero.
+pub trait SpanExt {
+    fn num_seconds(&self) -> i64;
+    fn num_milliseconds(&self) -> i64;
+    fn num_minutes(&self) -> i64;
+    fn num_hours(&self) -> i64;
+    fn num_days(&self) -> i64;
+}
+
+impl SpanExt for SignedDuration {
+    fn num_seconds(&self) -> i64 {
+        self.as_secs()
+    }
+    fn num_milliseconds(&self) -> i64 {
+        self.as_millis() as i64
+    }
+    fn num_minutes(&self) -> i64 {
+        self.as_mins()
+    }
+    fn num_hours(&self) -> i64 {
+        self.as_hours()
+    }
+    fn num_days(&self) -> i64 {
+        self.as_hours() / 24
+    }
 }
 
 /// serde for a required instant: the previous library's form (`Z`, trimmed to
@@ -189,7 +314,13 @@ mod tests {
     /// (instant, rfc3339, secs+Z, millis+Z, rfc3339_z). The literals are what
     /// the previous library printed for the same instants (cross-checked
     /// against it before it was removed).
-    fn golden() -> Vec<(Timestamp, &'static str, &'static str, &'static str, &'static str)> {
+    fn golden() -> Vec<(
+        Timestamp,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )> {
         vec![
             (
                 at(0, 0),
@@ -270,14 +401,8 @@ mod tests {
 
     #[test]
     fn a_non_utc_offset_names_the_same_instant() {
-        assert_eq!(
-            parse_instant("2026-09-06T08:00:00-04:00"),
-            Some(at(T, 0)),
-        );
-        assert_eq!(
-            parse_instant("2026-09-06T17:30:00+05:30"),
-            Some(at(T, 0)),
-        );
+        assert_eq!(parse_instant("2026-09-06T08:00:00-04:00"), Some(at(T, 0)),);
+        assert_eq!(parse_instant("2026-09-06T17:30:00+05:30"), Some(at(T, 0)),);
     }
 
     #[test]
@@ -287,14 +412,23 @@ mod tests {
         let t = at(T, 0);
         assert_eq!(parse_instant("2026-09-06t12:00:00z"), Some(t));
         assert_eq!(parse_instant("2026-09-06 12:00:00Z"), Some(t));
-        assert_eq!(parse_instant("2026-09-05T12:00:60Z"), Some(at(T - 86_400 + 59, 0)));
+        assert_eq!(
+            parse_instant("2026-09-05T12:00:60Z"),
+            Some(at(T - 86_400 + 59, 0))
+        );
         // A leading space was never accepted.
         assert_eq!(parse_instant(" 2026-09-06T12:00:00Z"), None);
     }
 
     #[test]
     fn what_is_not_an_instant_is_none() {
-        for bad in ["", "yesterday", "2026-09-06", "2026-09-06T12:00:00", "2026-13-01T00:00:00Z"] {
+        for bad in [
+            "",
+            "yesterday",
+            "2026-09-06",
+            "2026-09-06T12:00:00",
+            "2026-13-01T00:00:00Z",
+        ] {
             assert_eq!(parse_instant(bad), None, "{bad:?}");
         }
     }
@@ -319,9 +453,14 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(ordered, vec![earlier.clone(), old.clone(), new, later.clone()]);
+        assert_eq!(
+            ordered,
+            vec![earlier.clone(), old.clone(), new, later.clone()]
+        );
         let since: i64 = conn
-            .query_row("SELECT COUNT(*) FROM r WHERE at >= ?1", [&old], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM r WHERE at >= ?1", [&old], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(since, 3);
     }
@@ -337,12 +476,18 @@ mod tests {
     fn a_ctime_stamp_reads_with_one_and_two_digit_days() {
         let utc = TimeZone::UTC;
         // 2026-09-06 is a Sunday; 2026-09-15 a Tuesday.
-        assert_eq!(parse_ctime_in("Sun Sep  6 12:00:00 2026", &utc), Some(at(T, 0)));
+        assert_eq!(
+            parse_ctime_in("Sun Sep  6 12:00:00 2026", &utc),
+            Some(at(T, 0))
+        );
         assert_eq!(
             parse_ctime_in("Tue Sep 15 12:00:00 2026", &utc),
             Some(at(T + 9 * 86_400, 0))
         );
-        assert_eq!(parse_ctime_in("  Sun Sep  6 12:00:00 2026  ".trim(), &utc), Some(at(T, 0)));
+        assert_eq!(
+            parse_ctime_in("  Sun Sep  6 12:00:00 2026  ".trim(), &utc),
+            Some(at(T, 0))
+        );
     }
 
     #[test]
@@ -357,9 +502,18 @@ mod tests {
     #[test]
     fn format_utc_matches_strftime_fields() {
         assert_eq!(format_utc(at(T, 0), "%Y-%m-%d"), "2026-09-06");
-        assert_eq!(format_utc(at(T, 0), "%Y-%m-%d %H:%M:%S"), "2026-09-06 12:00:00");
-        assert_eq!(format_utc(at(T, 120_000_000), "%Y-%m-%dT%H:%M:%S%.3fZ"), "2026-09-06T12:00:00.120Z");
-        assert_eq!(format_utc(at(T, 0), "%a %b %e %H:%M:%S %Y"), "Sun Sep  6 12:00:00 2026");
+        assert_eq!(
+            format_utc(at(T, 0), "%Y-%m-%d %H:%M:%S"),
+            "2026-09-06 12:00:00"
+        );
+        assert_eq!(
+            format_utc(at(T, 120_000_000), "%Y-%m-%dT%H:%M:%S%.3fZ"),
+            "2026-09-06T12:00:00.120Z"
+        );
+        assert_eq!(
+            format_utc(at(T, 0), "%a %b %e %H:%M:%S %Y"),
+            "Sun Sep  6 12:00:00 2026"
+        );
     }
 
     #[test]
@@ -371,11 +525,17 @@ mod tests {
             #[serde(default, with = "serde_utc_opt")]
             maybe: Option<Timestamp>,
         }
-        let s = S { at: at(T, 120_000_000), maybe: None };
+        let s = S {
+            at: at(T, 120_000_000),
+            maybe: None,
+        };
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(json, r#"{"at":"2026-09-06T12:00:00.120Z","maybe":null}"#);
         assert_eq!(serde_json::from_str::<S>(&json).unwrap(), s);
-        let with = S { at: at(T, 0), maybe: Some(at(T, 1)) };
+        let with = S {
+            at: at(T, 0),
+            maybe: Some(at(T, 1)),
+        };
         let json = serde_json::to_string(&with).unwrap();
         assert_eq!(
             json,
@@ -383,7 +543,9 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<S>(&json).unwrap(), with);
         assert_eq!(
-            serde_json::from_str::<S>(r#"{"at":"2026-09-06T08:00:00-04:00"}"#).unwrap().at,
+            serde_json::from_str::<S>(r#"{"at":"2026-09-06T08:00:00-04:00"}"#)
+                .unwrap()
+                .at,
             at(T, 0)
         );
         assert!(serde_json::from_str::<S>(r#"{"at":"nope"}"#).is_err());
@@ -396,20 +558,5 @@ mod tests {
         assert_eq!(minutes(1), seconds(60));
         assert_eq!((at(T, 0) + days(1)).as_second(), T + 86_400);
         assert_eq!(utc_date(at(T, 0)).to_string(), "2026-09-06");
-    }
-
-    #[test]
-    fn crosscheck_against_chrono() {
-        use chrono::{DateTime, SecondsFormat, Utc};
-        for (t, ..) in golden() {
-            let c = DateTime::<Utc>::from_timestamp(t.as_nanosecond().div_euclid(1_000_000_000) as i64, t.as_nanosecond().rem_euclid(1_000_000_000) as u32).unwrap();
-            assert_eq!(rfc3339(t), c.to_rfc3339());
-            assert_eq!(rfc3339_secs_z(t), c.to_rfc3339_opts(SecondsFormat::Secs, true));
-            assert_eq!(rfc3339_millis_z(t), c.to_rfc3339_opts(SecondsFormat::Millis, true));
-            assert_eq!(rfc3339_z(t), serde_json::from_str::<String>(&serde_json::to_string(&c).unwrap()).unwrap());
-        }
-        for s in ["2026-09-06t12:00:00z", "2026-09-06 12:00:00Z", "2026-09-06T12:00:60Z", "2026-09-06T12:00:00,5Z", "2026-09-06T12:00:00.5+0000", "2026-09-06T12:00:00[UTC]", " 2026-09-06T12:00:00Z"] {
-            eprintln!("LENIENT {s:?} chrono={:?} jiff={:?}", DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp()), parse_instant(s).map(|t| t.as_second()));
-        }
     }
 }

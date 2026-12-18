@@ -186,7 +186,7 @@ pub fn dir_in(home: &Path) -> PathBuf {
 /// `%e` rather than `%d` for the day because `%e` is the specifier that
 /// DOCUMENTS a space-padded day, which is how a single-digit day arrives:
 /// `Sep  1`, with two spaces. Measured, and worth writing down because it
-/// contradicts the obvious guess: `chrono`'s `%d` accepts the padded form
+/// contradicts the obvious guess: the previous library's `%d` accepted the padded form
 /// too, so swapping the two does NOT break
 /// [`tests::a_space_padded_day_parses`]. The test therefore pins the
 /// BEHAVIOUR -- that a padded day parses -- rather than the specifier,
@@ -197,8 +197,8 @@ pub fn dir_in(home: &Path) -> PathBuf {
 /// `pid_start_time` -- "cannot confirm", per migration 11 -- rather than
 /// a zero or a guess.
 pub fn parse_proc_start(raw: &str) -> Option<i64> {
-    let naive = chrono::NaiveDateTime::parse_from_str(raw.trim(), "%a %b %e %H:%M:%S %Y").ok()?;
-    Some(naive.and_utc().timestamp())
+    let at = crate::clock::parse_ctime_in(raw.trim(), &jiff::tz::TimeZone::UTC)?;
+    Some(crate::clock::ClockExt::timestamp(&at))
 }
 
 /// The pid a registry filename claims, from `<pid>.json`.
@@ -476,6 +476,7 @@ pub fn sweep_default() -> Result<Sweep, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use rusqlite::Connection;
 
     /// A process table built from a table of `(pid, start_time)`.
@@ -516,8 +517,8 @@ mod tests {
     /// same instant, delta 0, on all three live sessions on the
     /// development machine.
     ///
-    /// Proven by sabotage. Replacing `naive.and_utc()` with
-    /// `naive.and_local_timezone(chrono::Local).unwrap()` fails this with
+    /// Proven by sabotage. Reading the stamp in the local zone
+    /// instead of UTC fails this with
     /// `1789134228 != 1789119828` -- exactly 14,400 seconds, the
     /// measured four-hour offset.
     #[test]
@@ -559,7 +560,7 @@ mod tests {
     /// calendar.
     ///
     /// Sabotage, and the result was NEGATIVE: `%d` in place of `%e` keeps
-    /// this GREEN, because `chrono`'s `%d` accepts a space-padded day as
+    /// this GREEN, because the previous library's `%d` accepted a space-padded day as
     /// well. Recorded rather than quietly dropped, because the honest
     /// reading is that this test pins the behaviour and not the format
     /// specifier -- a future parser that is stricter about padding is what
@@ -928,7 +929,7 @@ mod tests {
         // Written the way the registry writes it: UTC, `Mon DD` order.
         // If this round-trip were wrong the test would fail, which is
         // the format trap caught from the other side.
-        let proc_start = chrono::DateTime::from_timestamp(started as i64, 0)
+        let proc_start = crate::clock::from_secs(started as i64)
             .expect("a plausible start time")
             .format("%a %b %e %H:%M:%S %Y")
             .to_string();
@@ -1008,7 +1009,7 @@ mod tests {
             .process(sysinfo::Pid::from_u32(pid))
             .expect("the child we just spawned")
             .start_time();
-        let proc_start = chrono::DateTime::from_timestamp(started as i64, 0)
+        let proc_start = crate::clock::from_secs(started as i64)
             .expect("a plausible start time")
             .format("%a %b %e %H:%M:%S %Y")
             .to_string();

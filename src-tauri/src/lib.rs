@@ -1,3 +1,4 @@
+use crate::clock::ClockExt;
 pub mod artifacts;
 pub mod auth;
 /// Whether the background loops are still working (#1145).
@@ -6,8 +7,8 @@ pub mod branches;
 pub mod caches;
 pub mod claude;
 pub mod claudemd;
-pub mod clock;
 pub mod cleanup;
+pub mod clock;
 pub mod commands;
 pub mod diag;
 pub mod disk_inventory;
@@ -711,7 +712,7 @@ pub fn run() {
                     // refreshes before CPU use means anything, so
                     // recording the first would store a zero that reads
                     // as an idle machine.
-                    let _ = collector.sample(&chrono::Utc::now().to_rfc3339());
+                    let _ = collector.sample(&crate::clock::now().to_rfc3339());
                     // What the battery alerts have already announced
                     // (#720). In memory rather than in SQLite, matching
                     // `poll`'s `previous`: a relaunch re-arming every
@@ -757,7 +758,7 @@ pub fn run() {
                         // never returns reads as stalled (#1937).
                         background::HEALTH_SAMPLER.tick(std::time::Duration::from_secs(60));
                         std::thread::sleep(std::time::Duration::from_secs(60));
-                        let sample = collector.sample(&chrono::Utc::now().to_rfc3339());
+                        let sample = collector.sample(&crate::clock::now().to_rfc3339());
 
                         // Read and logged BEFORE the database work, and
                         // unconditionally. Both halves matter: the

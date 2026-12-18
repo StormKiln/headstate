@@ -106,6 +106,8 @@
 
 use std::collections::HashMap;
 
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -365,7 +367,7 @@ pub fn report_with<P: super::liveness::ProcessProbe>(
     conn: &Connection,
     registry: &super::liveness::Registry,
     probe_for: impl FnOnce(&[u32]) -> P,
-    today: chrono::DateTime<chrono::Utc>,
+    today: Timestamp,
 ) -> Result<OverviewReport, rusqlite::Error> {
     let list = super::sessions::list_probed(conn, registry, probe_for)?;
     let overview = aggregate(conn, &verdicts(&list), today)?;
@@ -378,10 +380,7 @@ pub fn report_with<P: super::liveness::ProcessProbe>(
 }
 
 /// [`report_with`] against the live registry and the real process table.
-pub fn report(
-    conn: &Connection,
-    today: chrono::DateTime<chrono::Utc>,
-) -> Result<OverviewReport, rusqlite::Error> {
+pub fn report(conn: &Connection, today: Timestamp) -> Result<OverviewReport, rusqlite::Error> {
     report_with(
         conn,
         &super::sessions::live_registry(),
@@ -426,7 +425,7 @@ struct Row {
 pub fn aggregate(
     conn: &Connection,
     verdicts: &HashMap<String, Verdict>,
-    today: chrono::DateTime<chrono::Utc>,
+    today: Timestamp,
 ) -> Result<Overview, rusqlite::Error> {
     let rows = stored_rows(conn)?;
     let runs = run_summary(conn)?;
@@ -491,8 +490,8 @@ pub fn aggregate(
         // string-sliced: a stored value in a non-UTC offset would slice
         // to the wrong day, and both sources of this column write
         // RFC3339 without guaranteeing the offset is `Z`.
-        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&row.first_seen_at) {
-            let day = t.with_timezone(&chrono::Utc).date_naive();
+        if let Ok(t) = crate::clock::parse_rfc3339(&row.first_seen_at) {
+            let day = t.date_naive();
             let key = day.to_string();
             if in_window(day, today) {
                 *buckets.entry(key).or_default() += 1;
@@ -525,9 +524,11 @@ pub fn aggregate(
 ///
 /// Inclusive of today and of the day [`ACTIVITY_DAYS`] - 1 back, so the
 /// window is exactly that many days wide and today is its right edge.
-fn in_window(day: chrono::NaiveDate, today: chrono::DateTime<chrono::Utc>) -> bool {
-    let end = today.date_naive();
-    let start = end - chrono::Duration::days(ACTIVITY_DAYS - 1);
+fn in_window(day: jiff::civil::Date, today: Timestamp) -> bool {
+    let end = crate::clock::utc_date(today);
+    let start = end
+        .checked_sub(jiff::ToSpan::days(ACTIVITY_DAYS - 1))
+        .unwrap_or(end);
     day >= start && day <= end
 }
 
@@ -538,15 +539,12 @@ fn in_window(day: chrono::NaiveDate, today: chrono::DateTime<chrono::Utc>) -> bo
 /// absent case, which is an `Err` out of [`aggregate`] and never reaches
 /// this function at all. The distinction is the whole reason the return
 /// type is a `Result` rather than a struct with an error field in it.
-fn fill_window(
-    buckets: &HashMap<String, usize>,
-    today: chrono::DateTime<chrono::Utc>,
-) -> Vec<DayCount> {
+fn fill_window(buckets: &HashMap<String, usize>, today: Timestamp) -> Vec<DayCount> {
     let end = today.date_naive();
     (0..ACTIVITY_DAYS)
         .rev()
         .map(|back| {
-            let day = end - chrono::Duration::days(back);
+            let day = end - crate::clock::days(back);
             let key = day.to_string();
             DayCount {
                 started: buckets.get(&key).copied().unwrap_or(0),
@@ -603,6 +601,7 @@ fn run_summary(conn: &Connection) -> Result<HashMap<String, RunSummary>, rusqlit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::Timestamp;
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -637,10 +636,8 @@ mod tests {
         pairs.iter().map(|(id, v)| (id.to_string(), *v)).collect()
     }
 
-    fn today() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-13T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    fn today() -> Timestamp {
+        crate::clock::parse_rfc3339("2026-09-13T12:00:00Z").unwrap()
     }
 
     /// A directory that could not be CHECKED is neither resumable nor
@@ -1037,7 +1034,7 @@ mod tests {
         crate::claude::store::import(&mut conn, scan).unwrap();
 
         let t0 = std::time::Instant::now();
-        let out = aggregate(&conn, &stopped(&conn), chrono::Utc::now()).unwrap();
+        let out = aggregate(&conn, &stopped(&conn), crate::clock::now()).unwrap();
         let elapsed = t0.elapsed();
 
         println!("sessions            {}", out.counts.sessions);
@@ -1056,7 +1053,7 @@ mod tests {
         // actually takes: the session list's verdicts over the live
         // registry. Only a row the list calls stopped may be offered.
         let t1 = std::time::Instant::now();
-        let live = report(&conn, chrono::Utc::now()).unwrap();
+        let live = report(&conn, crate::clock::now()).unwrap();
         println!("--- through the session list ---");
         println!("running             {}", live.overview.counts.running);
         println!(

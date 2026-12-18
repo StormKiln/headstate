@@ -44,7 +44,7 @@ mod tests {
     use crate::github::model::{
         CiState, Label, MergeState, MergeStateStatus, PullRequest, ReviewState,
     };
-    use chrono::Utc;
+
     use source_cache::SnapshotData;
 
     fn db() -> rusqlite::Connection {
@@ -103,9 +103,9 @@ mod tests {
             base_ref: "main".into(),
             author: "octocat".into(),
             is_draft: false,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             ready_at: None,
-            updated_at: Utc::now(),
+            updated_at: crate::clock::now(),
             ci: CiState::Success,
             merge: MergeState::Mergeable,
             merge_status: MergeStateStatus::Clean,

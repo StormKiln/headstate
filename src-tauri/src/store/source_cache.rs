@@ -308,7 +308,7 @@ pub fn load_source_snapshot(
                     data: SnapshotData::Unreadable,
                 });
             };
-            let now = chrono::Utc::now();
+            let now = crate::clock::now();
             let stale_secs = (!cache::is_fresh(&at, now)).then(|| {
                 cache::age_secs(&at, now)
                     .unwrap_or(cache::MAX_SNAPSHOT_AGE_SECS)
@@ -359,6 +359,7 @@ pub fn load_source_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::identity::Provider;
 
     fn db() -> Connection {
@@ -486,7 +487,7 @@ mod tests {
         // The exact second is pinned in `cache::freshness_is_bounded_at_an_hour`;
         // here the read's own clock can tick past it (#2061).
         for age in [3590, 3610, 86400] {
-            let at = (chrono::Utc::now() - chrono::Duration::seconds(age))
+            let at = (crate::clock::now() - crate::clock::seconds(age))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string();
             conn.execute("UPDATE snapshot SET fetched_at=?1", [&at])
@@ -622,7 +623,7 @@ mod tests {
         else {
             panic!("snapshot")
         };
-        let retained = crate::inventory::reconcile(mrs, vec![], false, chrono::Utc::now());
+        let retained = crate::inventory::reconcile(mrs, vec![], false, crate::clock::now());
         assert_eq!(retained[0].needs_my_review, Some(false));
         request.action = Action::Close;
         receipt.action = Action::Close;
@@ -633,11 +634,12 @@ mod tests {
             &receipt
         ));
         assert!(
-            crate::inventory::reconcile(removed.clone(), vec![], false, chrono::Utc::now())
+            crate::inventory::reconcile(removed.clone(), vec![], false, crate::clock::now())
                 .is_empty()
         );
         assert_eq!(
-            crate::inventory::reconcile(removed, vec![row.clone()], true, chrono::Utc::now()).len(),
+            crate::inventory::reconcile(removed, vec![row.clone()], true, crate::clock::now())
+                .len(),
             1
         );
         request.expected_head = Some("head-b".into());
@@ -830,7 +832,7 @@ mod tests {
         let effect = crate::inventory::ConfirmedReview {
             head_oid: a.head_oid.clone(),
             review: crate::github::model::ReviewState::Approved,
-            confirmed_at: chrono::Utc::now(),
+            confirmed_at: crate::clock::now(),
             receipt: None,
             unresolved: false,
             confirmed_by_read: false,
@@ -854,7 +856,7 @@ mod tests {
         else {
             panic!("snapshot")
         };
-        let rows = crate::inventory::reconcile(previous, vec![a], false, chrono::Utc::now());
+        let rows = crate::inventory::reconcile(previous, vec![a], false, crate::clock::now());
         save_owned_source_snapshot(
             &conn,
             &source,

@@ -418,6 +418,7 @@ pub fn gate(wt: &Worktree, offline: &Safety, github: Option<Ask<'_>>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use std::process::Command;
 
     /// Real git, because the rule's second half is a real `merge-base`.
@@ -844,7 +845,7 @@ mod tests {
                     .insert_header("x-ratelimit-remaining", "100")
                     .insert_header(
                         "x-ratelimit-reset",
-                        (chrono::Utc::now().timestamp() + 3600).to_string(),
+                        (crate::clock::now().timestamp() + 3600).to_string(),
                     )
                     .set_body_json(serde_json::json!({"data":{"viewer":{"login":"octocat"}}})),
             )
