@@ -145,8 +145,12 @@ fn hook_id(conn: &Connection) -> Option<u64> {
 /// A connection without the hook would count nothing, which must not read as
 /// "no mutations".
 fn note_unhooked() {
+    // Tests count into a thread-local instead: the capture-lost flag is
+    // process-wide and sticky, so setting it would fail every other test in
+    // the process that asserts telemetry was not lost.
     #[cfg(test)]
     UNHOOKED.with(|count| count.set(count.get() + 1));
+    #[cfg(not(test))]
     super::metrics::mark_lost();
 }
 fn count_mutation(id: u64, action: rusqlite::hooks::Action, database: &str, table: &str) {
@@ -528,9 +532,11 @@ mod tests {
     }
     #[test]
     fn resource_writes_the_update_hook_skips_are_not_read_as_a_missing_hook() {
-        // SQLite's update hook does not fire for these, so the connection's
-        // change count runs ahead of the hook's: none of them means the hook
-        // is missing.
+        // SQLite's update hook does not fire for these (the DELETE is on a
+        // table with no foreign keys, so SQLite truncates it; the store's
+        // link tables take part in foreign keys, so there it does fire), so
+        // the connection's change count runs ahead of the hook's: none of
+        // them means the hook is missing.
         take_unhooked();
         let mut conn = Connection::open_in_memory().unwrap();
         install_update_hook(&mut conn);
@@ -565,7 +571,6 @@ mod tests {
             .unwrap();
         tx.commit().unwrap();
         assert_eq!(take_unhooked(), 1);
-        assert!(super::super::metrics::lost());
         // The mark goes with its connection: a later one opened without the
         // hook, even at a reused address, does not inherit it.
         let mut hooked = Connection::open_in_memory().unwrap();
