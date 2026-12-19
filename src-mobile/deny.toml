@@ -41,6 +41,16 @@ ignore = [
   # the fix (0.7.7). Accepted 2026-10-24. Revisit when the stronghold
   # plugin moves off k256 0.13.
   "RUSTSEC-2026-0387",  # crypto-bigint 0.5.5 via stronghold, no fixed 0.5.x
+  # curve25519-dalek 4.1.3 reaches us only through tauri-plugin-stronghold ->
+  # iota_stronghold / iota-crypto 0.23.2 (latest, unreleased since 2024-08),
+  # which require dalek 4; the fix is >=5.1.0, so nothing here can move to it.
+  # RUSTSEC-2026-0620 is the AVX-512 backend: on 4.0-4.1.3 it is selected only
+  # on a nightly build running on x86_64 with avx512ifma/vl. Both phone
+  # targets are aarch64 and every build here is stable (rust-toolchain.toml
+  # pins 1.98.1; no nightly in CI). By ID because cargo-deny cannot scope an
+  # ignore to a version or arch. Accepted 2026-12-19. Remove with stronghold
+  # itself: the plugin is deprecated upstream (plugins-workspace#3494) -- #2110.
+  "RUSTSEC-2026-0620",  # curve25519-dalek 4.1.3 AVX-512 backend, nightly x86_64 only
 ]
 
 [licenses]
