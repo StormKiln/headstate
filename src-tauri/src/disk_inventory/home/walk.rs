@@ -354,10 +354,27 @@ impl HomeWalk {
             cfg,
         };
         let home = walk.cfg.home.clone();
-        walk.push_frame(home, entries, Owner::None, None, None, false);
+        let (owner, row, managed, child_rows) = walk.root_owner(&home);
+        walk.push_frame(home, entries, owner, row, managed, child_rows);
         Ok(walk)
     }
 
+    /// A root that is itself a rule path (the Recycle Bin) belongs to that rule.
+    fn root_owner(&mut self, root: &Path) -> (Owner, Option<usize>, Option<usize>, bool) {
+        let key = component_key(self.cfg.os, root);
+        if let Some(&i) = self.rule_by_key.get(&key) {
+            let rule = &self.cfg.rules.rules[i];
+            let (category, safety) = (rule.category.clone(), rule.safety);
+            let r = self.new_row(category, safety, root);
+            return (Owner::Row(r), Some(r), None, false);
+        }
+        (Owner::None, None, None, false)
+    }
+
+    /// Directories skipped because the inventory already measures them.
+    pub fn pruned(&self) -> &[String] {
+        &self.pruned
+    }
     pub fn visited(&self) -> u64 {
         self.visited
     }

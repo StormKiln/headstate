@@ -173,6 +173,9 @@ pub struct HomeConfiguration {
     pub unresolved_protected: Vec<String>,
     /// The effective opt-in this run used.
     pub protected_opted_in: bool,
+    /// The home folder is, or sits inside, a root the inventory measures.
+    #[serde(default)]
+    pub overlap: bool,
 }
 
 /// Persisted as is; it holds no read-time field.
@@ -223,6 +226,9 @@ pub struct HomeRead {
     pub interrupted: Option<HomeScan>,
     /// A fresh slot owned by another process.
     pub running_elsewhere: bool,
+    /// Inventory-measured areas the home walk pruned, read at reconcile time.
+    #[serde(default)]
+    pub managed_inventory: Vec<ManagedRow>,
     /// Newer-schema or undecodable slots (#1963).
     pub unreadable: u64,
     pub volume_changed: bool,

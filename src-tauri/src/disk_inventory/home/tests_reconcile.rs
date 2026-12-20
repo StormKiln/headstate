@@ -1,0 +1,238 @@
+use super::{model::*, reconcile::*, tests_store::sample_scan};
+use crate::disk_inventory::model::Observation;
+
+const GIB: u64 = 1 << 30;
+
+fn obs(used: Option<u64>, measured: u64, finished_at: i64, config: &str) -> Observation {
+    let mut o: Observation = serde_json::from_value(serde_json::json!({
+        "id":"obs-1","volume":{"id":"vol","identity_stable":true,"mount":"/","label":"Disk","scope":"volume","capacity":null,"used":null,"available":null,"method":"fixture","limitation":null},
+        "method":"m","configuration":config,"started_at":1,"finished_at":finished_at,"status":"complete","visited":1,
+        "locations":[],"categories":[],"coverage":[],"measured":measured.to_string(),"remainder":null,"accounting_note":null,
+        "approximate":false,"comparison":{"baseline_at":null,"reason":null,"changes":[]},"history_error":null
+    })).unwrap();
+    o.allocation_complete = true;
+    o.volume.used = used.map(|u| u.to_string());
+    o
+}
+fn scan(used: u64, start: u64, measured: u64) -> HomeScan {
+    let mut s = sample_scan("s");
+    s.volume.used = Some(used.to_string());
+    s.used_at_start = Some(start.to_string());
+    s.finished_at = 10_000;
+    s.findings.measured = measured.to_string();
+    s
+}
+fn unexplained(r: &Reconciliation) -> Option<i128> {
+    r.unexplained.as_deref().map(|s| s.parse().unwrap())
+}
+
+#[test]
+fn a_matching_pair_gives_a_signed_unexplained_figure_with_drift_and_both_times() {
+    let s = scan(100 * GIB, 100 * GIB, 30 * GIB);
+    let r = reconcile(
+        &s,
+        &[obs(
+            Some(100 * GIB - 512 * (1 << 20)),
+            20 * GIB,
+            10_000 - 3600,
+            "cfg",
+        )],
+    );
+    assert_eq!(
+        unexplained(&r),
+        Some(i128::from(100 * GIB) - i128::from(50 * GIB))
+    );
+    assert_eq!(
+        r.drift.as_deref(),
+        Some((512u64 << 20).to_string().as_str())
+    );
+    assert_eq!(
+        (r.used_at, r.inventory_finished_at),
+        (Some(10_000), Some(10_000 - 3600))
+    );
+    assert_eq!(r.inventory_observation_id.as_deref(), Some("obs-1"));
+}
+
+#[test]
+fn row_1_overlap_never_combines() {
+    let mut s = scan(100 * GIB, 100 * GIB, 1);
+    s.configuration.overlap = true;
+    let r = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000, "cfg")]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("overlap"));
+}
+
+#[test]
+fn row_2_needs_an_inventory_with_an_equal_configuration() {
+    let s = scan(100 * GIB, 100 * GIB, 1);
+    let r = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000, "other")]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("different folders"));
+    assert!(reconcile(&s, &[]).unexplained.is_none());
+}
+
+#[test]
+fn the_newest_matching_observation_is_used() {
+    let s = scan(100 * GIB, 100 * GIB, 10);
+    let mut old = obs(Some(100 * GIB), 1, 9_000, "cfg");
+    old.id = "old".into();
+    let new = obs(Some(100 * GIB), 2, 9_900, "cfg");
+    assert_eq!(
+        reconcile(&s, &[old, new])
+            .inventory_observation_id
+            .as_deref(),
+        Some("obs-1")
+    );
+}
+
+#[test]
+fn row_3_an_incomplete_inventory_does_not_combine() {
+    let mut o = obs(Some(100 * GIB), 1, 10_000, "cfg");
+    o.allocation_complete = false;
+    let r = reconcile(&scan(100 * GIB, 100 * GIB, 1), &[o]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("not complete"));
+}
+
+#[test]
+fn row_4_an_incomplete_home_scan_does_not_combine() {
+    let mut s = scan(100 * GIB, 100 * GIB, 1);
+    s.findings.measured_complete = false;
+    let r = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000, "cfg")]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("did not finish"));
+}
+
+#[test]
+fn row_5_a_missing_used_figure_does_not_combine() {
+    let o = obs(Some(100 * GIB), 1, 10_000, "cfg");
+    let mut a = scan(100 * GIB, 100 * GIB, 1);
+    a.volume.used = None;
+    let mut b = scan(100 * GIB, 100 * GIB, 1);
+    b.used_at_start = None;
+    for s in [a, b] {
+        assert!(reconcile(&s, std::slice::from_ref(&o))
+            .unexplained
+            .is_none());
+    }
+    let r = reconcile(
+        &scan(100 * GIB, 100 * GIB, 1),
+        &[obs(None, 1, 10_000, "cfg")],
+    );
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("not reported"));
+}
+
+#[test]
+fn row_6_more_than_a_day_apart_does_not_combine_even_with_no_drift() {
+    let s = scan(100 * GIB, 100 * GIB, 1);
+    let r = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000 - 25 * 3600, "cfg")]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("more than a day"));
+}
+
+#[test]
+fn drift_5gib_within_an_hour_suppresses() {
+    let s = scan(105 * GIB, 105 * GIB, 1);
+    let r = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000 - 3600, "cfg")]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("changed by"));
+}
+
+#[test]
+fn the_drift_limit_is_one_gib_or_one_percent() {
+    assert_eq!(drift_limit(100 * GIB), GIB);
+    assert_eq!(drift_limit(1024 * GIB), 1024 * GIB / 100);
+    let big = 1024 * GIB;
+    let s = |d: u64| scan(big + d, big + d, 1);
+    assert!(reconcile(&s(8 * GIB), &[obs(Some(big), 1, 10_000, "cfg")])
+        .unexplained
+        .is_some());
+    assert!(reconcile(&s(11 * GIB), &[obs(Some(big), 1, 10_000, "cfg")])
+        .unexplained
+        .is_none());
+}
+
+#[test]
+fn row_8_change_during_the_home_scan_suppresses() {
+    let s = scan(102 * GIB, 100 * GIB - 1, 1);
+    let r = reconcile(&s, &[obs(Some(102 * GIB), 1, 10_000, "cfg")]);
+    assert!(r.unexplained.is_none());
+    assert!(r.note.contains("while the home scan ran"));
+}
+
+#[test]
+fn a_negative_figure_is_shown_with_the_over_reported_note_never_clamped() {
+    let s = scan(10 * GIB, 10 * GIB, 8 * GIB);
+    let r = reconcile(&s, &[obs(Some(10 * GIB), 5 * GIB, 10_000, "cfg")]);
+    assert_eq!(unexplained(&r), Some(-(3 * i128::from(GIB))));
+    assert!(r.note.contains("exceeds reported usage"));
+}
+
+#[test]
+fn exclusions_are_flagged_and_the_standing_limits_are_stated() {
+    let mut s = scan(100 * GIB, 100 * GIB, 1);
+    s.findings.not_measured.push(NotMeasured {
+        path: "/h/Desktop".into(),
+        kind: "protected".into(),
+        reason: "x".into(),
+        affects_completeness: false,
+    });
+    let r = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000, "cfg")]);
+    assert!(r.includes_unmeasured);
+    assert!(r.note.contains("not measured"));
+    assert!(
+        r.note.contains("moved"),
+        "a moved folder is a stated limit: {}",
+        r.note
+    );
+    assert!(
+        r.note.contains("outside"),
+        "space freed outside both scans is a stated limit: {}",
+        r.note
+    );
+}
+
+#[test]
+fn inventory_managed_rows_sum_locations_under_a_pruned_root() {
+    let mut o = obs(Some(100 * GIB), 1, 10_000, "cfg");
+    let location = |id: &str, path: &str, bytes: &str, complete: bool| {
+        crate::disk_inventory::model::Location {
+            id: id.into(),
+            identity_stable: true,
+            path: path.into(),
+            aliases: vec![],
+            owners: vec![],
+            category: "Cargo output".into(),
+            evidence: vec![],
+            logical: None,
+            allocated: Some(bytes.into()),
+            known_allocated: None,
+            reclaimable: None,
+            complete,
+            active: false,
+            review_only: true,
+        }
+    };
+    o.locations = vec![
+        location("a", "/h/repos/a/target", "100", true),
+        location("b", "/h/repos/b/target", "50", true),
+        location("c", "/h/elsewhere", "9", true),
+    ];
+    let rows = inventory_managed(&["/h/repos".to_string()], Some(&o));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].source.as_str(),
+            rows[0].allocated.as_deref(),
+            rows[0].complete
+        ),
+        ("inventory", Some("150"), true)
+    );
+    o.locations[1].complete = false;
+    assert!(!inventory_managed(&["/h/repos".to_string()], Some(&o))[0].complete);
+    assert_eq!(
+        inventory_managed(&["/h/repos".to_string()], None)[0].allocated,
+        None
+    );
+}

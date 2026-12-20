@@ -315,7 +315,7 @@ fn controller() -> Arc<Controller> {
         .get_or_init(|| Arc::new(Controller::new()))
         .clone()
 }
-async fn load_settings(db: PathBuf) -> Result<Settings, String> {
+pub(super) async fn load_settings(db: PathBuf) -> Result<Settings, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_db(&db).map_err(|e| e.to_string())?;
         settings::get(&conn, SETTINGS_KEY)
@@ -324,6 +324,10 @@ async fn load_settings(db: PathBuf) -> Result<Settings, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+/// The saved inventory settings, for the home scan's prune list.
+pub async fn inventory_settings(db: PathBuf) -> Result<Settings, String> {
+    load_settings(db).await
 }
 #[tauri::command]
 pub async fn disk_inventory_settings(app: AppHandle) -> Result<Settings, String> {

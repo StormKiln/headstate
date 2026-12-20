@@ -1,0 +1,723 @@
+use super::{
+    controller::*,
+    model::*,
+    rules::Os,
+    store::{LatestRead, Owner, Slots, SqliteStore, Store},
+    tests_walk::{p, FakeFs},
+    walk::Limits,
+};
+use crate::disk_inventory::model::{Settings, Volume};
+use std::{
+    sync::{
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+struct FailingStore {
+    inner: SqliteStore,
+    promotes_to_fail: AtomicUsize,
+    promote_calls: AtomicUsize,
+}
+impl Store for FailingStore {
+    fn settings(&self) -> Result<HomeSettings, String> {
+        self.inner.settings()
+    }
+    fn set_settings(&self, s: &HomeSettings) -> Result<(), String> {
+        self.inner.set_settings(s)
+    }
+    fn latest(&self) -> Result<LatestRead, String> {
+        self.inner.latest()
+    }
+    fn slots(&self, o: &str, l: Option<&str>, n: i64) -> Result<Slots, String> {
+        self.inner.slots(o, l, n)
+    }
+    fn write_running(&self, r: &str, o: &Owner, h: i64, s: &HomeScan) -> Result<(), String> {
+        self.inner.write_running(r, o, h, s)
+    }
+    fn beat(&self, r: &str, h: i64) -> Result<(), String> {
+        self.inner.beat(r, h)
+    }
+    fn delete_slot(&self, r: &str) -> Result<(), String> {
+        self.inner.delete_slot(r)
+    }
+    fn promote(&self, r: &str, o: &str, n: i64, s: &HomeScan) -> Result<(), String> {
+        self.promote_calls.fetch_add(1, Ordering::SeqCst);
+        if self.promotes_to_fail.load(Ordering::SeqCst) > 0 {
+            self.promotes_to_fail.fetch_sub(1, Ordering::SeqCst);
+            return Err("disk full".into());
+        }
+        self.inner.promote(r, o, n, s)
+    }
+    fn observations(&self) -> Result<Vec<crate::disk_inventory::model::Observation>, String> {
+        self.inner.observations()
+    }
+}
+
+struct Env {
+    ctl: Arc<HomeController>,
+    store: Arc<dyn Store>,
+    clock: Arc<AtomicI64>,
+    fs: Arc<FakeFs>,
+    _dir: tempfile::TempDir,
+}
+fn volume() -> Volume {
+    super::tests_store::volume(Some(500))
+}
+fn make(os: Os, gate: bool, fs: FakeFs, tweak: impl FnOnce(&mut Deps, &mut Hooks)) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db });
+    make_with(os, gate, fs, store, dir, tweak)
+}
+fn make_with(
+    os: Os,
+    gate: bool,
+    fs: FakeFs,
+    store: Arc<dyn Store>,
+    dir: tempfile::TempDir,
+    tweak: impl FnOnce(&mut Deps, &mut Hooks),
+) -> Env {
+    let fs = Arc::new(fs);
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let mut deps = Deps::with_fs(Some(os), std::path::PathBuf::from("/h"), fs.clone());
+    deps.limits = Limits {
+        large_file: 1000,
+        other_folder: 1000,
+        ..Limits::default()
+    };
+    deps.volumes = Arc::new(|_| vec![volume()]);
+    deps.timing.heartbeat_every = Duration::from_secs(3600);
+    deps.timing.slot_every = 0;
+    deps.timing.retry_delay = Duration::from_millis(5);
+    let mut hooks = Hooks {
+        permits: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        ..Hooks::default()
+    };
+    tweak(&mut deps, &mut hooks);
+    let c = clock.clone();
+    let mut ctl = HomeController::new(
+        Gate {
+            protected_opt_in_verified: gate,
+        },
+        Arc::new(move || c.load(Ordering::SeqCst)),
+        store.clone(),
+        deps,
+    );
+    ctl.install_hooks(hooks);
+    Env {
+        ctl: Arc::new(ctl),
+        store,
+        clock,
+        fs,
+        _dir: dir,
+    }
+}
+async fn run(env: &Env) -> HomeStatus {
+    let status = env
+        .ctl
+        .clone()
+        .start(vec![], Settings::default())
+        .await
+        .unwrap();
+    assert!(status.running);
+    finished(env).await
+}
+async fn finished(env: &Env) -> HomeStatus {
+    tokio::time::timeout(Duration::from_secs(60), env.ctl.finished_notified())
+        .await
+        .expect("scan finished");
+    let status = env.ctl.status().unwrap();
+    assert!(!status.running);
+    status
+}
+fn read(env: &Env) -> HomeRead {
+    env.ctl.read().unwrap()
+}
+fn notes<'a>(scan: &'a HomeScan, kind: &str) -> Vec<&'a NotMeasured> {
+    scan.findings
+        .not_measured
+        .iter()
+        .filter(|n| n.kind == kind)
+        .collect()
+}
+fn consent(env: &Env, version: u32) {
+    env.store
+        .set_settings(&HomeSettings {
+            protected_consent: version,
+        })
+        .unwrap();
+}
+
+#[test]
+fn opt_in_effective_truth_table() {
+    for gate in [false, true] {
+        for os in [Os::Macos, Os::Linux, Os::Windows] {
+            for consent_version in [0, PROTECTED_CONSENT_VERSION, PROTECTED_CONSENT_VERSION + 1] {
+                let expected =
+                    gate && os == Os::Macos && consent_version == PROTECTED_CONSENT_VERSION;
+                let settings = HomeSettings {
+                    protected_consent: consent_version,
+                };
+                assert_eq!(
+                    opt_in_effective(
+                        &Gate {
+                            protected_opt_in_verified: gate
+                        },
+                        os,
+                        &settings
+                    ),
+                    expected,
+                    "{gate} {os:?} {consent_version}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn closed_gate_ignores_stored_consent() {
+    let env = make(
+        Os::Macos,
+        false,
+        FakeFs::new().file("Documents/x", 900),
+        |_, _| {},
+    );
+    consent(&env, PROTECTED_CONSENT_VERSION);
+    run(&env).await;
+    assert_eq!(env.fs.list_count("Documents"), 0);
+    let scan = read(&env).scan.unwrap();
+    assert!(!scan.configuration.protected_opted_in);
+}
+
+#[tokio::test]
+async fn setter_refuses_consent_while_gate_closed_and_accepts_only_the_current_version_when_open() {
+    let closed = make(Os::Macos, false, FakeFs::new(), |_, _| {});
+    let error = closed
+        .ctl
+        .clone()
+        .set_settings(HomeSettings {
+            protected_consent: 1,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.contains("cannot be included"), "{error}");
+    closed
+        .ctl
+        .clone()
+        .set_settings(HomeSettings {
+            protected_consent: 0,
+        })
+        .await
+        .unwrap();
+
+    let open = make(Os::Macos, true, FakeFs::new(), |_, _| {});
+    open.ctl
+        .clone()
+        .set_settings(HomeSettings {
+            protected_consent: PROTECTED_CONSENT_VERSION,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        open.store.settings().unwrap().protected_consent,
+        PROTECTED_CONSENT_VERSION
+    );
+    assert!(open
+        .ctl
+        .clone()
+        .set_settings(HomeSettings {
+            protected_consent: 7
+        })
+        .await
+        .is_err());
+
+    let linux = make(Os::Linux, true, FakeFs::new(), |_, _| {});
+    assert!(linux
+        .ctl
+        .clone()
+        .set_settings(HomeSettings {
+            protected_consent: 1
+        })
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn open_gate_with_current_consent_walks_documents_and_containers_stay_out_of_scope() {
+    let fs = FakeFs::new()
+        .file("Documents/x", 900)
+        .file("Library/Containers/app/x", 900);
+    let env = make(Os::Macos, true, fs, |_, _| {});
+    consent(&env, PROTECTED_CONSENT_VERSION);
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert!(scan.configuration.protected_opted_in);
+    assert_eq!(scan.findings.measured, "900");
+    assert_eq!(notes(&scan, "out-of-scope").len(), 1);
+    assert_eq!(env.fs.list_count("Library/Containers"), 0);
+}
+
+#[tokio::test]
+async fn consent_of_an_older_version_needs_re_consent() {
+    let env = make(
+        Os::Macos,
+        true,
+        FakeFs::new().file("Documents/x", 900),
+        |_, _| {},
+    );
+    consent(&env, PROTECTED_CONSENT_VERSION + 1);
+    run(&env).await;
+    assert_eq!(env.fs.list_count("Documents"), 0);
+    consent(&env, 0);
+    run(&env).await;
+    assert_eq!(env.fs.list_count("Documents"), 0);
+}
+
+#[tokio::test]
+async fn capabilities_report_platform_opt_in_and_the_consent_version() {
+    let mac = make(Os::Macos, true, FakeFs::new(), |_, _| {});
+    let caps = mac.ctl.capabilities().unwrap();
+    assert!(caps.supported && caps.opt_in_available);
+    assert_eq!(
+        (caps.platform.as_str(), caps.consent_version),
+        ("macos", PROTECTED_CONSENT_VERSION)
+    );
+    assert!(caps
+        .protected_folders
+        .iter()
+        .any(|f| f.path.ends_with("Documents") && !f.always_excluded));
+    let closed = make(Os::Macos, false, FakeFs::new(), |_, _| {});
+    assert!(!closed.ctl.capabilities().unwrap().opt_in_available);
+    assert!(!closed
+        .ctl
+        .capabilities()
+        .unwrap()
+        .protected_folders
+        .is_empty());
+    let linux = make(Os::Linux, true, FakeFs::new(), |_, _| {});
+    let caps = linux.ctl.capabilities().unwrap();
+    assert!(!caps.opt_in_available && caps.protected_folders.is_empty());
+}
+
+#[tokio::test]
+async fn an_unsupported_platform_reports_so_and_never_scans() {
+    let env = make(Os::Linux, true, FakeFs::new(), |d, _| d.os = None);
+    let caps = env.ctl.capabilities().unwrap();
+    assert!(!caps.supported && caps.unsupported_reason.is_some());
+    let error = env
+        .ctl
+        .clone()
+        .start(vec![], Settings::default())
+        .await
+        .unwrap_err();
+    assert!(error.contains("not available"), "{error}");
+}
+
+#[tokio::test]
+async fn a_finished_run_is_saved_and_its_slot_removed() {
+    let env = make(
+        Os::Linux,
+        true,
+        FakeFs::new().file(".gradle/caches/x", 300).file("loose", 5),
+        |_, _| {},
+    );
+    let status = run(&env).await;
+    assert!(status.error.is_none() && !status.resumable);
+    let result = read(&env);
+    let scan = result.scan.unwrap();
+    assert_eq!(
+        (scan.status.as_str(), scan.findings.measured.as_str()),
+        ("complete", "305")
+    );
+    assert!(scan.findings.measured_complete);
+    assert!(scan.volume.used.is_some() && scan.used_at_start.is_some());
+    assert!(result.interrupted.is_none() && !result.running_elsewhere);
+    assert_eq!(env.store.latest().unwrap().scan.unwrap().id, scan.id);
+    let json = serde_json::to_string(&env.store.latest().unwrap().scan.unwrap()).unwrap();
+    assert!(!json.contains("reconciliation"));
+}
+
+#[tokio::test]
+async fn starting_while_running_returns_the_running_status_and_a_stale_cancel_is_refused() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Mutex::new(rx);
+    let env = make(Os::Linux, true, FakeFs::new().file("a", 1), move |_, h| {
+        h.before_batch = Some(Arc::new(move |_| {
+            rx.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20))
+                .ok();
+        }));
+    });
+    let first = env
+        .ctl
+        .clone()
+        .start(vec![], Settings::default())
+        .await
+        .unwrap();
+    let second = env
+        .ctl
+        .clone()
+        .start(vec![], Settings::default())
+        .await
+        .unwrap();
+    assert_eq!(first.run_id, second.run_id);
+    assert!(env.ctl.cancel("not-current").is_err());
+    tx.send(()).unwrap();
+    finished(&env).await;
+}
+
+#[tokio::test]
+async fn cancel_with_rows_keeps_them_and_cancel_with_nothing_keeps_the_previous_result() {
+    let fs = FakeFs::new().file(".npm/_cacache/a", 400).file("z/b", 5);
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 2;
+        h.cancel_after_batches = Some(2);
+    });
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(scan.status, "canceled");
+    assert_eq!(scan.stop_reason.as_deref(), Some("canceled"));
+    assert!(!scan.findings.measured_complete);
+    assert!(!notes(&scan, "not-reached").is_empty());
+
+    let nothing = make(
+        Os::Linux,
+        true,
+        FakeFs::new().file("a/b/c/d/e", 5),
+        |d, h| {
+            d.timing.batch_steps = 1;
+            h.cancel_after_batches = Some(1);
+        },
+    );
+    nothing
+        .store
+        .promote("old", "x", 1, &super::tests_store::sample_scan("old"))
+        .unwrap();
+    run(&nothing).await;
+    assert_eq!(read(&nothing).scan.unwrap().id, "old");
+    assert!(nothing
+        .store
+        .slots("someone", None, 10_000)
+        .unwrap()
+        .interrupted
+        .is_none());
+}
+
+#[tokio::test]
+async fn out_of_budget_is_paused_resumable_and_continuing_reaches_the_complete_total() {
+    let mut fs = FakeFs::new();
+    for i in 0..12 {
+        fs = fs
+            .file(&format!(".gradle/caches/f{i}"), 100)
+            .file(&format!("d{}/g{i}", i % 3), 50);
+    }
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 4;
+        h.pause_after_batches = Some(2);
+    });
+    let paused = run(&env).await;
+    assert!(paused.resumable);
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(
+        (scan.status.as_str(), scan.stop_reason.as_deref()),
+        ("paused", Some("time-budget"))
+    );
+    assert!(!scan.findings.measured_complete);
+    assert!(scan.findings.measured.parse::<u64>().unwrap() < 1800);
+    env.ctl.set_pause_after(None);
+    let done = run(&env).await;
+    assert!(!done.resumable);
+    assert_eq!(read(&env).scan.unwrap().findings.measured, "1800");
+}
+
+#[tokio::test]
+async fn changing_the_roots_after_a_pause_starts_a_fresh_run() {
+    let mut fs = FakeFs::new();
+    for i in 0..10 {
+        fs = fs.file(&format!("d/f{i}"), 10);
+    }
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 3;
+        h.pause_after_batches = Some(1);
+    });
+    assert!(run(&env).await.resumable);
+    env.ctl.set_pause_after(None);
+    let status = env
+        .ctl
+        .clone()
+        .start(vec!["/somewhere".into()], Settings::default())
+        .await
+        .unwrap();
+    assert!(!status.resumable);
+    finished(&env).await;
+    assert_eq!(read(&env).scan.unwrap().findings.measured, "100");
+}
+
+#[tokio::test]
+async fn inventory_roots_are_pruned_and_overlap_is_detected() {
+    let fs = FakeFs::new().file("repos/a", 900).file("keep/b", 10);
+    let env = make(Os::Linux, true, fs, |_, _| {});
+    env.ctl
+        .clone()
+        .start(vec![p("repos").display().to_string()], Settings::default())
+        .await
+        .unwrap();
+    finished(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(scan.findings.measured, "10");
+    assert_eq!(
+        scan.configuration.pruned,
+        vec![p("repos").display().to_string()]
+    );
+    assert!(!scan.configuration.overlap);
+
+    let overlap = make(Os::Linux, true, FakeFs::new().file("a", 5), |_, _| {});
+    overlap
+        .ctl
+        .clone()
+        .start(vec![p("").display().to_string()], Settings::default())
+        .await
+        .unwrap();
+    finished(&overlap).await;
+    assert!(read(&overlap).scan.unwrap().configuration.overlap);
+}
+
+#[tokio::test]
+async fn roots_in_or_linking_into_a_protected_folder_are_never_resolved() {
+    let fs = FakeFs::new().file("Documents/code/x", 5);
+    let env = make(Os::Macos, true, fs, |_, _| {});
+    env.ctl
+        .clone()
+        .start(
+            vec![p("Documents/code").display().to_string()],
+            Settings::default(),
+        )
+        .await
+        .unwrap();
+    finished(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(
+        scan.configuration.unresolved_protected,
+        vec![p("Documents/code").display().to_string()]
+    );
+    assert!(scan.configuration.pruned.is_empty());
+    assert_eq!(env.fs.lstat_count("Documents/code"), 0);
+}
+
+#[tokio::test]
+async fn two_controllers_one_db() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Mutex::new(rx);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db });
+    let a = make_with(
+        Os::Linux,
+        true,
+        FakeFs::new().file("a", 1),
+        store.clone(),
+        tempfile::tempdir().unwrap(),
+        move |_, h| {
+            h.before_batch = Some(Arc::new(move |_| {
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .ok();
+            }));
+        },
+    );
+    let b = make_with(
+        Os::Linux,
+        true,
+        FakeFs::new(),
+        store.clone(),
+        dir,
+        |_, _| {},
+    );
+    a.ctl
+        .clone()
+        .start(vec![], Settings::default())
+        .await
+        .unwrap();
+    let seen = loop {
+        let r = read(&b);
+        if r.running_elsewhere {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        seen.interrupted.is_none(),
+        "A fresh slot is never interrupted"
+    );
+    tx.send(()).unwrap();
+    finished(&a).await;
+    // A promoted: B's promotion must not remove a fresh foreign slot; A's slot is gone now.
+    assert!(!read(&b).running_elsewhere);
+    // A dead run: a slot whose heartbeat is old reads as interrupted for B.
+    store
+        .write_running(
+            "dead",
+            &Owner {
+                pid: 9,
+                instance_id: "dead".into(),
+            },
+            100,
+            &super::tests_store::sample_scan("dead"),
+        )
+        .unwrap();
+    let r = read(&b);
+    assert_eq!(r.interrupted.unwrap().id, "dead");
+    assert!(!r.running_elsewhere);
+}
+
+#[tokio::test]
+async fn a_failed_promotion_is_retried_once_then_reported_and_the_slot_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let failing = Arc::new(FailingStore {
+        inner: SqliteStore { db },
+        promotes_to_fail: AtomicUsize::new(1),
+        promote_calls: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn Store> = failing.clone();
+    let once = make_with(
+        Os::Linux,
+        true,
+        FakeFs::new().file("a", 5),
+        store.clone(),
+        dir,
+        |_, _| {},
+    );
+    run(&once).await;
+    assert_eq!(failing.promote_calls.load(Ordering::SeqCst), 2);
+    assert!(read(&once).scan.unwrap().save_error.is_none());
+
+    failing.promotes_to_fail.store(2, Ordering::SeqCst);
+    failing.promote_calls.store(0, Ordering::SeqCst);
+    let twice = make_with(
+        Os::Linux,
+        true,
+        FakeFs::new().file("a", 5),
+        store,
+        tempfile::tempdir().unwrap(),
+        |_, _| {},
+    );
+    run(&twice).await;
+    assert_eq!(failing.promote_calls.load(Ordering::SeqCst), 2);
+    let scan = read(&twice).scan.unwrap();
+    assert!(scan
+        .save_error
+        .as_deref()
+        .unwrap()
+        .contains("could not be saved"));
+    assert_eq!(scan.findings.measured, "5");
+}
+
+#[tokio::test]
+async fn a_stalled_batch_does_not_make_a_live_run_look_stale() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Mutex::new(rx);
+    let env = make(Os::Linux, true, FakeFs::new().file("a", 1), move |d, h| {
+        d.timing.heartbeat_every = Duration::from_millis(20);
+        h.before_batch = Some(Arc::new(move |_| {
+            rx.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20))
+                .ok();
+        }));
+    });
+    env.ctl
+        .clone()
+        .start(vec![], Settings::default())
+        .await
+        .unwrap();
+    // Wait for the slot, then advance the clock by more than STALE_AFTER while the batch is stuck.
+    loop {
+        if env
+            .store
+            .slots("other", None, 10_000)
+            .unwrap()
+            .running_elsewhere
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    env.clock.store(10_000 + 1000, Ordering::SeqCst);
+    let fresh = loop {
+        let slots = env.store.slots("other", None, 10_000 + 1000).unwrap();
+        if slots.running_elsewhere {
+            break true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        fresh,
+        "the heartbeat timer must refresh the slot while a batch is stuck"
+    );
+    tx.send(()).unwrap();
+    finished(&env).await;
+}
+
+#[tokio::test]
+async fn the_windows_recycle_bin_is_walked_as_a_second_root_and_merged_into_trash() {
+    let bin = std::path::PathBuf::from("/bin");
+    let mut fs = FakeFs::new().file("x", 7);
+    fs.nodes.insert(bin.clone(), super::tests_walk::dir_node());
+    let fs = fs.with_tree("/bin", &[("junk", 600), ("more", 400)]);
+    let env = make(Os::Windows, true, fs, move |d, _| d.recycle_bin = Some(bin));
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    let trash = scan
+        .findings
+        .categories
+        .iter()
+        .find(|c| c.id == "trash")
+        .expect("trash row");
+    assert_eq!(trash.allocated.as_deref(), Some("1000"));
+    assert_eq!(scan.findings.measured, "1007");
+}
+
+#[tokio::test]
+async fn an_unreadable_recycle_bin_is_a_not_measured_row_that_affects_completeness() {
+    let env = make(Os::Windows, true, FakeFs::new().file("x", 7), |d, _| {
+        d.recycle_bin = Some("/missing-bin".into())
+    });
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    let n = notes(&scan, "unreadable");
+    assert_eq!(n.len(), 1);
+    assert!(n[0].reason.contains("Recycle Bin") && n[0].affects_completeness);
+    assert!(!scan.findings.measured_complete);
+}
+
+#[tokio::test]
+async fn a_saved_scan_on_another_volume_is_flagged() {
+    let env = make(Os::Linux, true, FakeFs::new().file("a", 5), |_, _| {});
+    run(&env).await;
+    assert!(!read(&env).volume_changed);
+    let mut other = super::tests_store::sample_scan("other");
+    other.volume.id = "somewhere-else".into();
+    env.store.promote("other", "x", 1, &other).unwrap();
+    assert!(read(&env).volume_changed);
+}
+
+#[tokio::test]
+async fn read_reconciles_at_read_time_with_the_matching_inventory() {
+    let env = make(Os::Linux, true, FakeFs::new().file("a", 5), |_, _| {});
+    run(&env).await;
+    let result = read(&env);
+    let reconciliation = result.reconciliation.unwrap();
+    assert!(
+        reconciliation.unexplained.is_none(),
+        "no inventory observation yet"
+    );
+    assert!(reconciliation.note.contains("different folders"));
+}

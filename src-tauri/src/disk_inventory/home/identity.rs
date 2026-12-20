@@ -11,7 +11,7 @@ const MAX_LINK_HOPS: u32 = 40;
 
 /// What a path component is, without following it: the link target, or `None`
 /// when it is not a link.
-pub trait LinkFs {
+pub trait LinkFs: Send + Sync {
     fn link_target(&self, path: &Path) -> io::Result<Option<PathBuf>>;
 }
 pub struct RealLinks;

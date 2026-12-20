@@ -255,6 +255,13 @@ pub fn scope_paths(repository_roots: &[String], settings: &Settings) -> Vec<Path
     };
     scope_list(repository_roots, settings, &additional)
 }
+/// The known tool locations that exist here, as (path, provider category).
+pub fn provider_paths() -> Vec<(PathBuf, String)> {
+    providers::current()
+        .into_iter()
+        .map(|p| (p.path, p.category.to_string()))
+        .collect()
+}
 /// The three build folders whose ownership an adjacent manifest proves. Shared
 /// with the home scan so the rule has one definition.
 pub(super) fn manifest_build_output(parent: &Path, name: &str) -> Option<&'static str> {

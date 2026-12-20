@@ -61,6 +61,7 @@ pub(super) fn sample_scan(id: &str) -> HomeScan {
             pruned: vec![],
             unresolved_protected: vec![],
             protected_opted_in: false,
+            overlap: false,
         },
         started_at: 1000,
         finished_at: 1010,

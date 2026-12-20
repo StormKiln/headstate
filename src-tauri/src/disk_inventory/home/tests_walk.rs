@@ -17,14 +17,14 @@ const DIR: u32 = 0x10;
 const REPARSE: u32 = 0x400;
 
 #[derive(Clone)]
-enum Node {
+pub(super) enum Node {
     Dir,
     File { size: u64, links: u64 },
     Link,
 }
 #[derive(Default)]
-struct FakeFs {
-    nodes: BTreeMap<PathBuf, Node>,
+pub(super) struct FakeFs {
+    pub(super) nodes: BTreeMap<PathBuf, Node>,
     children: BTreeMap<PathBuf, Vec<(OsString, Hint)>>,
     lstat_err: HashMap<PathBuf, io::ErrorKind>,
     list_err: HashMap<PathBuf, io::ErrorKind>,
@@ -35,11 +35,11 @@ struct FakeFs {
     lstats: Mutex<Vec<PathBuf>>,
     lists: Mutex<Vec<PathBuf>>,
 }
-fn p(rel: &str) -> PathBuf {
+pub(super) fn p(rel: &str) -> PathBuf {
     Path::new("/h").join(rel)
 }
 impl FakeFs {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut f = Self::default();
         f.nodes.insert(PathBuf::from("/h"), Node::Dir);
         f
@@ -62,24 +62,24 @@ impl FakeFs {
         }
         self.nodes.insert(path, node);
     }
-    fn dir(mut self, rel: &str) -> Self {
+    pub(super) fn dir(mut self, rel: &str) -> Self {
         self.attach(rel, Node::Dir, Hint::default());
         self
     }
-    fn file(mut self, rel: &str, size: u64) -> Self {
+    pub(super) fn file(mut self, rel: &str, size: u64) -> Self {
         self.attach(rel, Node::File { size, links: 1 }, Hint::default());
         self
     }
-    fn linked(mut self, rel: &str, size: u64, id: &str) -> Self {
+    pub(super) fn linked(mut self, rel: &str, size: u64, id: &str) -> Self {
         self.attach(rel, Node::File { size, links: 2 }, Hint::default());
         self.identity.insert(p(rel), id.into());
         self
     }
-    fn symlink(mut self, rel: &str) -> Self {
+    pub(super) fn symlink(mut self, rel: &str) -> Self {
         self.attach(rel, Node::Link, Hint::default());
         self
     }
-    fn hinted(mut self, rel: &str, node_is_dir: bool, attrs: u32, size: u64) -> Self {
+    pub(super) fn hinted(mut self, rel: &str, node_is_dir: bool, attrs: u32, size: u64) -> Self {
         let node = if node_is_dir {
             Node::Dir
         } else {
@@ -95,7 +95,7 @@ impl FakeFs {
         );
         self
     }
-    fn surrogate(mut self, rel: &str) -> Self {
+    pub(super) fn surrogate(mut self, rel: &str) -> Self {
         self.attach(
             rel,
             Node::Dir,
@@ -106,31 +106,31 @@ impl FakeFs {
         );
         self
     }
-    fn lstat_fails(mut self, rel: &str, kind: io::ErrorKind) -> Self {
+    pub(super) fn lstat_fails(mut self, rel: &str, kind: io::ErrorKind) -> Self {
         self.lstat_err.insert(p(rel), kind);
         self
     }
-    fn list_fails(mut self, rel: &str, kind: io::ErrorKind) -> Self {
+    pub(super) fn list_fails(mut self, rel: &str, kind: io::ErrorKind) -> Self {
         self.list_err.insert(p(rel), kind);
         self
     }
-    fn same_identity(mut self, rel: &str, id: &str) -> Self {
+    pub(super) fn same_identity(mut self, rel: &str, id: &str) -> Self {
         self.identity.insert(p(rel), id.into());
         self
     }
-    fn on_volume(mut self, rel: &str, v: &str) -> Self {
+    pub(super) fn on_volume(mut self, rel: &str, v: &str) -> Self {
         self.volume.insert(p(rel), v.into());
         self
     }
-    fn dataless(mut self, rel: &str) -> Self {
+    pub(super) fn dataless(mut self, rel: &str) -> Self {
         self.dataless.insert(p(rel));
         self
     }
-    fn reparse_in_lstat(mut self, rel: &str) -> Self {
+    pub(super) fn reparse_in_lstat(mut self, rel: &str) -> Self {
         self.reparse.insert(p(rel));
         self
     }
-    fn lstat_count(&self, rel: &str) -> usize {
+    pub(super) fn lstat_count(&self, rel: &str) -> usize {
         self.lstats
             .lock()
             .unwrap()
@@ -138,7 +138,7 @@ impl FakeFs {
             .filter(|x| **x == p(rel))
             .count()
     }
-    fn list_count(&self, rel: &str) -> usize {
+    pub(super) fn list_count(&self, rel: &str) -> usize {
         self.lists
             .lock()
             .unwrap()
@@ -194,6 +194,31 @@ impl Fs for FakeFs {
             .into_iter()
             .map(|(name, hint)| Entry { name, hint })
             .collect())
+    }
+}
+
+pub(super) fn dir_node() -> Node {
+    Node::Dir
+}
+impl FakeFs {
+    /// Files directly under an absolute directory outside home.
+    pub(super) fn with_tree(mut self, root: &str, files: &[(&str, u64)]) -> Self {
+        let root = PathBuf::from(root);
+        self.nodes.insert(root.clone(), Node::Dir);
+        for (name, size) in files {
+            self.nodes.insert(
+                root.join(name),
+                Node::File {
+                    size: *size,
+                    links: 1,
+                },
+            );
+            self.children
+                .entry(root.clone())
+                .or_default()
+                .push((OsString::from(name), Hint::default()));
+        }
+        self
     }
 }
 
@@ -767,6 +792,7 @@ fn candidate_rows_are_disjoint_and_capped_with_the_rest_kept() {
 #[cfg(unix)]
 #[test]
 fn the_real_filesystem_counts_hard_links_once_skips_symlinks_and_reports_unreadable() {
+    crate::test_permissions::skip_unless_chmod_denies!();
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
