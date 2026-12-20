@@ -132,3 +132,98 @@ pub struct HomeSettings {
     /// 0 means no consent. Effective only when equal to `PROTECTED_CONSENT_VERSION`.
     pub protected_consent: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtectedFolder {
+    pub path: String,
+    pub always_excluded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeCapabilities {
+    pub platform: String,
+    pub supported: bool,
+    pub unsupported_reason: Option<String>,
+    /// macOS only; always listed (they read "Not measured" until opted in).
+    pub protected_folders: Vec<ProtectedFolder>,
+    pub opt_in_available: bool,
+    /// The version the UI must send as `protected_consent`.
+    pub consent_version: u32,
+    pub settings: HomeSettings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeStatus {
+    pub run_id: Option<String>,
+    pub running: bool,
+    pub phase: Option<String>,
+    pub visited: u64,
+    pub current_path: Option<String>,
+    pub found: Option<String>,
+    /// A continuation is held. Configuration equality is checked at `start`.
+    pub resumable: bool,
+    pub error: Option<String>,
+    pub error_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeConfiguration {
+    pub inventory_configuration: String,
+    pub pruned: Vec<String>,
+    pub unresolved_protected: Vec<String>,
+    /// The effective opt-in this run used.
+    pub protected_opted_in: bool,
+}
+
+/// Persisted as is; it holds no read-time field.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeScan {
+    pub schema_version: u32,
+    pub id: String,
+    pub platform: String,
+    pub home: String,
+    /// `volume.used` is read at the end of the walk.
+    pub volume: super::super::model::Volume,
+    pub used_at_start: Option<String>,
+    pub method: String,
+    pub configuration: HomeConfiguration,
+    pub started_at: i64,
+    pub finished_at: i64,
+    /// "complete" | "partial" | "canceled" | "paused" | "interrupted"
+    pub status: String,
+    /// "canceled" | "time-budget" | "memory-limit" | "interrupted"
+    pub stop_reason: Option<String>,
+    #[serde(flatten)]
+    pub findings: Findings,
+    pub save_error: Option<String>,
+}
+pub const HOME_SCAN_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Reconciliation {
+    pub volume_used: Option<String>,
+    pub used_at: Option<i64>,
+    pub inventory_observation_id: Option<String>,
+    pub inventory_finished_at: Option<i64>,
+    pub inventory_measured: Option<String>,
+    /// Signed `scan.volume.used - obs.volume.used`, shown beside the figure.
+    pub drift: Option<String>,
+    /// Signed, never clamped.
+    pub unexplained: Option<String>,
+    pub includes_unmeasured: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeRead {
+    pub scan: Option<HomeScan>,
+    /// Read time only; never part of the persisted `HomeScan`.
+    pub reconciliation: Option<Reconciliation>,
+    /// The newest stale in-progress slot.
+    pub interrupted: Option<HomeScan>,
+    /// A fresh slot owned by another process.
+    pub running_elsewhere: bool,
+    /// Newer-schema or undecodable slots (#1963).
+    pub unreadable: u64,
+    pub volume_changed: bool,
+}
