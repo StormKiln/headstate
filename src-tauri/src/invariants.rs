@@ -4449,7 +4449,7 @@ mod tests {
         );
     }
 
-    // ---- The home scan (GH-2112) ------------------------------------------
+    // ---- The home scan ------------------------------------------
 
     /// `src/disk_inventory`, where both disk scanners live.
     fn disk_inventory_root() -> PathBuf {

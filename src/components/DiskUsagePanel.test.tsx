@@ -1,16 +1,16 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiskObservation } from "../types/disk";
-const api = vi.hoisted(() => ({ diskStatus: vi.fn(), diskHistory: vi.fn(), diskSettings: vi.fn(), saveDiskSettings: vi.fn(), startDiskScan: vi.fn(), cancelDiskScan: vi.fn() }));
+const api = vi.hoisted(() => ({ diskStatus: vi.fn(), diskHistory: vi.fn(), diskSettings: vi.fn(), saveDiskSettings: vi.fn(), startDiskScan: vi.fn(), cancelDiskScan: vi.fn(), homeCapabilities: vi.fn(), saveHomeSettings: vi.fn(), startHomeScan: vi.fn(), cancelHomeScan: vi.fn(), homeStatus: vi.fn(), homeResult: vi.fn() }));
 vi.mock("../api/diskInventory", () => api);
 const dirs = vi.hoisted(() => ({ current: { dirs: ["/fixture/projects"] } as Record<string, unknown> }));
-vi.mock("../api/hooks", () => ({ useWorktreeDirs: () => dirs.current }));
+vi.mock("../api/hooks", () => ({ useWorktreeDirs: () => dirs.current, useUiPrefs: () => ({ prefs: { hidden_views: [] } }) }));
 vi.mock("../api/tauri", () => ({ claudeRevealPath: vi.fn() }));
 import { DiskUsagePanel } from "./DiskUsagePanel";
 const gib = 1073741824n;
 const bytes = (n: number) => (BigInt(n) * gib).toString();
 const sample = (): DiskObservation => ({ id: "one", volume: { id: "volume", identity_stable: true, mount: "/fixture", label: "Fixture volume", scope: "filesystem", capacity: bytes(200), used: bytes(100), available: bytes(100), method: "fixture", limitation: null }, method: "fixture", configuration: "one", started_at: 100, finished_at: 110, status: "complete", visited: 3, locations: [{ id: "target", identity_stable: true, path: "/fixture/output", aliases: [], owners: ["/fixture/project"], category: "Cargo output", evidence: ["Cargo signatures; manifest unavailable"], logical: bytes(80), allocated: bytes(70), reclaimable: null, complete: true, active: false, review_only: true }], categories: [{ name: "Cargo output", allocated: bytes(70), logical: bytes(80), locations: ["target"] }], coverage: [{ path: "/fixture/private", reason: "Permission denied; size unknown" }], measured: bytes(70), remainder: bytes(30), accounting_note: "The remainder is an accounting difference, not space known to be disposable.", approximate: true, comparison: { baseline_at: null, reason: "No baseline", changes: [] }, history_error: null });
-beforeEach(() => { vi.clearAllMocks(); api.diskStatus.mockResolvedValue({ run_id: null, running: false, visited: 0, current_path: null, observations: [sample()], error: null }); api.diskHistory.mockResolvedValue({ observations: [], unreadable: 0 }); api.diskSettings.mockResolvedValue({ external_roots: [], additional_locations: false }); });
+beforeEach(() => { vi.clearAllMocks(); api.diskStatus.mockResolvedValue({ run_id: null, running: false, visited: 0, current_path: null, observations: [sample()], error: null }); api.diskHistory.mockResolvedValue({ observations: [], unreadable: 0 }); api.diskSettings.mockResolvedValue({ external_roots: [], additional_locations: false }); api.homeCapabilities.mockResolvedValue({ platform: "linux", supported: true, unsupported_reason: null, protected_folders: [], opt_in_available: false, consent_version: 1, settings: { protected_consent: 0 } }); api.homeStatus.mockResolvedValue({ run_id: null, running: false, phase: null, visited: 0, current_path: null, found: null, resumable: false, error: null, error_kind: null }); api.homeResult.mockResolvedValue({ scan: null, reconciliation: null, interrupted: null, running_elsewhere: false, managed_inventory: [], unreadable: 0, volume_changed: false }); });
 afterEach(cleanup);
 async function show() { await act(async () => { render(<DiskUsagePanel />); }); fireEvent.click(screen.getByText("Disk usage")); await act(async () => { }); }
 describe("disk reconciliation", () => {
@@ -143,4 +143,19 @@ describe("an unread scan-folder setting (#1995)", () => {
     expect(screen.getByText(/Repository folders: Loading…/)).toBeTruthy();
     expect(screen.queryByText(/None configured/)).toBeNull();
   });
+});
+
+describe("home scan card in the panel", () => {
+    it("is shown when the panel opens and never starts a scan by itself", async () => {
+        await show();
+        expect(screen.getByTestId("disk-scan-card")).toBeTruthy();
+        expect(screen.getByText("No home scan yet.")).toBeTruthy();
+        expect(api.startHomeScan).not.toHaveBeenCalled();
+        expect(api.startDiskScan).not.toHaveBeenCalled();
+    });
+    it("does not read the home scan while the panel is closed", async () => {
+        await act(async () => { render(<DiskUsagePanel />); });
+        expect(api.homeResult).not.toHaveBeenCalled();
+        expect(api.homeCapabilities).not.toHaveBeenCalled();
+    });
 });

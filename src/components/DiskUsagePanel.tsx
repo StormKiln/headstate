@@ -6,17 +6,8 @@ import { IS_MOBILE_BUILD } from "../lib/target";
 import { useSettingsDialog } from "@/store/settingsDialog";
 import { errorMessage } from "@/lib/queryErrorMessage";
 import type { DiskObservation } from "../types/disk";
-function size(value: string | null, unit: "GiB" | "GB"): string {
-    if (value === null)
-        return "Unknown";
-    const bytes = BigInt(value);
-    const base = unit === "GiB" ? 1073741824n : 1000000000n;
-    const tenth = (bytes < 0n ? -bytes : bytes) * 10n / base;
-    return `${bytes < 0n ? "-" : ""}${tenth / 10n}.${tenth % 10n} ${unit}`;
-}
-function percent(part: string | null, total: string | null) { if (part === null || total === null || BigInt(total) <= 0n)
-    return null; const tenth = BigInt(part) * 1000n / BigInt(total); return `${tenth / 10n}.${tenth % 10n}%`; }
-function time(stamp: number) { return new Date(stamp * 1000).toLocaleString(); }
+import { percent, size, time } from "../lib/diskFormat";
+import { DiskHomeScan } from "./DiskHomeScan";
 function recordedScope(configuration: string): string {
     try {
         const parsed: unknown = JSON.parse(configuration);
@@ -71,6 +62,7 @@ export function DiskUsagePanel({ defaultOpen = false }: { defaultOpen?: boolean 
     const observation = observations.find(o => o.volume.id === selected) ?? observations[0];
     return <section className="m-4 rounded border border-border p-3"><button type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}>Disk usage</button>{open && <div className="mt-3 space-y-3">
   <p>Measure selected locations and see what remains unexplained. Scans do not remove files.</p>
+  <DiskHomeScan unit={unit} />
   <div className="break-all"><h3>Scan scope</h3><p>Repository folders: {dirsError ? "Unavailable" : dirs === undefined ? "Loading…" : dirs.length ? dirs.join(", ") : "None configured"}. Change these in Settings.</p>{dirsError ? <p role="alert">The saved repository folders could not be read{dirsReason ? `: ${dirsReason}` : ""}. <button type="button" onClick={() => void retryDirs()}>Retry reading folders</button></p> : null}<p>External folders are included only when saved in Settings → Cleanup. Additional locations include developer caches, toolchains, archives and temporary build folders when available; ownership may be unknown.</p><p>This inventory covers all selected folders, regardless of the sidebar filter. Worktree and artifact lists show logical sizes and overlap; do not add their totals to this inventory.</p></div>
   {error && <p role="alert">Disk measurement unavailable: {error}</p>}{status?.error && <p role="alert">{status.error}</p>}{revealError && <p role="alert">{revealError}</p>}
   {historyUnreadable > 0 && <p role="status">{historyUnreadable === 1 ? "1 saved measurement could not be read and is not shown." : `${historyUnreadable} saved measurements could not be read and are not shown.`}</p>}

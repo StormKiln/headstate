@@ -1,0 +1,211 @@
+import { useEffect, useRef } from "react";
+import { useDiskHomeScan, hasRows } from "../api/useDiskHomeScan";
+import { IS_MOBILE_BUILD } from "@/lib/target";
+import { size, time, type DiskUnit } from "../lib/diskFormat";
+import { DiskScanResults } from "./DiskScanResults";
+import { PROTECTED_CONSENT_SENTENCE, PROTECTED_CONSENT_VERSION } from "./homeScanConsent";
+import type { HomeReconciliation, HomeScan } from "../types/disk";
+
+const VANISHED_SHOWN = 100;
+const MUTED = "text-[#8b949e]";
+const PRIMARY = "tap-target rounded border border-[#30363d] px-3 py-1 text-sm text-[#58a6ff] hover:bg-[#21262d] disabled:opacity-60";
+
+function statusLine(scan: HomeScan, unit: DiskUnit, incomplete: number): string {
+  const measured = size(scan.measured, unit);
+  if (scan.status === "complete") {
+    return scan.measured_complete
+      ? `Scan finished. ${measured} measured.`
+      : `Scan finished. At least ${measured} measured; ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured.`;
+  }
+  switch (scan.status) {
+    case "canceled":
+      return "Scan cancelled. Showing what was measured.";
+    case "paused":
+      return "Scan stopped at its time limit. Showing what was measured.";
+    case "interrupted":
+      return "A previous scan was interrupted. Showing what it measured.";
+    default:
+      return scan.stop_reason === "memory-limit"
+        ? "Scan stopped at its memory limit. Showing what was measured."
+        : "Scan did not finish. Showing what was measured.";
+  }
+}
+
+function Reconciliation({ r, scan, unit }: { r: HomeReconciliation; scan: HomeScan; unit: DiskUnit }) {
+  const value = r.unexplained;
+  const negative = value !== null && BigInt(value) < 0n;
+  return (
+    <div data-testid="disk-scan-reconciliation" className="space-y-1 text-sm">
+      {value !== null ? (
+        <p>
+          {negative ? `${size((-BigInt(value)).toString(), unit)} over reported usage` : `${size(value, unit)} unexplained`} after both scans.
+          {r.drift !== null ? ` Disk usage changed by ${size(r.drift, unit)} between the two scans.` : ""}
+        </p>
+      ) : null}
+      <p className={MUTED}>{r.note}</p>
+      {r.includes_unmeasured && !r.note.includes("not measured") && <p className={MUTED}>Includes folders that were not measured (listed below).</p>}
+      <p className={`text-xs ${MUTED}`}>
+        {r.inventory_finished_at !== null ? `Disk usage inventory ${time(r.inventory_finished_at)} · ` : ""}Home scan {time(scan.finished_at)}
+      </p>
+    </div>
+  );
+}
+
+export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
+  const h = useDiskHomeScan();
+  const { capabilities, read, status } = h;
+  const running = status?.running === true;
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    // Start becomes Cancel: keep keyboard focus where the action moved.
+    if (running && !wasRunning.current && cancelRef.current && document.activeElement === document.body) cancelRef.current.focus();
+    wasRunning.current = running;
+  }, [running]);
+
+  const shown = read?.scan ?? read?.interrupted ?? null;
+  const live = running && !hasRows(shown) && h.previous !== null;
+  const scan = live ? h.previous : shown;
+  const supported = IS_MOBILE_BUILD || capabilities?.supported !== false;
+  const incomplete = scan ? scan.not_measured.filter((n) => n.affects_completeness).length : 0;
+  const optIn = !IS_MOBILE_BUILD && capabilities?.opt_in_available === true;
+  const consented = capabilities?.settings.protected_consent === PROTECTED_CONSENT_VERSION;
+  const failedToStart = status?.error ? `Home scan could not start: ${status.error}.` : null;
+  const startError = h.actionError ? `Home scan could not start: ${h.actionError}` : null;
+
+  return (
+    <section data-testid="disk-scan-card" className="space-y-3 rounded-md border border-[#30363d] bg-[#161b22] p-3 text-sm">
+      <h3 className="text-sm font-semibold text-[#e6edf3]">Where your disk space goes</h3>
+      {IS_MOBILE_BUILD && <p>Start or stop the home scan on the desktop.</p>}
+      {capabilities && !capabilities.supported && <p>{capabilities.unsupported_reason ?? "Home scan is not available on this platform."}</p>}
+      {h.capabilitiesError && <p role="alert">Home scan availability could not be read: {h.capabilitiesError}</p>}
+
+      {optIn && (
+        <div>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={consented}
+              disabled={running}
+              aria-describedby="disk-scan-consent"
+              data-testid="disk-scan-protected-toggle"
+              onChange={(e) => void h.setProtected(e.target.checked)}
+            />
+            Include Desktop, Documents, Downloads and iCloud Drive
+          </label>
+          <p id="disk-scan-consent" className={`text-xs ${MUTED}`}>
+            {PROTECTED_CONSENT_SENTENCE} Declining leaves that folder not measured.
+          </p>
+          {h.consentError && <p role="alert">{h.consentError}</p>}
+        </div>
+      )}
+
+      {!IS_MOBILE_BUILD && supported && (
+        <div className="flex flex-wrap gap-2">
+          {running ? (
+            <button ref={cancelRef} type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-cancel" onClick={() => void h.cancel()}>
+              Cancel scan
+            </button>
+          ) : scan === null ? (
+            read === undefined && !h.readError ? null : (
+              <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start()}>
+                Scan home folder
+              </button>
+            )
+          ) : (
+            <>
+              {status?.resumable && scan.status === "paused" && (
+                <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-continue" onClick={() => void h.start()}>
+                  Continue scan
+                </button>
+              )}
+              <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start()}>
+                Scan again
+              </button>
+            </>
+          )}
+          {!running && status?.error_kind === "failed" && (
+            <button type="button" className={PRIMARY} disabled={h.busy} onClick={() => void h.start()}>
+              Try again
+            </button>
+          )}
+        </div>
+      )}
+
+      {running && (
+        <p role="status" data-testid="disk-scan-progress">
+          <span className="sr-only">Scanning your home folder.</span>
+          <span aria-hidden="true">
+            Scanning {status?.current_path ?? "your home folder"}: {status?.visited.toLocaleString() ?? 0} entries checked.
+            {status?.found ? ` At least ${size(status.found, unit)} found so far.` : ""}
+          </span>
+        </p>
+      )}
+      {failedToStart && <p role="alert">{failedToStart}</p>}
+      {startError && <p role="alert">{startError}</p>}
+      {read?.running_elsewhere && <p>Another Headstate window may be scanning.</p>}
+      {read && read.unreadable > 0 && (
+        <p role="status">{read.unreadable === 1 ? "1 saved scan result could not be read and is not shown." : `${read.unreadable} saved scan results could not be read and are not shown.`}</p>
+      )}
+      {read?.volume_changed && <p>This result is from a different disk than your home folder is on now.</p>}
+
+      {read === undefined && !h.readError && (
+        <div aria-busy="true" className="space-y-2">
+          <p>Loading the last scan</p>
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-10 rounded-md bg-[#21262d]" />
+          ))}
+        </div>
+      )}
+      {h.readError && (
+        <p role="alert">
+          {IS_MOBILE_BUILD ? `Could not read the last scan from your desktop: ${h.readError}` : `Could not read the last scan: ${h.readError}`}
+        </p>
+      )}
+      {read !== undefined && scan === null && !running && !failedToStart && (
+        <div>
+          <p>No home scan yet.</p>
+          <p className={MUTED}>Reads folder sizes in your home folder. Nothing is removed.</p>
+        </div>
+      )}
+
+      {scan !== null && (
+        <>
+          {live && (
+            <p>
+              Previous scan from {time(scan.finished_at)}. A new scan is running.
+            </p>
+          )}
+          {!live && <p className={MUTED}>Home folder · {scan.home} · Scanned {time(scan.finished_at)}</p>}
+          {!hasRows(scan) ? (
+            <p role="alert">Nothing could be measured. {scan.not_measured[0]?.reason ?? "Scan again."}</p>
+          ) : (
+            <>
+              {!live && <p role="status">{statusLine(scan, unit, incomplete)}</p>}
+              {!live && scan.status !== "complete" && (
+                <p>At least {size(scan.measured, unit)} measured.{incomplete > 0 ? ` ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured.` : ""}</p>
+              )}
+              <p className={`text-xs ${MUTED}`}>
+                Sizes are the space each folder occupies, not the space you will get back. Cloned files and hard links shared elsewhere can free less. Headstate does not remove files or run these commands.
+              </p>
+              {scan.categories.length === 0 && scan.other_folders.rows.length === 0 && scan.large_files.rows.length === 0 && (
+                <p>
+                  No folder or file over {size(scan.thresholds.large_file, unit).replace(".0 ", " ")} found in the measured part of your home folder.
+                  {scan.measured_complete ? "" : ` At least this much is true; ${incomplete} folders were not measured.`}
+                </p>
+              )}
+              {scan.vanished >= VANISHED_SHOWN && <p className={MUTED}>{scan.vanished} items were removed while the scan ran.</p>}
+              {read?.reconciliation && !live && <Reconciliation r={read.reconciliation} scan={scan} unit={unit} />}
+              <DiskScanResults
+                scan={scan}
+                unit={unit}
+                managedInventory={read?.managed_inventory ?? []}
+                optInHint={optIn && !consented && scan.not_measured.some((n) => n.kind === "protected")}
+              />
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

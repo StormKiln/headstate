@@ -90,3 +90,130 @@ export interface DiskHistory {
     observations: DiskObservation[];
     unreadable: number;
 }
+
+/** The home scan. Byte counts are decimal strings; `null` is "not measured", never 0. */
+export interface HomeGuidanceCommand {
+    text: string;
+    removes: string;
+    recreated_by: string;
+    source: string;
+}
+export interface HomeGuidance {
+    text: string;
+    commands: HomeGuidanceCommand[];
+    link_view: string | null;
+}
+export interface HomePathRow {
+    path: string;
+    allocated: string | null;
+    state: "complete" | "measuring" | "partial";
+    items: number;
+    modified: number | null;
+    shares_hard_links: boolean;
+}
+export interface HomeCategory {
+    id: string;
+    name: string;
+    safety: "rebuildable" | "review-first" | "not-reclaimable";
+    allocated: string | null;
+    state: "complete" | "measuring" | "partial";
+    paths: HomePathRow[];
+    paths_total: number;
+    facts: string[];
+    guidance: HomeGuidance;
+}
+export interface HomeRanked {
+    rows: HomePathRow[];
+    over_threshold: number;
+    over_threshold_exact: boolean;
+    rest: string;
+}
+export interface HomeManagedRow {
+    kind: string;
+    label: string;
+    paths: string[];
+    source: "home" | "inventory";
+    allocated: string | null;
+    complete: boolean;
+    view: string | null;
+    reason: string | null;
+}
+export interface HomeNotMeasured {
+    path: string;
+    kind: string;
+    reason: string;
+    affects_completeness: boolean;
+}
+export interface HomeScan {
+    schema_version: number;
+    id: string;
+    platform: string;
+    home: string;
+    volume: DiskVolume;
+    used_at_start: string | null;
+    method: string;
+    configuration: {
+        inventory_configuration: string;
+        pruned: string[];
+        unresolved_protected: string[];
+        protected_opted_in: boolean;
+        overlap: boolean;
+    };
+    started_at: number;
+    finished_at: number;
+    status: "complete" | "partial" | "canceled" | "paused" | "interrupted";
+    stop_reason: string | null;
+    visited: number;
+    vanished: number;
+    measured: string;
+    measured_complete: boolean;
+    categories: HomeCategory[];
+    other_folders: HomeRanked;
+    large_files: HomeRanked;
+    below_threshold: string;
+    managed: HomeManagedRow[];
+    not_measured: HomeNotMeasured[];
+    links_skipped: number;
+    thresholds: { large_file: string; other_folder: string; large_files_top: number; other_folders_top: number };
+    save_error: string | null;
+}
+export interface HomeReconciliation {
+    volume_used: string | null;
+    used_at: number | null;
+    inventory_observation_id: string | null;
+    inventory_finished_at: number | null;
+    inventory_measured: string | null;
+    drift: string | null;
+    unexplained: string | null;
+    includes_unmeasured: boolean;
+    note: string;
+}
+export interface HomeRead {
+    scan: HomeScan | null;
+    reconciliation: HomeReconciliation | null;
+    interrupted: HomeScan | null;
+    running_elsewhere: boolean;
+    managed_inventory: HomeManagedRow[];
+    unreadable: number;
+    volume_changed: boolean;
+}
+export interface HomeStatus {
+    run_id: string | null;
+    running: boolean;
+    phase: string | null;
+    visited: number;
+    current_path: string | null;
+    found: string | null;
+    resumable: boolean;
+    error: string | null;
+    error_kind: string | null;
+}
+export interface HomeCapabilities {
+    platform: string;
+    supported: boolean;
+    unsupported_reason: string | null;
+    protected_folders: { path: string; always_excluded: boolean }[];
+    opt_in_available: boolean;
+    consent_version: number;
+    settings: { protected_consent: number };
+}

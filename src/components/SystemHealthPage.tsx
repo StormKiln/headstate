@@ -1,4 +1,5 @@
 import { DiskUsagePanel } from "./DiskUsagePanel";
+import { useReclaimTargets } from "./reclaimTargets";
 import { useMemo, useState } from "react";
 import {
   NET_PROCESSES_POLL_MS,
@@ -9,7 +10,6 @@ import {
   useHealthAlerts,
   useBackgroundHealth,
   useSystemHealthHistory,
-  useUiPrefs,
 } from "@/api/hooks";
 import { QueryError } from "./QueryError";
 import { errorMessage } from "@/lib/queryErrorMessage";
@@ -55,7 +55,7 @@ import { BackgroundHealthNotice, BackgroundTaskStates } from "./BackgroundHealth
 import { copyText } from "@/lib/clipboard";
 import { IS_MOBILE_BUILD } from "@/lib/target";
 import { useConnectionState } from "@/api/connection";
-import { type HealthPage, type View, useFilters } from "@/store/filters";
+import { type HealthPage, useFilters } from "@/store/filters";
 import { healthPagesFor } from "./healthPages";
 import { useIsMobile } from "@/lib/useIsMobile";
 import { ChevronLeft } from "lucide-react";
@@ -2549,20 +2549,7 @@ function DiskDetail({ sample: s }: { sample: HealthSample }) {
 /// every target is hidden the whole signpost goes, rather than leaving a
 /// sentence promising links that are not there.
 function ReclaimSignpost() {
-  const setView = useFilters((f) => f.setView);
-  const { prefs } = useUiPrefs();
-  const hidden = new Set(prefs?.hidden_views ?? []);
-
-  // Three views and not four: virtualenvs are a SECTION of the Artifacts
-  // page (`ArtifactsPage` renders `VenvSection`), not a view of their own,
-  // so a fourth link would be a second name for the same destination.
-  // Named in the Artifacts entry's own wording instead.
-  const targets: ReadonlyArray<{ view: View; label: string; what: string }> = [
-    { view: "worktrees", label: "Worktrees", what: "agent worktrees and their build output" },
-    { view: "artifacts", label: "Artifacts", what: "build directories and Poetry virtualenvs" },
-    { view: "docker", label: "Docker", what: "images, volumes and build cache" },
-  ];
-  const offered = targets.filter((t) => !hidden.has(t.view));
+  const { setView, offered } = useReclaimTargets();
   if (offered.length === 0) return null;
 
   return (
