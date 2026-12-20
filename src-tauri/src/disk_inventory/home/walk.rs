@@ -1,0 +1,1036 @@
+//! The home walker: an iterative post-order DFS that holds no per-entry state.
+//! It never follows links, never opens a cloud item, and keeps what it found
+//! when a budget runs out.
+use super::{
+    model::*,
+    rules::{component_key, Os, Rules, Safety, MAC_PRIVACY_FOLDERS, PROTECTED_FOLDERS},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+pub const RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+pub const OFFLINE: u32 = 0x1000;
+pub const DIRECTORY: u32 = 0x10;
+pub const REPARSE_POINT: u32 = 0x400;
+const MAX_NOTES: usize = 1000;
+/// Categories whose direct children are rows of their own ("per-app" rows).
+const CHILD_ROWS: &[&str] = &["app-caches"];
+
+/// What the directory listing says about an entry, before anything is opened.
+/// Always zero on Unix; on Windows it comes from the find data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hint {
+    pub attrs: u32,
+    pub name_surrogate: bool,
+}
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: OsString,
+    pub hint: Hint,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+#[derive(Debug, Clone)]
+pub struct Stat {
+    pub kind: StatKind,
+    pub identity: String,
+    pub volume: String,
+    pub allocated: Option<u64>,
+    pub links: u64,
+    pub modified: Option<i64>,
+    /// macOS `SF_DATALESS`: the item has no local bytes.
+    pub dataless: bool,
+    /// A Windows reparse attribute seen by the handle query.
+    pub reparse: bool,
+}
+/// The filesystem seam. `lstat` never follows links.
+pub trait Fs: Send + Sync {
+    fn lstat(&self, path: &Path) -> io::Result<Stat>;
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Protected,
+    OtherVolume,
+    OutOfScope,
+    CloudPlaceholder,
+    CloudFolder,
+    CloudFile,
+    Denied,
+    Permission,
+    Unreadable,
+    NotReached,
+    Limit,
+}
+impl Kind {
+    pub const ALL: [Kind; 11] = [
+        Kind::Protected,
+        Kind::OtherVolume,
+        Kind::OutOfScope,
+        Kind::CloudPlaceholder,
+        Kind::CloudFolder,
+        Kind::CloudFile,
+        Kind::Denied,
+        Kind::Permission,
+        Kind::Unreadable,
+        Kind::NotReached,
+        Kind::Limit,
+    ];
+    /// The one place completeness is decided. No kind that can hold bytes on
+    /// this volume is an exclusion: exclusions are things that are not on
+    /// this volume, declared scope, and items with no local representation.
+    pub const fn affects_completeness(self) -> bool {
+        match self {
+            Kind::Protected | Kind::OtherVolume | Kind::OutOfScope | Kind::CloudPlaceholder => {
+                false
+            }
+            Kind::CloudFolder
+            | Kind::CloudFile
+            | Kind::Denied
+            | Kind::Permission
+            | Kind::Unreadable
+            | Kind::NotReached
+            | Kind::Limit => true,
+        }
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Kind::Protected => "protected",
+            Kind::OtherVolume => "other-volume",
+            Kind::OutOfScope => "out-of-scope",
+            Kind::CloudPlaceholder => "cloud-placeholder",
+            Kind::CloudFolder => "cloud-folder",
+            Kind::CloudFile => "cloud-file",
+            Kind::Denied => "denied",
+            Kind::Permission => "permission",
+            Kind::Unreadable => "unreadable",
+            Kind::NotReached => "not-reached",
+            Kind::Limit => "limit",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub large_file: u64,
+    pub other_folder: u64,
+    pub large_top: usize,
+    pub other_top: usize,
+    pub memory: u64,
+    pub depth: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            large_file: 1 << 30,
+            other_folder: 1 << 30,
+            large_top: 50,
+            other_top: 25,
+            memory: 512 << 20,
+            depth: 64,
+        }
+    }
+}
+
+/// Decides whether a folder is a manifest-backed build folder.
+pub type ManifestRule = Box<dyn Fn(&Path, &str) -> Option<&'static str> + Send + Sync>;
+
+pub struct WalkConfig {
+    pub os: Os,
+    pub home: PathBuf,
+    pub rules: Rules,
+    /// The effective macOS opt-in, decided once by the controller.
+    pub opt_in: bool,
+    /// Directory identities the inventory already measures.
+    pub prune: HashSet<String>,
+    pub limits: Limits,
+    /// Decides "manifest-backed build folder"; tests replace it.
+    pub manifest: ManifestRule,
+}
+impl WalkConfig {
+    pub fn new(os: Os, home: PathBuf, rules: Rules) -> Self {
+        Self {
+            os,
+            home,
+            rules,
+            opt_in: false,
+            prune: HashSet::new(),
+            limits: Limits::default(),
+            manifest: Box::new(super::super::discovery::manifest_build_output),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Paused,
+    Canceled,
+    MemoryLimit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    None,
+    Row(usize),
+    Managed(usize),
+}
+struct Row {
+    category: String,
+    safety: Safety,
+    path: PathBuf,
+    bytes: u64,
+    items: u64,
+    modified: Option<i64>,
+    shares: bool,
+    open: bool,
+}
+struct Managed {
+    kind: &'static str,
+    label: &'static str,
+    view: Option<&'static str>,
+    paths: Vec<String>,
+    bytes: u64,
+    open: u32,
+}
+struct Candidate {
+    path: String,
+    bytes: u64,
+    modified: Option<i64>,
+}
+struct Frame {
+    path: PathBuf,
+    entries: Vec<Entry>,
+    next: usize,
+    owner: Owner,
+    row: Option<usize>,
+    managed: Option<usize>,
+    child_rows: bool,
+    un: u64,
+    qualified: bool,
+    cloud_files: u64,
+    dataless_files: u64,
+    modified: Option<i64>,
+    mem: u64,
+}
+
+pub struct HomeWalk {
+    cfg: WalkConfig,
+    root_volume: String,
+    frames: Vec<Frame>,
+    rows: Vec<Row>,
+    managed: Vec<Managed>,
+    managed_by_key: HashMap<Vec<String>, usize>,
+    rule_by_key: HashMap<Vec<String>, usize>,
+    protected: Vec<(Vec<String>, bool)>,
+    privacy: Vec<Vec<String>>,
+    seen_dirs: HashSet<String>,
+    hard: HashSet<String>,
+    notes: Vec<NotMeasured>,
+    pruned: Vec<String>,
+    large: Vec<Candidate>,
+    large_over: u64,
+    large_rest: u64,
+    other: Vec<Candidate>,
+    other_over: u64,
+    other_rest: u64,
+    below: u64,
+    total: u64,
+    visited: u64,
+    vanished: u64,
+    links: u64,
+    memory: u64,
+    halted: Option<Outcome>,
+    done: bool,
+    current: Option<String>,
+}
+
+fn safety_str(s: Safety) -> &'static str {
+    match s {
+        Safety::Rebuildable => "rebuildable",
+        Safety::ReviewFirst => "review-first",
+        Safety::NotReclaimable => "not-reclaimable",
+    }
+}
+fn newer(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    a.max(b)
+}
+fn plural(n: u64) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+fn offer(list: &mut Vec<Candidate>, cap: usize, cand: Candidate, rest: &mut u64) {
+    list.push(cand);
+    list.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    if list.len() > cap {
+        if let Some(evicted) = list.pop() {
+            *rest += evicted.bytes;
+        }
+    }
+}
+
+impl HomeWalk {
+    /// Reads the home root. An error here is an error, not "vanished".
+    pub fn start(cfg: WalkConfig, fs: &dyn Fs) -> Result<Self, String> {
+        let stat = fs
+            .lstat(&cfg.home)
+            .map_err(|e| format!("The home folder could not be read: {e}"))?;
+        if stat.kind != StatKind::Dir {
+            return Err("The home folder is not a folder.".into());
+        }
+        let entries = fs
+            .list_dir(&cfg.home)
+            .map_err(|e| format!("The home folder could not be listed: {e}"))?;
+        let os = cfg.os;
+        let key = |rel: &str| component_key(os, &cfg.home.join(rel));
+        let managed: Vec<Managed> = cfg
+            .rules
+            .managed
+            .iter()
+            .map(|m| Managed {
+                kind: m.kind,
+                label: m.label,
+                view: m.view,
+                paths: vec![],
+                bytes: 0,
+                open: 0,
+            })
+            .collect();
+        let mut walk = Self {
+            root_volume: stat.volume.clone(),
+            managed_by_key: cfg
+                .rules
+                .managed
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (component_key(os, &m.path), i))
+                .collect(),
+            rule_by_key: cfg
+                .rules
+                .rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.key.clone(), i))
+                .collect(),
+            protected: PROTECTED_FOLDERS
+                .iter()
+                .map(|p| (key(p.rel), p.always_excluded))
+                .collect(),
+            privacy: MAC_PRIVACY_FOLDERS.iter().map(|rel| key(rel)).collect(),
+            frames: vec![],
+            rows: vec![],
+            managed,
+            seen_dirs: HashSet::from([stat.identity]),
+            hard: HashSet::new(),
+            notes: vec![],
+            pruned: vec![],
+            large: vec![],
+            large_over: 0,
+            large_rest: 0,
+            other: vec![],
+            other_over: 0,
+            other_rest: 0,
+            below: 0,
+            total: 0,
+            visited: 0,
+            vanished: 0,
+            links: 0,
+            memory: 0,
+            halted: None,
+            done: false,
+            current: None,
+            cfg,
+        };
+        let home = walk.cfg.home.clone();
+        walk.push_frame(home, entries, Owner::None, None, None, false);
+        Ok(walk)
+    }
+
+    pub fn visited(&self) -> u64 {
+        self.visited
+    }
+    pub fn current_path(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    pub fn batch(
+        &mut self,
+        fs: &dyn Fs,
+        steps: usize,
+        time: Duration,
+        stop: &AtomicBool,
+    ) -> Outcome {
+        let started = Instant::now();
+        let mut taken = 0usize;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Outcome::Canceled;
+            }
+            if let Some(halt) = self.halted {
+                return halt;
+            }
+            if self.frames.is_empty() {
+                self.done = true;
+                return Outcome::Done;
+            }
+            if taken >= steps || started.elapsed() >= time {
+                return Outcome::Paused;
+            }
+            self.step(fs);
+            taken += 1;
+        }
+    }
+
+    fn note(&mut self, path: &Path, kind: Kind, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.memory += (path.as_os_str().len() + reason.len() + 64) as u64;
+        if self.notes.len() < MAX_NOTES - 1 {
+            self.notes.push(NotMeasured {
+                path: path.display().to_string(),
+                kind: kind.as_str().into(),
+                reason,
+                affects_completeness: kind.affects_completeness(),
+            });
+        } else if self.notes.len() == MAX_NOTES - 1 {
+            self.notes.push(NotMeasured {
+                path: String::new(),
+                kind: Kind::Limit.as_str().into(),
+                reason: "More than 999 folders were not measured; the rest are not listed.".into(),
+                affects_completeness: true,
+            });
+        }
+    }
+
+    fn push_frame(
+        &mut self,
+        path: PathBuf,
+        entries: Vec<Entry>,
+        owner: Owner,
+        row: Option<usize>,
+        managed: Option<usize>,
+        child_rows: bool,
+    ) -> bool {
+        let mem = path.as_os_str().len() as u64
+            + 160
+            + entries
+                .iter()
+                .map(|e| e.name.len() as u64 + 40)
+                .sum::<u64>();
+        if self.memory + mem > self.cfg.limits.memory {
+            self.halted = Some(Outcome::MemoryLimit);
+            self.note(
+                &path,
+                Kind::NotReached,
+                "Stopped because the scan reached its memory limit.",
+            );
+            return false;
+        }
+        self.memory += mem;
+        if let Some(r) = row {
+            self.rows[r].open = true;
+        }
+        if let Some(m) = managed {
+            self.managed[m].open += 1;
+            self.managed[m].paths.push(path.display().to_string());
+        }
+        self.frames.push(Frame {
+            path,
+            entries,
+            next: 0,
+            owner,
+            row,
+            managed,
+            child_rows,
+            un: 0,
+            qualified: false,
+            cloud_files: 0,
+            dataless_files: 0,
+            modified: None,
+            mem,
+        });
+        true
+    }
+
+    fn step(&mut self, fs: &dyn Fs) {
+        let top = self.frames.len() - 1;
+        let frame = &mut self.frames[top];
+        if frame.next >= frame.entries.len() {
+            self.pop();
+            return;
+        }
+        let entry = &frame.entries[frame.next];
+        let (name, hint) = (entry.name.clone(), entry.hint);
+        frame.next += 1;
+        let path = frame.path.join(&name);
+        self.visited += 1;
+        self.current = Some(path.display().to_string());
+        if self.classify_hint(&path, hint, top) {
+            return;
+        }
+        let stat = match fs.lstat(&path) {
+            Ok(stat) => stat,
+            Err(e) => return self.entry_error(&path, &e, "could not be read"),
+        };
+        match stat.kind {
+            StatKind::Symlink => self.links += 1,
+            StatKind::Dir if stat.reparse => self.note(
+                &path,
+                Kind::Unreadable,
+                "Changed into a reparse point after it was listed; not entered.",
+            ),
+            StatKind::Dir => self.enter_dir(fs, path, &stat, top),
+            StatKind::File => self.count_file(&path, &stat, top),
+            StatKind::Other => {}
+        }
+    }
+
+    /// The Windows hint table. Returns true when the entry is settled without
+    /// opening it. All zero on Unix, so it falls through.
+    fn classify_hint(&mut self, path: &Path, hint: Hint, top: usize) -> bool {
+        let a = hint.attrs;
+        if hint.name_surrogate {
+            self.links += 1;
+            return true;
+        }
+        if a & RECALL_ON_OPEN != 0 {
+            self.note(
+                path,
+                Kind::CloudPlaceholder,
+                "Not stored on this computer (cloud placeholder); not opened.",
+            );
+            return true;
+        }
+        let dir = a & DIRECTORY != 0;
+        if dir && a & (RECALL_ON_DATA_ACCESS | REPARSE_POINT) != 0 {
+            let reason = if a & RECALL_ON_DATA_ACCESS != 0 {
+                "Partly stored in the cloud. Headstate does not open it, so nothing is downloaded."
+            } else {
+                "A Windows reparse folder (for example a cloud-sync folder); not entered."
+            };
+            self.note(path, Kind::CloudFolder, reason);
+            return true;
+        }
+        if !dir && a & (RECALL_ON_DATA_ACCESS | OFFLINE) != 0 {
+            self.frames[top].cloud_files += 1;
+            return true;
+        }
+        false
+    }
+
+    fn entry_error(&mut self, path: &Path, e: &io::Error, what: &str) {
+        match e.kind() {
+            io::ErrorKind::NotFound => self.vanished += 1,
+            io::ErrorKind::PermissionDenied => self.permission(path),
+            _ => self.note(path, Kind::Unreadable, format!("{what}: {e}")),
+        }
+    }
+
+    fn permission(&mut self, path: &Path) {
+        if self.cfg.os == Os::Macos {
+            let key = component_key(self.cfg.os, path);
+            if self.privacy.contains(&key) {
+                return self.note(path, Kind::Protected, "macOS protects this folder; Headstate cannot read it without Full Disk Access.");
+            }
+            self.note(path, Kind::Denied, "Permission denied.");
+        } else {
+            self.note(path, Kind::Permission, "Permission denied.");
+        }
+    }
+
+    fn count_file(&mut self, path: &Path, stat: &Stat, top: usize) {
+        if stat.dataless && self.cfg.os == Os::Macos {
+            self.frames[top].dataless_files += 1;
+            return;
+        }
+        if stat.volume != self.root_volume {
+            return;
+        }
+        let Some(bytes) = stat.allocated else {
+            return self.note(path, Kind::Unreadable, "The size on disk is not available.");
+        };
+        let shares = stat.links > 1;
+        if shares {
+            self.memory += stat.identity.len() as u64 + 48;
+            if !self.hard.insert(stat.identity.clone()) {
+                if let Owner::Row(r) = self.frames[top].owner {
+                    self.rows[r].shares = true;
+                }
+                return;
+            }
+        }
+        self.total += bytes;
+        let owner = self.frames[top].owner;
+        match owner {
+            Owner::Row(r) => {
+                let row = &mut self.rows[r];
+                row.bytes += bytes;
+                row.items += 1;
+                row.shares |= shares;
+                row.modified = newer(row.modified, stat.modified);
+            }
+            Owner::Managed(m) => self.managed[m].bytes += bytes,
+            Owner::None if bytes >= self.cfg.limits.large_file => {
+                self.large_over += 1;
+                self.memory += path.as_os_str().len() as u64 + 80;
+                let cand = Candidate {
+                    path: path.display().to_string(),
+                    bytes,
+                    modified: stat.modified,
+                };
+                offer(
+                    &mut self.large,
+                    self.cfg.limits.large_top,
+                    cand,
+                    &mut self.large_rest,
+                );
+            }
+            Owner::None => {
+                let frame = &mut self.frames[top];
+                frame.un += bytes;
+                frame.modified = newer(frame.modified, stat.modified);
+            }
+        }
+    }
+
+    fn protected_check(&mut self, path: &Path) -> bool {
+        if self.cfg.os != Os::Macos {
+            return false;
+        }
+        let key = component_key(self.cfg.os, path);
+        let Some(&(_, always)) = self.protected.iter().find(|(k, _)| *k == key) else {
+            return false;
+        };
+        if !self.cfg.opt_in {
+            self.note(
+                path,
+                Kind::Protected,
+                "macOS protects this folder; Headstate does not open it.",
+            );
+        } else if always {
+            self.note(
+                path,
+                Kind::OutOfScope,
+                "Other apps' data and iCloud sync folders are not measured.",
+            );
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn enter_dir(&mut self, fs: &dyn Fs, path: PathBuf, stat: &Stat, top: usize) {
+        if stat.volume != self.root_volume {
+            return self.note(
+                &path,
+                Kind::OtherVolume,
+                "Another filesystem begins here; it is not measured.",
+            );
+        }
+        self.memory += stat.identity.len() as u64 + 48;
+        if !self.seen_dirs.insert(stat.identity.clone()) {
+            return;
+        }
+        if stat.dataless && self.cfg.os == Os::Macos {
+            return self.note(
+                &path,
+                Kind::CloudPlaceholder,
+                "Not downloaded from the cloud; not opened.",
+            );
+        }
+        if self.protected_check(&path) {
+            return;
+        }
+        if self.cfg.prune.contains(&stat.identity) {
+            self.pruned.push(path.display().to_string());
+            return;
+        }
+        if self.frames.len() >= self.cfg.limits.depth {
+            return self.note(&path, Kind::Limit, "Too deeply nested to measure.");
+        }
+        let entries = match fs.list_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) => return self.entry_error(&path, &e, "could not be listed"),
+        };
+        let (owner, row, managed, child_rows) = self.owner_for(&path, top);
+        self.push_frame(path, entries, owner, row, managed, child_rows);
+    }
+
+    /// (owner, row created here, managed slot, children get their own rows)
+    fn owner_for(
+        &mut self,
+        path: &Path,
+        top: usize,
+    ) -> (Owner, Option<usize>, Option<usize>, bool) {
+        let key = component_key(self.cfg.os, path);
+        if let Some(&m) = self.managed_by_key.get(&key) {
+            return (Owner::Managed(m), None, Some(m), false);
+        }
+        if let Some(&i) = self.rule_by_key.get(&key) {
+            let rule = &self.cfg.rules.rules[i];
+            let (category, safety) = (rule.category.clone(), rule.safety);
+            let child_rows = CHILD_ROWS.contains(&category.as_str());
+            let r = self.new_row(category, safety, path);
+            return (Owner::Row(r), Some(r), None, child_rows);
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(parent) = path.parent() {
+            if (self.cfg.manifest)(parent, &name).is_some() {
+                let r = self.new_row("build-output".into(), Safety::Rebuildable, path);
+                return (Owner::Row(r), Some(r), None, false);
+            }
+        }
+        let parent = &self.frames[top];
+        if parent.child_rows {
+            if let Some(pr) = parent.row {
+                let (category, safety) = (self.rows[pr].category.clone(), self.rows[pr].safety);
+                let r = self.new_row(category, safety, path);
+                return (Owner::Row(r), Some(r), None, false);
+            }
+        }
+        (parent.owner, None, None, false)
+    }
+
+    fn new_row(&mut self, category: String, safety: Safety, path: &Path) -> usize {
+        self.memory += path.as_os_str().len() as u64 + 120;
+        self.rows.push(Row {
+            category,
+            safety,
+            path: path.to_path_buf(),
+            bytes: 0,
+            items: 0,
+            modified: None,
+            shares: false,
+            open: true,
+        });
+        self.rows.len() - 1
+    }
+
+    fn pop(&mut self) {
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        self.memory = self.memory.saturating_sub(frame.mem);
+        if frame.cloud_files > 0 {
+            let reason = format!(
+                "{} partly stored in the cloud; not opened.",
+                plural(frame.cloud_files)
+            );
+            self.note(&frame.path, Kind::CloudFile, reason);
+        }
+        if frame.dataless_files > 0 {
+            let reason = format!(
+                "{} not downloaded from the cloud.",
+                plural(frame.dataless_files)
+            );
+            self.note(&frame.path, Kind::CloudPlaceholder, reason);
+        }
+        if let Some(r) = frame.row {
+            self.rows[r].open = false;
+        }
+        if let Some(m) = frame.managed {
+            self.managed[m].open -= 1;
+        }
+        let (mut un, mut qualified) = (frame.un, frame.qualified);
+        let is_root = self.frames.is_empty();
+        if frame.owner == Owner::None
+            && !is_root
+            && !qualified
+            && un >= self.cfg.limits.other_folder
+        {
+            self.other_over += 1;
+            self.memory += frame.path.as_os_str().len() as u64 + 80;
+            let cand = Candidate {
+                path: frame.path.display().to_string(),
+                bytes: un,
+                modified: frame.modified,
+            };
+            offer(
+                &mut self.other,
+                self.cfg.limits.other_top,
+                cand,
+                &mut self.other_rest,
+            );
+            un = 0;
+            qualified = true;
+        }
+        match self.frames.last_mut() {
+            Some(parent) => {
+                parent.un += un;
+                parent.qualified |= qualified;
+                parent.modified = newer(parent.modified, frame.modified);
+            }
+            None => self.below += un,
+        }
+    }
+
+    /// A snapshot of what has been measured. `running` is true for the live
+    /// view, where open rows are still being measured rather than cut short.
+    pub fn findings(&self, running: bool) -> Findings {
+        let open_state = if running { "measuring" } else { "partial" };
+        let mut notes = self.notes.clone();
+        let mut below = self.below;
+        for frame in &self.frames {
+            below += frame.un;
+            if !running {
+                notes.push(NotMeasured {
+                    path: frame.path.display().to_string(),
+                    kind: Kind::NotReached.as_str().into(),
+                    reason: "Not reached before the scan stopped.".into(),
+                    affects_completeness: true,
+                });
+            }
+            for (count, kind, text) in [
+                (
+                    frame.cloud_files,
+                    Kind::CloudFile,
+                    "partly stored in the cloud; not opened.",
+                ),
+                (
+                    frame.dataless_files,
+                    Kind::CloudPlaceholder,
+                    "not downloaded from the cloud.",
+                ),
+            ] {
+                if count > 0 {
+                    notes.push(NotMeasured {
+                        path: frame.path.display().to_string(),
+                        kind: kind.as_str().into(),
+                        reason: format!("{} {text}", plural(count)),
+                        affects_completeness: kind.affects_completeness(),
+                    });
+                }
+            }
+        }
+        let complete =
+            self.done && self.halted.is_none() && !notes.iter().any(|n| n.affects_completeness);
+        Findings {
+            visited: self.visited,
+            vanished: self.vanished,
+            measured: self.total.to_string(),
+            measured_complete: complete,
+            categories: self.categories(open_state),
+            other_folders: self.ranked(&self.other, self.other_over, self.other_rest),
+            large_files: self.ranked(&self.large, self.large_over, self.large_rest),
+            below_threshold: below.to_string(),
+            managed: self.managed_rows(),
+            not_measured: notes,
+            links_skipped: self.links,
+            thresholds: Thresholds {
+                large_file: self.cfg.limits.large_file.to_string(),
+                other_folder: self.cfg.limits.other_folder.to_string(),
+                large_files_top: self.cfg.limits.large_top as u32,
+                other_folders_top: self.cfg.limits.other_top as u32,
+            },
+        }
+    }
+
+    fn ranked(&self, list: &[Candidate], over: u64, rest: u64) -> Ranked {
+        let state = if self.done { "complete" } else { "partial" };
+        Ranked {
+            rows: list
+                .iter()
+                .map(|c| PathRow {
+                    path: c.path.clone(),
+                    allocated: Some(c.bytes.to_string()),
+                    state: state.into(),
+                    items: 0,
+                    modified: c.modified,
+                    shares_hard_links: false,
+                })
+                .collect(),
+            over_threshold: over,
+            over_threshold_exact: self.done && self.halted.is_none(),
+            rest: rest.to_string(),
+        }
+    }
+
+    fn categories(&self, open_state: &str) -> Vec<HomeCategory> {
+        let mut out: Vec<HomeCategory> = vec![];
+        for def in &self.cfg.rules.categories {
+            let mut rows: Vec<(&Row, Option<String>)> = self
+                .rows
+                .iter()
+                .filter(|r| r.category == def.id && (r.bytes > 0 || r.open))
+                .map(|r| (r, PathRow::allocated_after(r.bytes, !r.open)))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_by(|a, b| {
+                b.0.bytes
+                    .cmp(&a.0.bytes)
+                    .then_with(|| a.0.path.cmp(&b.0.path))
+            });
+            let known: Vec<u64> = rows
+                .iter()
+                .filter_map(|(r, a)| a.as_ref().map(|_| r.bytes))
+                .collect();
+            let state = if rows.iter().any(|(r, _)| r.open) {
+                open_state
+            } else {
+                "complete"
+            };
+            out.push(HomeCategory {
+                id: def.id.into(),
+                name: def.name.into(),
+                safety: safety_str(rows[0].0.safety).into(),
+                allocated: (!known.is_empty()).then(|| known.iter().sum::<u64>().to_string()),
+                state: state.into(),
+                paths_total: rows.len() as u64,
+                paths: rows
+                    .iter()
+                    .take(25)
+                    .map(|(r, allocated)| PathRow {
+                        path: r.path.display().to_string(),
+                        allocated: allocated.clone(),
+                        state: if r.open { open_state } else { "complete" }.into(),
+                        items: r.items,
+                        modified: r.modified,
+                        shares_hard_links: r.shares,
+                    })
+                    .collect(),
+                facts: def.facts.clone(),
+                guidance: def.guidance.clone(),
+            });
+        }
+        out.sort_by(|a, b| {
+            let size =
+                |c: &HomeCategory| c.allocated.as_deref().and_then(|s| s.parse::<u64>().ok());
+            size(b).cmp(&size(a)).then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
+    fn managed_rows(&self) -> Vec<ManagedRow> {
+        let mut out: Vec<ManagedRow> = vec![];
+        for m in self.managed.iter().filter(|m| !m.paths.is_empty()) {
+            if let Some(row) = out.iter_mut().find(|r| r.kind == m.kind) {
+                row.paths.extend(m.paths.iter().cloned());
+                let sum = row
+                    .allocated
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + m.bytes;
+                row.allocated = Some(sum.to_string());
+                row.complete &= m.open == 0;
+                continue;
+            }
+            out.push(ManagedRow {
+                kind: m.kind.into(),
+                label: m.label.into(),
+                paths: m.paths.clone(),
+                source: "home".into(),
+                allocated: PathRow::allocated_after(m.bytes, m.open == 0),
+                complete: m.open == 0,
+                view: m.view.map(Into::into),
+                reason: None,
+            });
+        }
+        out
+    }
+}
+
+/// The production filesystem.
+pub struct RealFs;
+impl Fs for RealFs {
+    fn lstat(&self, path: &Path) -> io::Result<Stat> {
+        let md = std::fs::symlink_metadata(path)?;
+        let ft = md.file_type();
+        let kind = if ft.is_symlink() {
+            StatKind::Symlink
+        } else if ft.is_dir() {
+            StatKind::Dir
+        } else if ft.is_file() {
+            StatKind::File
+        } else {
+            StatKind::Other
+        };
+        if kind == StatKind::Symlink || kind == StatKind::Other {
+            return Ok(Stat {
+                kind,
+                identity: String::new(),
+                volume: String::new(),
+                allocated: None,
+                links: 1,
+                modified: None,
+                dataless: false,
+                reparse: false,
+            });
+        }
+        let facts = super::super::platform::file_facts_io(path, &md)?;
+        let modified = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
+        Ok(Stat {
+            kind,
+            identity: facts.identity,
+            volume: facts.volume,
+            allocated: facts.allocated,
+            links: facts.links,
+            modified,
+            dataless: dataless(&md),
+            reparse: reparse(&md),
+        })
+    }
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>> {
+        let mut out = vec![];
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            out.push(Entry {
+                name: entry.file_name(),
+                hint: hint_of(&entry)?,
+            });
+        }
+        Ok(out)
+    }
+}
+#[cfg(windows)]
+fn hint_of(entry: &std::fs::DirEntry) -> io::Result<Hint> {
+    use std::os::windows::fs::MetadataExt;
+    // Both come from the find data captured while listing; no handle is opened.
+    Ok(Hint {
+        attrs: entry.metadata()?.file_attributes(),
+        name_surrogate: entry.file_type()?.is_symlink(),
+    })
+}
+#[cfg(not(windows))]
+fn hint_of(_entry: &std::fs::DirEntry) -> io::Result<Hint> {
+    Ok(Hint::default())
+}
+#[cfg(target_os = "macos")]
+fn dataless(md: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    md.st_flags() & SF_DATALESS != 0
+}
+#[cfg(not(target_os = "macos"))]
+fn dataless(_md: &std::fs::Metadata) -> bool {
+    false
+}
+#[cfg(windows)]
+fn reparse(md: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    md.file_attributes() & REPARSE_POINT != 0
+}
+#[cfg(not(windows))]
+fn reparse(_md: &std::fs::Metadata) -> bool {
+    false
+}

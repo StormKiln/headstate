@@ -2,6 +2,9 @@
 //! inventory already measures. Read-only; it removes nothing.
 pub mod model;
 pub mod rules;
+pub mod walk;
 
 #[cfg(test)]
 mod tests_rules;
+#[cfg(test)]
+mod tests_walk;

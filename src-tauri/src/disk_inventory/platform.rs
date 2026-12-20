@@ -26,7 +26,19 @@ pub fn file_facts(_path: &Path, metadata: &Metadata) -> Result<FileFacts, String
 }
 #[cfg(windows)]
 pub fn file_facts(path: &Path, metadata: &Metadata) -> Result<FileFacts, String> {
-    windows::facts(path, metadata)
+    windows::facts(path, metadata).map_err(|e| e.to_string())
+}
+/// Like [`file_facts`], but keeps the `io::Error` so callers can tell
+/// `NotFound` from `PermissionDenied`.
+pub fn file_facts_io(path: &Path, metadata: &Metadata) -> std::io::Result<FileFacts> {
+    #[cfg(windows)]
+    {
+        windows::facts(path, metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        file_facts(path, metadata).map_err(std::io::Error::other)
+    }
 }
 #[cfg(not(any(unix, windows)))]
 pub fn file_facts(_path: &Path, _metadata: &Metadata) -> Result<FileFacts, String> {
@@ -226,7 +238,7 @@ mod windows {
             &out[..out.iter().position(|c| *c == 0).unwrap_or(out.len())],
         ))
     }
-    pub fn facts(path: &Path, metadata: &Metadata) -> Result<FileFacts, String> {
+    pub fn facts(path: &Path, metadata: &Metadata) -> std::io::Result<FileFacts> {
         let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Metadata access only, share read/write/delete, open existing, no reparse traversal.
         unsafe {
@@ -240,13 +252,13 @@ mod windows {
                 std::ptr::null_mut(),
             );
             if handle as isize == -1 {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(std::io::Error::last_os_error());
             }
             let mut info: Info = std::mem::zeroed();
             let ok = GetFileInformationByHandle(handle, &mut info);
             CloseHandle(handle);
             if ok == 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(std::io::Error::last_os_error());
             }
             SetLastError(0);
             let mut high = 0;
