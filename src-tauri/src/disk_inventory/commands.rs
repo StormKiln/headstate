@@ -14,6 +14,17 @@ use std::{
 };
 use tauri::AppHandle;
 const SETTINGS_KEY: &str = "disk_inventory_settings_v1";
+pub(super) const BATCH_STEPS: usize = 500_000;
+pub(super) const BATCH_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The configuration string a continuation and `accounting::compare` require
+/// to be equal. One definition, shared with the home scan.
+pub(super) fn inventory_configuration(
+    roots: &[String],
+    settings: &Settings,
+) -> Result<String, String> {
+    serde_json::to_string(&(&roots, &settings)).map_err(|e| e.to_string())
+}
 
 struct Run {
     status: Status,
@@ -150,8 +161,7 @@ impl Controller {
             hook();
         }
         let started = std::time::Instant::now();
-        let configuration =
-            serde_json::to_string(&(&roots, &settings)).map_err(|e| e.to_string())?;
+        let configuration = inventory_configuration(&roots, &settings)?;
         #[cfg(test)]
         let volumes = self
             .hooks
@@ -210,14 +220,14 @@ impl Controller {
             state.status.phase = Some(scan.phase().into());
         }
         #[cfg(test)]
-        let steps = self.hooks.measurement_steps.unwrap_or(500_000);
+        let steps = self.hooks.measurement_steps.unwrap_or(BATCH_STEPS);
         #[cfg(not(test))]
-        let steps = 500_000;
+        let steps = BATCH_STEPS;
         if discovering.is_none() {
             scan.batch(
                 &stop,
                 steps,
-                std::time::Duration::from_secs(120),
+                BATCH_TIME,
                 |visited, path| {
                     if let Ok(mut state) = self.state.lock() {
                         if state.status.run_id.as_deref() == Some(&id) {

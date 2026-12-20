@@ -1372,3 +1372,59 @@ fn checkpoint_limit_retains_known_floor_and_ends_continuation_truthfully() {
         && c.reason.contains("checkpoint")
         && c.reason.contains("narrower roots")));
 }
+
+#[test]
+fn manifest_build_output_needs_an_adjacent_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    assert_eq!(discovery::manifest_build_output(p, "target"), None);
+    std::fs::write(p.join("Cargo.toml"), "").unwrap();
+    assert_eq!(
+        discovery::manifest_build_output(p, "target"),
+        Some("Cargo output")
+    );
+    assert_eq!(discovery::manifest_build_output(p, "node_modules"), None);
+    std::fs::write(p.join("package.json"), "").unwrap();
+    assert_eq!(
+        discovery::manifest_build_output(p, "node_modules"),
+        Some("Node dependencies")
+    );
+    assert_eq!(discovery::manifest_build_output(p, ".build"), None);
+    std::fs::write(p.join("Package.swift"), "").unwrap();
+    assert_eq!(
+        discovery::manifest_build_output(p, ".build"),
+        Some("Swift build output")
+    );
+    // Name-only candidates are never manifest-backed.
+    assert_eq!(discovery::manifest_build_output(p, "dist"), None);
+    assert_eq!(discovery::manifest_build_output(p, ".terraform"), None);
+}
+
+#[test]
+fn scope_paths_lists_roots_then_external_then_additional_only_when_enabled() {
+    let roots = vec!["/a".to_string()];
+    let mut settings = Settings {
+        external_roots: vec!["/b".into()],
+        additional_locations: false,
+    };
+    let paths = discovery::scope_paths(&roots, &settings);
+    assert_eq!(
+        paths,
+        vec![
+            std::path::PathBuf::from("/a"),
+            std::path::PathBuf::from("/b")
+        ]
+    );
+    settings.additional_locations = true;
+    assert!(discovery::scope_paths(&roots, &settings).len() > 2);
+}
+
+#[test]
+fn inventory_configuration_matches_the_serialized_pair() {
+    let roots = vec!["/a".to_string()];
+    let settings = Settings::default();
+    assert_eq!(
+        super::commands::inventory_configuration(&roots, &settings).unwrap(),
+        serde_json::to_string(&(&roots, &settings)).unwrap()
+    );
+}
