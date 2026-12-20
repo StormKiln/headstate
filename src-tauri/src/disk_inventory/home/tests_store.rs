@@ -101,7 +101,7 @@ fn slot_exists(conn: &rusqlite::Connection, run: &str) -> bool {
 
 #[test]
 fn the_keys_are_distinct_module_local_and_prefixed() {
-    let keys = [SETTINGS_KEY, LATEST_KEY, RUNNING_PREFIX];
+    let keys = [SETTINGS_KEY, LATEST_KEY, PARTIAL_KEY, RUNNING_PREFIX];
     for (i, a) in keys.iter().enumerate() {
         assert!(a.starts_with("disk_home_scan_"), "{a}");
         for b in &keys[i + 1..] {

@@ -934,7 +934,6 @@ impl HomeController {
         })
     }
 
-    /// The home volume's id, cached for a minute: finding it can start a program.
     /// The folder the scan walks: the home folder, or what it links to when the
     /// home folder is itself a link. Setup and the read-time disk check both ask
     /// this, so they never disagree about which disk home is on.
@@ -952,6 +951,7 @@ impl HomeController {
         }
     }
 
+    /// The home volume's id, cached for a minute: finding it can start a program.
     fn current_volume_id(&self) -> Option<String> {
         let mut cache = self.volume_cache.lock().ok()?;
         if let Some((at, id)) = cache.as_ref() {
