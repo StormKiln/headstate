@@ -215,7 +215,11 @@ mod tests {
         // before eating it ends every block after one line -- which is
         // how this first reported a test in `auth.rs` as production code.
         let mut skipping: Option<bool> = None;
-        for line in src.lines() {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut at = 0usize;
+        while at < lines.len() {
+            let line = lines[at];
+            at += 1;
             let top_level = !line.starts_with([' ', '\t']) && !line.is_empty();
             match skipping {
                 Some(true) => {
@@ -238,13 +242,127 @@ mod tests {
                 None => {}
             }
             if line.trim_start().starts_with("#[cfg(test)]") {
-                skipping = Some(true);
                 out.push(true);
+                if top_level {
+                    skipping = Some(true);
+                    continue;
+                }
+                // INDENTED: it marks the one item or statement after it, a
+                // test-only hook or field inside production code. Taking it
+                // for a column-0 block hid the rest of the function and every
+                // sibling after it. The item ends where its brackets balance
+                // and a line closes it with `;`, `,` or `}`.
+                while at < lines.len()
+                    && ["#[", "///", "//"]
+                        .iter()
+                        .any(|p| lines[at].trim_start().starts_with(p))
+                {
+                    out.push(true);
+                    at += 1;
+                }
+                let mut depth = 0i32;
+                while let Some(l) = lines.get(at) {
+                    at += 1;
+                    out.push(true);
+                    depth += bracket_delta(l);
+                    let t = l.trim_end();
+                    if depth <= 0 && (t.ends_with(';') || t.ends_with(',') || t.ends_with('}')) {
+                        break;
+                    }
+                }
                 continue;
             }
             out.push(false);
         }
         out
+    }
+
+    /// An indented `#[cfg(test)]` hides the ONE item or statement it is
+    /// attached to, not everything up to the next top-level item.
+    ///
+    /// It used to start a block that ran to the next column-0 item, so a
+    /// production function that opened with a test-only hook had the rest of
+    /// its body -- and every sibling method in the same `impl` -- reported as
+    /// test code. A guard reading that text found nothing to object to.
+    #[test]
+    fn an_indented_cfg_test_hides_only_the_item_it_marks() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixture_not_a_real_file.rs");
+        let src = "\
+struct Controller {
+    state: u8,
+    #[cfg(test)]
+    hooks: TestHooks,
+    kept_field: u8,
+}
+impl Controller {
+    fn walk(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.before_walk {
+            hook();
+        }
+        AFTER_BLOCK;
+        #[cfg(test)]
+        let volumes = self
+            .hooks
+            .volumes
+            .unwrap_or_else(|| platform::volumes(&stop));
+        #[cfg(not(test))]
+        let volumes = platform::volumes(&stop);
+        AFTER_STATEMENT;
+        #[cfg(test)]
+        let one_line = 1;
+        AFTER_ONE_LINER;
+    }
+    fn sibling(&self) {
+        SIBLING_BODY;
+    }
+    #[cfg(test)]
+    fn helper(&self) {
+        HIDDEN_HELPER;
+    }
+    fn last(&self) {
+        LAST_BODY;
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        HIDDEN_TEST;
+    }
+}
+fn top_level_after() {
+    TOP_AFTER;
+}
+";
+        let prod = production(&file, src);
+        for kept in [
+            "kept_field",
+            "AFTER_BLOCK",
+            "AFTER_STATEMENT",
+            "AFTER_ONE_LINER",
+            "SIBLING_BODY",
+            "LAST_BODY",
+            "TOP_AFTER",
+            "platform::volumes(&stop);",
+        ] {
+            assert!(
+                prod.contains(kept),
+                "`{kept}` is production code and was hidden:\n{prod}"
+            );
+        }
+        for hidden in [
+            "hooks: TestHooks",
+            "before_walk",
+            "unwrap_or_else",
+            "one_line",
+            "HIDDEN_HELPER",
+            "HIDDEN_TEST",
+        ] {
+            assert!(
+                !prod.contains(hidden),
+                "`{hidden}` is test code and was not hidden:\n{prod}"
+            );
+        }
     }
 
     /// `path` canonicalised when it can be, so the same file reached as
@@ -4509,54 +4627,6 @@ mod tests {
         delta
     }
 
-    /// The production text of a disk-scanner file.
-    ///
-    /// Not [`production`]: that treats an INDENTED `#[cfg(test)]` as the start
-    /// of a block running to the next top-level item. `fn walk` and `fn start`
-    /// open with a `#[cfg(test)]` hook, so everything after it -- the walk
-    /// entry points these guards look for -- was masked as test code, and a
-    /// guard built on it counted zero entry points and would have passed over
-    /// a real defect. Here an attribute hides only the one item or statement
-    /// it is attached to: from the attribute to its terminating `;` or `,`,
-    /// or to the closing brace at the attribute's own indentation.
-    fn disk_production(file: &Path, src: &str) -> String {
-        if test_only_files().contains(&canonical(file)) {
-            return String::new();
-        }
-        let src = src.replace("\r\n", "\n");
-        let lines: Vec<&str> = src.lines().collect();
-        let (mut out, mut i) = (String::new(), 0usize);
-        while i < lines.len() {
-            let line = lines[i];
-            if !line.trim_start().starts_with("#[cfg(test)]") {
-                out.push_str(line);
-                out.push('\n');
-                i += 1;
-                continue;
-            }
-            i += 1;
-            while i < lines.len()
-                && ["#[", "///", "//"]
-                    .iter()
-                    .any(|p| lines[i].trim_start().starts_with(p))
-            {
-                i += 1;
-            }
-            // The item or statement ends where its brackets balance and the
-            // line closes it: `;`, `,` or `}`.
-            let mut depth = 0i32;
-            while let Some(l) = lines.get(i) {
-                i += 1;
-                depth += bracket_delta(l);
-                let t = l.trim_end();
-                if depth <= 0 && (t.ends_with(';') || t.ends_with(',') || t.ends_with('}')) {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
     /// Guard 1. A disk walk's entry points -- the inventory's `discover`,
     /// `Scan::new`, `.batch(` and the home scan's `HomeWalk::start(` -- must
     /// run inside a closure handed to `scan_blocking`, which holds a scan
@@ -4575,7 +4645,7 @@ mod tests {
             "HomeWalk::start(",
             ".batch(",
         ];
-        let prod = disk_production(file, src);
+        let prod = production(file, &src.replace("\r\n", "\n"));
         let gated = prod
             .lines()
             .any(|l| !is_comment(l) && l.contains("scan_blocking("));
@@ -4712,7 +4782,7 @@ mod tests {
     ];
 
     fn banned_token_problems(file: &Path, src: &str, tokens: &[&str]) -> Vec<String> {
-        let prod = disk_production(file, src);
+        let prod = production(file, &src.replace("\r\n", "\n"));
         let mut out = Vec::new();
         for token in tokens {
             for (line, number, _) in token_hits(&prod, token) {
