@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Headstate reads the size of the files in your Desktop folder to show where disk space goes. It does not read file contents, and nothing is uploaded.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Headstate reads the size of the files in your Documents folder to show where disk space goes. It does not read file contents, and nothing is uploaded.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Headstate reads the size of the files in your Downloads folder to show where disk space goes. It does not read file contents, and nothing is uploaded.</string>
+</dict>
+</plist>

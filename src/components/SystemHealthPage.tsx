@@ -2449,6 +2449,17 @@ function MemoryDetail({
 ///
 /// So: a signpost, with no numbers in it. It says where, never how much.
 ///
+/// # The home scan inside the Disk usage panel (#2112)
+///
+/// The Disk usage panel below the volumes now also hosts an on-demand home
+/// scan that REPORTS figures: where space in the home folder goes, beyond
+/// what Headstate manages. This does not reopen #796, whose objection was
+/// to figures that went stale behind a click and restated three pages that
+/// were already correct. The scan is explicit about when it ran, labels a
+/// partial result "at least", names what it did not measure, and keeps the
+/// areas these three pages manage in a separate, unranked group that links
+/// to them. The signpost below stays figure-free.
+///
 /// **Surface class: none.** `setView` against the Zustand store, no Tauri
 /// command and no IPC. It works on the phone, where all three target views
 /// are reachable (`MOBILE_HIDDEN_VIEWS` is empty). The removal commands

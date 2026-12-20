@@ -444,6 +444,20 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: yarn tauri build --bundles app
 
+      # The Desktop, Documents and Downloads usage strings come from
+      # `src-tauri/Info.plist`, which Tauri merges into the bundle. They are
+      # the text macOS shows when the home scan opt-in is on, so prove the
+      # built app carries them. Fails on no bundle or a missing key.
+      - name: Check the bundle carries the folder usage strings
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(src-tauri/target/release/bundle/macos/*.app)
+          test "${#apps[@]}" -eq 1 || { echo "expected one app bundle, found ${#apps[@]}"; exit 1; }
+          for key in NSDesktopFolderUsageDescription NSDocumentsFolderUsageDescription NSDownloadsFolderUsageDescription; do
+            /usr/libexec/PlistBuddy -c "Print :$key" "${apps[0]}/Contents/Info.plist" > /dev/null
+          done
+
       # #1915: reuse the built native app to exercise real DMG creation before
       # tagging. Raw subprocess text is discarded; only fixed classifications
       # and counts are emitted. Release still verifies universal notarized apps.
