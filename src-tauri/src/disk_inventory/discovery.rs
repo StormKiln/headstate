@@ -241,7 +241,7 @@ fn scope_list(
 }
 /// The un-canonicalized scope roots the inventory measures, for pruning the
 /// home walk.
-pub(super) fn scope_paths(repository_roots: &[String], settings: &Settings) -> Vec<PathBuf> {
+pub fn scope_paths(repository_roots: &[String], settings: &Settings) -> Vec<PathBuf> {
     let additional = if settings.additional_locations {
         let mut paths = suggestions();
         paths.extend(
