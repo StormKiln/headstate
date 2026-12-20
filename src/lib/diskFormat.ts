@@ -18,3 +18,5 @@ export function percent(part: string | null, total: string | null) {
 export function time(stamp: number) {
     return new Date(stamp * 1000).toLocaleString();
 }
+/// "1.0 GiB" reads "1 GiB" in a threshold.
+export const threshold = (value: string, unit: DiskUnit) => size(value, unit).replace(".0 ", " ");

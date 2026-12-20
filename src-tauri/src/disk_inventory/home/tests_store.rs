@@ -242,3 +242,37 @@ fn the_slot_range_does_not_catch_other_keys() {
     raw_put(&conn, "disk_home_scan_running_v2:q", "x");
     assert_eq!(read_slots(&conn, "me", None, 0).unwrap().unreadable, 0);
 }
+
+#[test]
+fn a_heartbeat_never_brings_back_a_deleted_slot() {
+    let (_dir, conn) = db();
+    write_running(&conn, "a", &owner("me"), 1000, &sample_scan("a")).unwrap();
+    delete_slot(&conn, "a").unwrap();
+    beat(&conn, "a", 5000).unwrap();
+    assert!(!slot_exists(&conn, "a"));
+}
+
+#[test]
+fn promotion_also_removes_this_instances_other_dead_slots() {
+    let (_dir, mut conn) = db();
+    write_running(
+        &conn,
+        "old-own",
+        &owner("me"),
+        1000,
+        &sample_scan("old-own"),
+    )
+    .unwrap();
+    write_running(&conn, "mine", &owner("me"), 1000, &sample_scan("mine")).unwrap();
+    write_running(
+        &conn,
+        "fresh-other",
+        &owner("other"),
+        1000,
+        &sample_scan("fresh-other"),
+    )
+    .unwrap();
+    promote(&mut conn, "mine", "me", 1060, &sample_scan("mine")).unwrap();
+    assert!(!slot_exists(&conn, "old-own"));
+    assert!(slot_exists(&conn, "fresh-other"));
+}

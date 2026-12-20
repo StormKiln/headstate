@@ -171,11 +171,13 @@ describe("home scan: stopped, partial and failed", () => {
         expect(screen.getByText(/interrupted/i)).toBeTruthy();
         expect(screen.getByText("Developer caches")).toBeTruthy();
     });
-    it("failed to start: an alert with the reason and Try again only when retryable", async () => {
+    it("a failed run says it failed, with the reason, and offers exactly one retry", async () => {
         api.homeStatus.mockResolvedValue(status({ error: "disk unreadable", error_kind: "failed" }));
         api.homeResult.mockResolvedValue(read({ scan: null }));
         await show();
-        expect(screen.getByRole("alert").textContent).toContain("Home scan could not start: disk unreadable");
+        expect(screen.getByRole("alert").textContent).toContain("Home scan failed: disk unreadable");
+        expect(screen.queryByText(/could not start/)).toBeNull();
+        expect(screen.getAllByRole("button", { name: /Try again|Scan home folder|Scan again/ })).toHaveLength(1);
         expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     });
     it("start refused is shown with its reason", async () => {
@@ -407,5 +409,99 @@ describe("home scan: starting", () => {
         await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Scan home folder" })); });
         expect(api.startHomeScan).toHaveBeenCalledTimes(1);
         expect(screen.getByRole("button", { name: "Cancel scan" })).toBeTruthy();
+    });
+});
+
+describe("home scan: what is said while it runs", () => {
+    it("does not say the scan did not finish, or when it was 'scanned', while it is still running", async () => {
+        api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r", visited: 5000, found: b(9) }));
+        api.homeResult.mockResolvedValue(read({ scan: scan({ id: "r", status: "partial", measured_complete: false, finished_at: 1700000999 }) }));
+        await show();
+        expect(screen.getByText("Developer caches")).toBeTruthy();
+        expect(screen.queryByText(/did not finish/)).toBeNull();
+        expect(screen.queryByText(/Scanned /)).toBeNull();
+        expect(screen.queryByText(/measured\. \d+ folders? not measured/)).toBeNull();
+        expect(screen.getByTestId("disk-scan-progress")).toBeTruthy();
+    });
+    it("announces progress coarsely, and the announcement changes as the count grows", async () => {
+        api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r", visited: 250000 }));
+        await show();
+        const sr = () => screen.getByTestId("disk-scan-progress").querySelector(".sr-only")?.textContent;
+        expect(sr()).toBe("Still scanning: 200,000 entries checked.");
+        cleanup();
+        api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r", visited: 1250000 }));
+        await show();
+        expect(sr()).toBe("Still scanning: 1,200,000 entries checked.");
+        cleanup();
+        api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r", visited: 900 }));
+        await show();
+        expect(sr()).toBe("Scanning your home folder.");
+    });
+});
+
+describe("home scan: Scan again is not Continue", () => {
+    it("Scan again starts a fresh scan and Continue resumes", async () => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ status: "paused", stop_reason: "time-budget", measured_complete: false }) }));
+        api.homeStatus.mockResolvedValue(status({ resumable: true }));
+        api.startHomeScan.mockResolvedValue(status({ running: true, run_id: "n" }));
+        await show();
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue scan" })); });
+        expect(api.startHomeScan).toHaveBeenLastCalledWith(false);
+        cleanup();
+        api.homeStatus.mockResolvedValue(status({ resumable: true }));
+        await show();
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Scan again" })); });
+        expect(api.startHomeScan).toHaveBeenLastCalledWith(true);
+    });
+});
+
+describe("home scan: each failure says what failed", () => {
+    it("a status read that fails is not 'could not start', and neither is it on the phone", async () => {
+        api.homeStatus.mockRejectedValue(new Error("status unreachable"));
+        await show();
+        expect(screen.getByRole("alert").textContent).toContain("Could not read the scan status: status unreachable");
+        expect(screen.queryByText(/could not start/)).toBeNull();
+        cleanup();
+        target.mobile = true;
+        api.homeResult.mockRejectedValue(new Error("desktop offline"));
+        api.homeStatus.mockRejectedValue(new Error("desktop offline"));
+        await show();
+        expect(screen.queryByText(/could not start/)).toBeNull();
+        expect(screen.getAllByRole("alert").map(a => a.textContent).join(" ")).toContain("Could not read the scan status from your desktop: desktop offline");
+        expect(screen.getAllByRole("alert").map(a => a.textContent).join(" ")).toContain("Could not read the last scan from your desktop: desktop offline");
+    });
+    it("a cancel that fails says it could not cancel", async () => {
+        api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r1" }));
+        api.cancelHomeScan.mockRejectedValue(new Error("That scan is no longer current."));
+        await show();
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel scan" })); });
+        expect(screen.getByRole("alert").textContent).toContain("Could not cancel the scan: That scan is no longer current.");
+        expect(screen.queryByText(/could not start/)).toBeNull();
+    });
+});
+
+describe("home scan: counts are qualified", () => {
+    it("shows item counts and says when a category lists only some of its folders", async () => {
+        const many = category({ id: "developer-caches", name: "Developer caches", safety: "rebuildable", paths_total: 30, paths: Array.from({ length: 25 }, (_, i) => ({ path: `/home/u/c${i}`, allocated: b(1), state: "complete" as const, items: 7, modified: null, shares_hard_links: false })) });
+        api.homeResult.mockResolvedValue(read({ scan: scan({ categories: [many] }) }));
+        await show();
+        expect(screen.getByText("Show folders (25 of 30)")).toBeTruthy();
+        expect(screen.getAllByText(/7 items/).length).toBeGreaterThan(0);
+    });
+    it("says '1 folder was not measured', and never '0 folders'", async () => {
+        const none = { rows: [], over_threshold: 0, over_threshold_exact: true, rest: "0" };
+        api.homeResult.mockResolvedValue(read({ scan: scan({ categories: [], other_folders: none, large_files: none, measured: b(2), measured_complete: false, not_measured: [{ path: "/x", kind: "denied", reason: "Permission denied.", affects_completeness: true }] }) }));
+        await show();
+        expect(screen.getByText(/At least this much is true; 1 folder was not measured\./)).toBeTruthy();
+        cleanup();
+        api.homeResult.mockResolvedValue(read({ scan: scan({ categories: [], other_folders: none, large_files: none, measured: b(2), measured_complete: false, not_measured: [] }) }));
+        await show();
+        expect(screen.queryByText(/0 folders/)).toBeNull();
+    });
+    it("keeps tool names as written when it says what a command removes", async () => {
+        await show();
+        const caches = screen.getAllByTestId("disk-scan-category")[1];
+        fireEvent.click(within(caches).getByText("How to clean up"));
+        expect(within(caches).getByText(/Homebrew/)).toBeTruthy();
     });
 });

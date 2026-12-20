@@ -62,7 +62,7 @@ vi.mock("../api/useDiskHomeScan", async (original) => ({
   ...(await original<typeof import("../api/useDiskHomeScan")>()),
   useDiskHomeScan: () => ({
     capabilities: null, capabilitiesError: null, read: undefined, readError: null, status: null,
-    actionError: null, consentError: null, busy: false, previous: null,
+    statusError: null, startError: null, cancelError: null, consentError: null, busy: false, previous: null,
     start: async () => {}, cancel: async () => {}, setProtected: async () => {},
   }),
 }));

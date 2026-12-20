@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useDiskHomeScan, hasRows } from "../api/useDiskHomeScan";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { size, time, type DiskUnit } from "../lib/diskFormat";
+import { size, threshold, time, type DiskUnit } from "../lib/diskFormat";
 import { DiskScanResults } from "./DiskScanResults";
 import { PROTECTED_CONSENT_SENTENCE, PROTECTED_CONSENT_VERSION } from "./homeScanConsent";
 import type { HomeReconciliation, HomeScan } from "../types/disk";
@@ -15,7 +15,7 @@ function statusLine(scan: HomeScan, unit: DiskUnit, incomplete: number): string 
   if (scan.status === "complete") {
     return scan.measured_complete
       ? `Scan finished. ${measured} measured.`
-      : `Scan finished. At least ${measured} measured; ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured.`;
+      : `Scan finished. At least ${measured} measured${incomplete > 0 ? `; ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured` : ""}.`;
   }
   switch (scan.status) {
     case "canceled":
@@ -70,8 +70,14 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
   const incomplete = scan ? scan.not_measured.filter((n) => n.affects_completeness).length : 0;
   const optIn = !IS_MOBILE_BUILD && capabilities?.opt_in_available === true;
   const consented = capabilities?.settings.protected_consent === PROTECTED_CONSENT_VERSION;
-  const failedToStart = status?.error ? `Home scan could not start: ${status.error}.` : null;
-  const startError = h.actionError ? `Home scan could not start: ${h.actionError}` : null;
+  // What failed, in its own words: a run that failed, a start that was refused,
+  // a cancel that did not go through, and a status that could not be read are four things.
+  const failed = !running && status?.error ? `Home scan failed: ${status.error}.` : null;
+  const startError = !IS_MOBILE_BUILD && h.startError ? `Home scan could not start: ${h.startError}` : null;
+  const cancelError = h.cancelError ? `Could not cancel the scan: ${h.cancelError}` : null;
+  const statusError = h.statusError ? `Could not read the scan status${IS_MOBILE_BUILD ? " from your desktop" : ""}: ${h.statusError}` : null;
+  const retry = !running && status?.error_kind === "failed";
+  const coarse = Math.floor((status?.visited ?? 0) / 100_000) * 100_000;
 
   return (
     <section data-testid="disk-scan-card" className="space-y-3 rounded-md border border-[#30363d] bg-[#161b22] p-3 text-sm">
@@ -106,43 +112,36 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
             <button ref={cancelRef} type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-cancel" onClick={() => void h.cancel()}>
               Cancel scan
             </button>
-          ) : scan === null ? (
-            read === undefined && !h.readError ? null : (
-              <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start()}>
-                Scan home folder
-              </button>
-            )
           ) : (
             <>
-              {status?.resumable && scan.status === "paused" && (
-                <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-continue" onClick={() => void h.start()}>
+              {scan !== null && status?.resumable && scan.status === "paused" && (
+                <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-continue" onClick={() => void h.start(false)}>
                   Continue scan
                 </button>
               )}
-              <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start()}>
-                Scan again
-              </button>
+              {!(scan === null && read === undefined && !h.readError) && (
+                <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start(scan !== null)}>
+                  {retry ? "Try again" : scan === null ? "Scan home folder" : "Scan again"}
+                </button>
+              )}
             </>
-          )}
-          {!running && status?.error_kind === "failed" && (
-            <button type="button" className={PRIMARY} disabled={h.busy} onClick={() => void h.start()}>
-              Try again
-            </button>
           )}
         </div>
       )}
 
       {running && (
         <p role="status" data-testid="disk-scan-progress">
-          <span className="sr-only">Scanning your home folder.</span>
+          <span className="sr-only">{coarse > 0 ? `Still scanning: ${coarse.toLocaleString()} entries checked.` : "Scanning your home folder."}</span>
           <span aria-hidden="true">
             Scanning {status?.current_path ?? "your home folder"}: {status?.visited.toLocaleString() ?? 0} entries checked.
             {status?.found ? ` At least ${size(status.found, unit)} found so far.` : ""}
           </span>
         </p>
       )}
-      {failedToStart && <p role="alert">{failedToStart}</p>}
+      {failed && <p role="alert">{failed}</p>}
       {startError && <p role="alert">{startError}</p>}
+      {cancelError && <p role="alert">{cancelError}</p>}
+      {statusError && <p role="alert">{statusError}</p>}
       {read?.running_elsewhere && <p>Another Headstate window may be scanning.</p>}
       {read && read.unreadable > 0 && (
         <p role="status">{read.unreadable === 1 ? "1 saved scan result could not be read and is not shown." : `${read.unreadable} saved scan results could not be read and are not shown.`}</p>
@@ -162,7 +161,7 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
           {IS_MOBILE_BUILD ? `Could not read the last scan from your desktop: ${h.readError}` : `Could not read the last scan: ${h.readError}`}
         </p>
       )}
-      {read !== undefined && scan === null && !running && !failedToStart && (
+      {read !== undefined && scan === null && !running && !failed && (
         <div>
           <p>No home scan yet.</p>
           <p className={MUTED}>Reads folder sizes in your home folder. Nothing is removed.</p>
@@ -176,13 +175,20 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
               Previous scan from {time(scan.finished_at)}. A new scan is running.
             </p>
           )}
-          {!live && <p className={MUTED}>Home folder · {scan.home} · Scanned {time(scan.finished_at)}</p>}
+          {!live && (
+            <p className={MUTED}>
+              Home folder · {scan.home} · {running ? `Started ${time(scan.started_at)}` : `Scanned ${time(scan.finished_at)}`}
+            </p>
+          )}
           {!hasRows(scan) ? (
-            <p role="alert">Nothing could be measured. {scan.not_measured[0]?.reason ?? "Scan again."}</p>
+            running ? null : (
+              <p role="alert">Nothing could be measured. {scan.not_measured[0]?.reason ?? "Scan again."}</p>
+            )
           ) : (
             <>
-              {!live && <p role="status">{statusLine(scan, unit, incomplete)}</p>}
-              {!live && scan.status !== "complete" && (
+              {/* While it runs, the progress line above is the one state line. */}
+              {!live && !running && <p role="status">{statusLine(scan, unit, incomplete)}</p>}
+              {!live && !running && scan.status !== "complete" && (
                 <p>At least {size(scan.measured, unit)} measured.{incomplete > 0 ? ` ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured.` : ""}</p>
               )}
               <p className={`text-xs ${MUTED}`}>
@@ -190,8 +196,8 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
               </p>
               {scan.categories.length === 0 && scan.other_folders.rows.length === 0 && scan.large_files.rows.length === 0 && (
                 <p>
-                  No folder or file over {size(scan.thresholds.large_file, unit).replace(".0 ", " ")} found in the measured part of your home folder.
-                  {scan.measured_complete ? "" : ` At least this much is true; ${incomplete} folders were not measured.`}
+                  No folder or file over {threshold(scan.thresholds.large_file, unit)} found in the measured part of your home folder.
+                  {scan.measured_complete || incomplete === 0 ? "" : ` At least this much is true; ${incomplete} ${incomplete === 1 ? "folder was" : "folders were"} not measured.`}
                 </p>
               )}
               {scan.vanished >= VANISHED_SHOWN && <p className={MUTED}>{scan.vanished} items were removed while the scan ran.</p>}

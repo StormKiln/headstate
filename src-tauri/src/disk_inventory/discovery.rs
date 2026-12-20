@@ -241,22 +241,29 @@ fn scope_list(
 }
 /// The un-canonicalized scope roots the inventory measures, for pruning the
 /// home walk.
-pub fn scope_paths(repository_roots: &[String], settings: &Settings) -> Vec<PathBuf> {
-    let additional = if settings.additional_locations {
-        let mut paths = suggestions();
-        paths.extend(
-            providers::current()
-                .iter()
-                .map(|p| p.path.display().to_string()),
-        );
-        paths
-    } else {
-        vec![]
-    };
-    scope_list(repository_roots, settings, &additional)
+pub(super) fn scope_paths(repository_roots: &[String], settings: &Settings) -> Vec<PathBuf> {
+    let known: Vec<String> = providers::current()
+        .iter()
+        .map(|p| p.path.display().to_string())
+        .collect();
+    scope_list(
+        repository_roots,
+        settings,
+        &additional_locations(settings, &known),
+    )
+}
+/// The "additional locations" the inventory adds to its scope when the setting
+/// is on. One definition, so the home scan prunes exactly what is measured.
+pub(super) fn additional_locations(settings: &Settings, known: &[String]) -> Vec<String> {
+    if !settings.additional_locations {
+        return vec![];
+    }
+    let mut paths = suggestions();
+    paths.extend(known.iter().cloned());
+    paths
 }
 /// The known tool locations that exist here, as (path, provider category).
-pub fn provider_paths() -> Vec<(PathBuf, String)> {
+pub(super) fn provider_paths() -> Vec<(PathBuf, String)> {
     providers::current()
         .into_iter()
         .map(|p| (p.path, p.category.to_string()))
@@ -439,13 +446,13 @@ fn discover_with_state(
     let mut map = BTreeMap::new();
     let mut coverage = vec![];
     let mut roots = BTreeSet::new();
-    let additional = if settings.additional_locations {
-        let mut paths = suggestions();
-        paths.extend(providers.iter().map(|p| p.path.display().to_string()));
-        paths
-    } else {
-        vec![]
-    };
+    let additional = additional_locations(
+        settings,
+        &providers
+            .iter()
+            .map(|p| p.path.display().to_string())
+            .collect::<Vec<_>>(),
+    );
     for path in scope_list(repository_roots, settings, &additional) {
         match path.canonicalize() {
             Ok(canonical) => {

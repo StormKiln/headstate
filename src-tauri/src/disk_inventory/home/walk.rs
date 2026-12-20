@@ -20,6 +20,8 @@ pub const OFFLINE: u32 = 0x1000;
 pub const DIRECTORY: u32 = 0x10;
 pub const REPARSE_POINT: u32 = 0x400;
 const MAX_NOTES: usize = 1000;
+/// Folders listed per category; the category's total is still counted in full.
+const PATHS_PER_CATEGORY: usize = 25;
 /// Categories whose direct children are rows of their own ("per-app" rows).
 const CHILD_ROWS: &[&str] = &["app-caches"];
 
@@ -197,6 +199,8 @@ struct Row {
     modified: Option<i64>,
     shares: bool,
     open: bool,
+    /// Something under it could not be read or measured.
+    partial: bool,
 }
 struct Managed {
     kind: &'static str,
@@ -205,11 +209,13 @@ struct Managed {
     paths: Vec<String>,
     bytes: u64,
     open: u32,
+    partial: bool,
 }
 struct Candidate {
     path: String,
     bytes: u64,
     modified: Option<i64>,
+    partial: bool,
 }
 struct Frame {
     path: PathBuf,
@@ -225,6 +231,8 @@ struct Frame {
     dataless_files: u64,
     modified: Option<i64>,
     mem: u64,
+    /// A note that affects completeness was recorded under this folder.
+    incomplete: bool,
 }
 
 pub struct HomeWalk {
@@ -268,6 +276,11 @@ fn safety_str(s: Safety) -> &'static str {
 fn newer(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.max(b)
 }
+/// A folder that became an Other-folders row owns its subtree: its
+/// incompleteness is recorded on that row and does not travel upward.
+fn claimed(frame: &Frame, remaining: u64, qualified: bool) -> bool {
+    frame.owner == Owner::None && remaining == 0 && qualified && !frame.qualified
+}
 fn plural(n: u64) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
@@ -306,6 +319,7 @@ impl HomeWalk {
                 paths: vec![],
                 bytes: 0,
                 open: 0,
+                partial: false,
             })
             .collect();
         let mut walk = Self {
@@ -410,7 +424,20 @@ impl HomeWalk {
         }
     }
 
+    /// Records a note and, when what it describes leaves bytes unmeasured under
+    /// the folder being read, marks that folder partial. Another volume is an
+    /// exclusion for the scan's totals, but a folder that holds a mount was not
+    /// measured in full either.
     fn note(&mut self, path: &Path, kind: Kind, reason: impl Into<String>) {
+        if kind.affects_completeness() || kind == Kind::OtherVolume {
+            if let Some(frame) = self.frames.last_mut() {
+                frame.incomplete = true;
+            }
+        }
+        self.push_note(path, kind, reason);
+    }
+
+    fn push_note(&mut self, path: &Path, kind: Kind, reason: impl Into<String>) {
         let reason = reason.into();
         self.memory += (path.as_os_str().len() + reason.len() + 64) as u64;
         if self.notes.len() < MAX_NOTES - 1 {
@@ -476,6 +503,7 @@ impl HomeWalk {
             dataless_files: 0,
             modified: None,
             mem,
+            incomplete: false,
         });
         true
     }
@@ -560,7 +588,17 @@ impl HomeWalk {
             if self.privacy.contains(&key) {
                 return self.note(path, Kind::Protected, "macOS protects this folder; Headstate cannot read it without Full Disk Access.");
             }
-            self.note(path, Kind::Denied, "Permission denied.");
+            let opted_in_folder = self.cfg.opt_in
+                && self
+                    .protected
+                    .iter()
+                    .any(|(k, _)| *k == component_key(self.cfg.os, path));
+            let reason = if opted_in_folder {
+                "Permission denied. Allow Headstate under System Settings › Privacy & Security › Files and Folders."
+            } else {
+                "Permission denied."
+            };
+            self.note(path, Kind::Denied, reason);
         } else {
             self.note(path, Kind::Permission, "Permission denied.");
         }
@@ -605,6 +643,7 @@ impl HomeWalk {
                     path: path.display().to_string(),
                     bytes,
                     modified: stat.modified,
+                    partial: false,
                 };
                 offer(
                     &mut self.large,
@@ -705,7 +744,11 @@ impl HomeWalk {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Some(parent) = path.parent() {
+        let inside_build_output = matches!(
+            self.frames[top].owner,
+            Owner::Row(r) if self.rows[r].category == "build-output"
+        );
+        if let Some(parent) = path.parent().filter(|_| !inside_build_output) {
             if (self.cfg.manifest)(parent, &name).is_some() {
                 let r = self.new_row("build-output".into(), Safety::Rebuildable, path);
                 return (Owner::Row(r), Some(r), None, false);
@@ -733,6 +776,7 @@ impl HomeWalk {
             modified: None,
             shares: false,
             open: true,
+            partial: false,
         });
         self.rows.len() - 1
     }
@@ -742,25 +786,28 @@ impl HomeWalk {
             return;
         };
         self.memory = self.memory.saturating_sub(frame.mem);
+        let incomplete = frame.incomplete || frame.cloud_files > 0;
         if frame.cloud_files > 0 {
             let reason = format!(
                 "{} partly stored in the cloud; not opened.",
                 plural(frame.cloud_files)
             );
-            self.note(&frame.path, Kind::CloudFile, reason);
+            self.push_note(&frame.path, Kind::CloudFile, reason);
         }
         if frame.dataless_files > 0 {
             let reason = format!(
                 "{} not downloaded from the cloud.",
                 plural(frame.dataless_files)
             );
-            self.note(&frame.path, Kind::CloudPlaceholder, reason);
+            self.push_note(&frame.path, Kind::CloudPlaceholder, reason);
         }
         if let Some(r) = frame.row {
             self.rows[r].open = false;
+            self.rows[r].partial |= incomplete;
         }
         if let Some(m) = frame.managed {
             self.managed[m].open -= 1;
+            self.managed[m].partial |= incomplete;
         }
         let (mut un, mut qualified) = (frame.un, frame.qualified);
         let is_root = self.frames.is_empty();
@@ -775,6 +822,7 @@ impl HomeWalk {
                 path: frame.path.display().to_string(),
                 bytes: un,
                 modified: frame.modified,
+                partial: incomplete,
             };
             offer(
                 &mut self.other,
@@ -790,6 +838,11 @@ impl HomeWalk {
                 parent.un += un;
                 parent.qualified |= qualified;
                 parent.modified = newer(parent.modified, frame.modified);
+                // What is unmeasured below a folder is unmeasured in whatever
+                // row or Other-folders candidate that folder's bytes belong to.
+                if parent.owner == frame.owner && !claimed(&frame, un, qualified) {
+                    parent.incomplete |= incomplete;
+                }
             }
             None => self.below += un,
         }
@@ -857,14 +910,19 @@ impl HomeWalk {
     }
 
     fn ranked(&self, list: &[Candidate], over: u64, rest: u64) -> Ranked {
-        let state = if self.done { "complete" } else { "partial" };
+        let done = self.done;
         Ranked {
             rows: list
                 .iter()
                 .map(|c| PathRow {
                     path: c.path.clone(),
                     allocated: Some(c.bytes.to_string()),
-                    state: state.into(),
+                    state: if done && !c.partial {
+                        "complete"
+                    } else {
+                        "partial"
+                    }
+                    .into(),
                     items: 0,
                     modified: c.modified,
                     shares_hard_links: false,
@@ -882,8 +940,8 @@ impl HomeWalk {
             let mut rows: Vec<(&Row, Option<String>)> = self
                 .rows
                 .iter()
-                .filter(|r| r.category == def.id && (r.bytes > 0 || r.open))
-                .map(|r| (r, PathRow::allocated_after(r.bytes, !r.open)))
+                .filter(|r| r.category == def.id && (r.bytes > 0 || r.open || r.partial))
+                .map(|r| (r, PathRow::allocated_after(r.bytes, !r.open && !r.partial)))
                 .collect();
             if rows.is_empty() {
                 continue;
@@ -899,23 +957,42 @@ impl HomeWalk {
                 .collect();
             let state = if rows.iter().any(|(r, _)| r.open) {
                 open_state
+            } else if rows.iter().any(|(r, _)| r.partial) {
+                "partial"
             } else {
                 "complete"
             };
+            // A category is as safe as its least safe row.
+            let safety = rows
+                .iter()
+                .map(|(r, _)| r.safety)
+                .max_by_key(|s| match s {
+                    Safety::Rebuildable => 0,
+                    Safety::ReviewFirst => 1,
+                    Safety::NotReclaimable => 2,
+                })
+                .unwrap_or(Safety::ReviewFirst);
             out.push(HomeCategory {
                 id: def.id.into(),
                 name: def.name.into(),
-                safety: safety_str(rows[0].0.safety).into(),
+                safety: safety_str(safety).into(),
                 allocated: (!known.is_empty()).then(|| known.iter().sum::<u64>().to_string()),
                 state: state.into(),
                 paths_total: rows.len() as u64,
                 paths: rows
                     .iter()
-                    .take(25)
+                    .take(PATHS_PER_CATEGORY)
                     .map(|(r, allocated)| PathRow {
                         path: r.path.display().to_string(),
                         allocated: allocated.clone(),
-                        state: if r.open { open_state } else { "complete" }.into(),
+                        state: if r.open {
+                            open_state
+                        } else if r.partial {
+                            "partial"
+                        } else {
+                            "complete"
+                        }
+                        .into(),
                         items: r.items,
                         modified: r.modified,
                         shares_hard_links: r.shares,
@@ -945,7 +1022,7 @@ impl HomeWalk {
                     .unwrap_or(0)
                     + m.bytes;
                 row.allocated = Some(sum.to_string());
-                row.complete &= m.open == 0;
+                row.complete &= m.open == 0 && !m.partial;
                 continue;
             }
             out.push(ManagedRow {
@@ -953,8 +1030,8 @@ impl HomeWalk {
                 label: m.label.into(),
                 paths: m.paths.clone(),
                 source: "home".into(),
-                allocated: PathRow::allocated_after(m.bytes, m.open == 0),
-                complete: m.open == 0,
+                allocated: PathRow::allocated_after(m.bytes, m.open == 0 && !m.partial),
+                complete: m.open == 0 && !m.partial,
                 view: m.view.map(Into::into),
                 reason: None,
             });

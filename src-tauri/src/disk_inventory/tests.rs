@@ -1428,3 +1428,30 @@ fn inventory_configuration_matches_the_serialized_pair() {
         serde_json::to_string(&(&roots, &settings)).unwrap()
     );
 }
+
+#[test]
+fn the_additional_locations_list_has_one_definition() {
+    let roots = vec!["/a".to_string()];
+    let settings = Settings {
+        external_roots: vec![],
+        additional_locations: true,
+    };
+    let from_home = discovery::scope_paths(&roots, &settings);
+    let additional = discovery::additional_locations(
+        &settings,
+        &discovery::provider_paths()
+            .into_iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect::<Vec<_>>(),
+    );
+    let tail: Vec<_> = from_home
+        .iter()
+        .skip(1)
+        .map(|p| p.display().to_string())
+        .collect();
+    assert_eq!(
+        tail, additional,
+        "the home scan must prune exactly what the inventory measures"
+    );
+    assert!(discovery::additional_locations(&Settings::default(), &[]).is_empty());
+}

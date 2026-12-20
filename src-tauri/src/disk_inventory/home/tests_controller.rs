@@ -63,7 +63,10 @@ struct Env {
     _dir: tempfile::TempDir,
 }
 fn volume() -> Volume {
-    super::tests_store::volume(Some(500))
+    Volume {
+        device: "v1".into(),
+        ..super::tests_store::volume(Some(500))
+    }
 }
 fn make(os: Os, gate: bool, fs: FakeFs, tweak: impl FnOnce(&mut Deps, &mut Hooks)) -> Env {
     let dir = tempfile::tempdir().unwrap();
@@ -119,7 +122,7 @@ async fn run(env: &Env) -> HomeStatus {
     let status = env
         .ctl
         .clone()
-        .start(vec![], Settings::default())
+        .start(vec![], Settings::default(), false)
         .await
         .unwrap();
     assert!(status.running);
@@ -310,7 +313,7 @@ async fn an_unsupported_platform_reports_so_and_never_scans() {
     let error = env
         .ctl
         .clone()
-        .start(vec![], Settings::default())
+        .start(vec![], Settings::default(), false)
         .await
         .unwrap_err();
     assert!(error.contains("not available"), "{error}");
@@ -355,13 +358,13 @@ async fn starting_while_running_returns_the_running_status_and_a_stale_cancel_is
     let first = env
         .ctl
         .clone()
-        .start(vec![], Settings::default())
+        .start(vec![], Settings::default(), false)
         .await
         .unwrap();
     let second = env
         .ctl
         .clone()
-        .start(vec![], Settings::default())
+        .start(vec![], Settings::default(), false)
         .await
         .unwrap();
     assert_eq!(first.run_id, second.run_id);
@@ -449,7 +452,7 @@ async fn changing_the_roots_after_a_pause_starts_a_fresh_run() {
     let status = env
         .ctl
         .clone()
-        .start(vec!["/somewhere".into()], Settings::default())
+        .start(vec!["/somewhere".into()], Settings::default(), false)
         .await
         .unwrap();
     assert!(!status.resumable);
@@ -463,7 +466,11 @@ async fn inventory_roots_are_pruned_and_overlap_is_detected() {
     let env = make(Os::Linux, true, fs, |_, _| {});
     env.ctl
         .clone()
-        .start(vec![p("repos").display().to_string()], Settings::default())
+        .start(
+            vec![p("repos").display().to_string()],
+            Settings::default(),
+            false,
+        )
         .await
         .unwrap();
     finished(&env).await;
@@ -479,7 +486,11 @@ async fn inventory_roots_are_pruned_and_overlap_is_detected() {
     overlap
         .ctl
         .clone()
-        .start(vec![p("").display().to_string()], Settings::default())
+        .start(
+            vec![p("").display().to_string()],
+            Settings::default(),
+            false,
+        )
         .await
         .unwrap();
     finished(&overlap).await;
@@ -495,6 +506,7 @@ async fn roots_in_or_linking_into_a_protected_folder_are_never_resolved() {
         .start(
             vec![p("Documents/code").display().to_string()],
             Settings::default(),
+            false,
         )
         .await
         .unwrap();
@@ -541,7 +553,7 @@ async fn two_controllers_one_db() {
     );
     a.ctl
         .clone()
-        .start(vec![], Settings::default())
+        .start(vec![], Settings::default(), false)
         .await
         .unwrap();
     let seen = loop {
@@ -635,7 +647,7 @@ async fn a_stalled_batch_does_not_make_a_live_run_look_stale() {
     });
     env.ctl
         .clone()
-        .start(vec![], Settings::default())
+        .start(vec![], Settings::default(), false)
         .await
         .unwrap();
     // Wait for the slot, then advance the clock by more than STALE_AFTER while the batch is stuck.
@@ -687,8 +699,11 @@ async fn the_windows_recycle_bin_is_walked_as_a_second_root_and_merged_into_tras
 
 #[tokio::test]
 async fn an_unreadable_recycle_bin_is_a_not_measured_row_that_affects_completeness() {
-    let env = make(Os::Windows, true, FakeFs::new().file("x", 7), |d, _| {
-        d.recycle_bin = Some("/missing-bin".into())
+    let fs = FakeFs::new()
+        .file("x", 7)
+        .lstat_fails_abs("/locked-bin", std::io::ErrorKind::PermissionDenied);
+    let env = make(Os::Windows, true, fs, |d, _| {
+        d.recycle_bin = Some("/locked-bin".into())
     });
     run(&env).await;
     let scan = read(&env).scan.unwrap();
@@ -696,6 +711,22 @@ async fn an_unreadable_recycle_bin_is_a_not_measured_row_that_affects_completene
     assert_eq!(n.len(), 1);
     assert!(n[0].reason.contains("Recycle Bin") && n[0].affects_completeness);
     assert!(!scan.findings.measured_complete);
+}
+
+#[tokio::test]
+async fn a_recycle_bin_that_does_not_exist_yet_is_empty_not_incomplete() {
+    let env = make(Os::Windows, true, FakeFs::new().file("x", 7), |d, _| {
+        d.recycle_bin = Some("/missing-bin".into())
+    });
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert!(
+        scan.findings.not_measured.is_empty(),
+        "{:?}",
+        scan.findings.not_measured
+    );
+    assert!(scan.findings.measured_complete);
+    assert!(scan.findings.categories.iter().all(|c| c.id != "trash"));
 }
 
 #[tokio::test]
@@ -720,4 +751,187 @@ async fn read_reconciles_at_read_time_with_the_matching_inventory() {
         "no inventory observation yet"
     );
     assert!(reconciliation.note.contains("different folders"));
+}
+
+#[tokio::test]
+async fn scan_again_starts_fresh_and_continue_resumes() {
+    let mut fs = FakeFs::new();
+    for i in 0..12 {
+        fs = fs.file(&format!("d/f{i}"), 10);
+    }
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 4;
+        h.pause_after_batches = Some(1);
+    });
+    assert!(run(&env).await.resumable);
+    let paused_id = read(&env).scan.unwrap().id;
+    let lists_after_first_run = env.fs.list_count("");
+    env.ctl.set_pause_after(None);
+    let status = env
+        .ctl
+        .clone()
+        .start(vec![], Settings::default(), true)
+        .await
+        .unwrap();
+    assert!(!status.resumable);
+    assert_ne!(
+        status.run_id.unwrap(),
+        paused_id,
+        "a fresh scan is a new run"
+    );
+    finished(&env).await;
+    assert_eq!(
+        env.fs.list_count(""),
+        lists_after_first_run + 1,
+        "fresh start lists the home folder again"
+    );
+    assert_eq!(read(&env).scan.unwrap().findings.measured, "120");
+
+    // Continuing does not start over.
+    let mut fs = FakeFs::new();
+    for i in 0..12 {
+        fs = fs.file(&format!("d/f{i}"), 10);
+    }
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 4;
+        h.pause_after_batches = Some(1);
+    });
+    assert!(run(&env).await.resumable);
+    let after_first = env.fs.list_count("");
+    env.ctl.set_pause_after(None);
+    env.ctl
+        .clone()
+        .start(vec![], Settings::default(), false)
+        .await
+        .unwrap();
+    finished(&env).await;
+    assert_eq!(
+        env.fs.list_count(""),
+        after_first,
+        "continue resumes the held walk"
+    );
+}
+
+#[tokio::test]
+async fn every_resume_gets_a_fresh_time_budget() {
+    let mut fs = FakeFs::new();
+    for i in 0..20 {
+        fs = fs.file(&format!("d/f{i}"), 10);
+    }
+    // Each batch counts as four seconds against a ten second budget, so one run
+    // gets three batches. The walk needs five: one resume must finish it.
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 5;
+        d.timing.total_budget = Duration::from_secs(10);
+        h.elapsed_per_batch = Some(Duration::from_secs(4));
+    });
+    assert!(run(&env).await.resumable);
+    env.ctl
+        .clone()
+        .start(vec![], Settings::default(), false)
+        .await
+        .unwrap();
+    let status = finished(&env).await;
+    assert!(
+        !status.resumable,
+        "the resumed run was cut off by the first run's elapsed time"
+    );
+    assert_eq!(read(&env).scan.unwrap().status, "complete");
+}
+
+#[tokio::test]
+async fn a_cancelled_scan_keeps_its_volume_facts() {
+    let mut fs = FakeFs::new();
+    for i in 0..10 {
+        fs = fs.file(&format!(".npm/_cacache/f{i}"), 100);
+    }
+    let env = make(Os::Linux, true, fs, |d, h| {
+        d.timing.batch_steps = 3;
+        h.cancel_after_batches = Some(1);
+        // The platform read starts a program, and refuses once the run is cancelled.
+        d.volumes = Arc::new(|stop| {
+            if stop.load(Ordering::Relaxed) {
+                vec![]
+            } else {
+                vec![volume()]
+            }
+        });
+    });
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(scan.status, "canceled");
+    assert_eq!(scan.volume.id, "vol");
+    assert!(scan.volume.used.is_some());
+    assert!(!read(&env).volume_changed);
+}
+
+#[tokio::test]
+async fn the_home_volume_is_the_one_whose_device_holds_the_home_folder() {
+    let root = Volume {
+        id: "root".into(),
+        device: "a".into(),
+        mount: "/".into(),
+        ..volume()
+    };
+    let data = Volume {
+        id: "data".into(),
+        device: "b".into(),
+        mount: "/System/Volumes/Data".into(),
+        ..volume()
+    };
+    let fs = FakeFs::new().file("x", 5).on_volume("", "b");
+    let env = make(Os::Linux, true, fs, move |d, _| {
+        let vols = vec![root.clone(), data.clone()];
+        d.volumes = Arc::new(move |_| vols.clone());
+    });
+    run(&env).await;
+    assert_eq!(
+        read(&env).scan.unwrap().volume.id,
+        "data",
+        "not the system volume whose mount path is a prefix of home"
+    );
+}
+
+#[tokio::test]
+async fn a_home_that_is_a_symlink_is_scanned_through_to_its_target() {
+    let mut fs = FakeFs::new().file("real-file", 40);
+    fs.nodes.insert(
+        std::path::PathBuf::from("/linkhome"),
+        super::tests_walk::link_node(),
+    );
+    let env = make(Os::Linux, true, fs, |d, _| {
+        d.home = "/linkhome".into();
+        d.canonicalize = Arc::new(|_| Ok(std::path::PathBuf::from("/h")));
+    });
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(scan.findings.measured, "40");
+    assert!(scan.findings.measured_complete);
+}
+
+#[tokio::test]
+async fn a_run_whose_result_could_not_be_saved_is_not_also_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let failing = Arc::new(FailingStore {
+        inner: SqliteStore { db },
+        promotes_to_fail: AtomicUsize::new(2),
+        promote_calls: AtomicUsize::new(0),
+    });
+    let env = make_with(
+        Os::Linux,
+        true,
+        FakeFs::new().file("a", 5),
+        failing,
+        dir,
+        |_, _| {},
+    );
+    run(&env).await;
+    let result = read(&env);
+    assert!(result.scan.unwrap().save_error.is_some());
+    assert!(
+        result.interrupted.is_none(),
+        "the same run must not show as both the result and an interruption"
+    );
 }

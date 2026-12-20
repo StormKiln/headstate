@@ -243,6 +243,12 @@ mod windows {
             template: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
         fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
+        fn GetFileInformationByHandleEx(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
         fn SetLastError(error: u32);
@@ -265,9 +271,20 @@ mod windows {
             info.volume, info.index_high, info.index_low, info.created[0], info.created[1]
         )
     }
-    /// Opens `path` for metadata only and reads its file information.
-    /// `flags` decides whether a reparse point is followed.
-    fn query(path: &[u16], flags: u32) -> std::io::Result<Info> {
+    /// FILE_STANDARD_INFO, class 1 of GetFileInformationByHandleEx.
+    #[repr(C)]
+    struct StandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+    /// Opens `path` for metadata only and reads its file information, and the
+    /// allocation size from the same handle. `flags` decides whether a reparse
+    /// point is followed. Reading the size from the handle matters: sizing by
+    /// name follows a reparse point, which an app execution alias refuses.
+    fn query(path: &[u16], flags: u32) -> std::io::Result<(Info, Option<u64>)> {
         // SAFETY: `path` is NUL-terminated and outlives the call; the handle is
         // checked against INVALID_HANDLE_VALUE, closed exactly once, and `info`
         // is a plain struct that GetFileInformationByHandle fills.
@@ -287,19 +304,30 @@ mod windows {
             let mut info: Info = std::mem::zeroed();
             let ok = GetFileInformationByHandle(handle, &mut info);
             let error = std::io::Error::last_os_error();
+            let mut standard: StandardInfo = std::mem::zeroed();
+            let sized = ok != 0
+                && GetFileInformationByHandleEx(
+                    handle,
+                    1,
+                    (&mut standard as *mut StandardInfo).cast(),
+                    std::mem::size_of::<StandardInfo>() as u32,
+                ) != 0;
             CloseHandle(handle);
             if ok == 0 {
                 return Err(error);
             }
-            Ok(info)
+            Ok((
+                info,
+                (sized && standard.allocation_size >= 0).then_some(standard.allocation_size as u64),
+            ))
         }
     }
     pub fn facts(path: &Path, metadata: &Metadata) -> std::io::Result<FileFacts> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Metadata access only, share read/write/delete, open existing, no reparse traversal.
-        let info = query(&wide, 0x02200000)?;
+        let (info, handle_allocation) = query(&wide, 0x02200000)?;
         // SAFETY: `wide` is NUL-terminated; the out-pointer is a live local.
-        let allocated = unsafe {
+        let allocated = handle_allocation.or_else(|| unsafe {
             SetLastError(0);
             let mut high = 0;
             let low = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
@@ -308,7 +336,7 @@ mod windows {
             } else {
                 Some((u64::from(high) << 32) | u64::from(low))
             }
-        };
+        });
         Ok(FileFacts {
             identity: identity_of(&info),
             volume: info.volume.to_string(),
@@ -321,7 +349,7 @@ mod windows {
     /// symlink resolves to its target.
     pub fn followed_identity(path: &Path) -> std::io::Result<String> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        query(&wide, 0x02000000).map(|info| identity_of(&info))
+        query(&wide, 0x02000000).map(|(info, _)| identity_of(&info))
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -369,7 +397,9 @@ mod windows {
                     &mut needed,
                 ) != 0
             {
-                let sid = *(buffer.as_ptr() as *const *mut std::ffi::c_void);
+                // The buffer is a Vec<u8>, so the pointer inside it is not
+                // guaranteed to be aligned: read it unaligned.
+                let sid = (buffer.as_ptr() as *const *mut std::ffi::c_void).read_unaligned();
                 let mut out: *mut u16 = std::ptr::null_mut();
                 if ConvertSidToStringSidW(sid, &mut out) != 0 && !out.is_null() {
                     let mut len = 0;

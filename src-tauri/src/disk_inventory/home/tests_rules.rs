@@ -438,3 +438,16 @@ fn the_production_gate_is_open_by_user_decision_and_consent_starts_at_zero() {
     assert_eq!(HomeSettings::default().protected_consent, 0);
     assert_eq!(PROTECTED_CONSENT_VERSION, 1);
 }
+
+#[test]
+fn build_output_guidance_is_text_only_because_a_clean_command_acts_on_the_current_folder() {
+    for os in OSES {
+        let r = table(os);
+        let build = find(&r, "build-output");
+        assert!(build.guidance.commands.is_empty(), "{os:?}: a copyable `cargo clean` would run against whatever folder the shell is in, not the row");
+        assert!(
+            build.guidance.text.contains("cargo clean"),
+            "the example stays in the text"
+        );
+    }
+}

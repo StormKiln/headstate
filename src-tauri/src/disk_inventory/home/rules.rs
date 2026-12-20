@@ -514,7 +514,7 @@ fn categories(os: Os) -> Vec<CategoryDef> {
         cat("app-caches", "Other app caches", plain("Some apps keep data here that is not rebuilt. Quit the app and clear its cache from inside the app.")),
         cat("ide-caches", "IDE caches and local history", plain("Holds IDE caches and Local History. Use the IDE's File > Invalidate Caches.")),
         cat("maven", "Maven repository", plain("Holds artifacts installed from local builds (`mvn install`).")),
-        cat("build-output", "Build output", Guidance { text: "The build recreates it.".into(), commands: vec![cmd("cargo clean", "This project's target folder", "cargo build rebuilds it", "https://doc.rust-lang.org/cargo/commands/cargo-clean.html")], link_view: None }),
+        cat("build-output", "Build output", plain("The build recreates it. Run the project's own clean command from inside that project, for example `cargo clean` for a Rust target folder.")),
         cat("simulators", "Simulators and device support", plain("Remove simulators you no longer use in Xcode > Settings > Platforms. `xcrun simctl delete unavailable` deletes every simulator whose runtime is no longer installed, with the apps and data inside it.")),
         cat("vm-images", "VM and container disk images", plain("Remove VMs you no longer use from the VM app. `podman system prune` removes stopped containers and their files. `wsl --unregister` deletes the distribution and every file in it; all data, settings and software in it are permanently lost. `vagrant box prune` removes old box versions; a box added from a local file is not downloaded again.")),
         cat("downloads", "Downloads", plain("Review the folder and remove what you no longer need.")),

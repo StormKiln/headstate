@@ -118,6 +118,10 @@ impl FakeFs {
         self.identity.insert(p(rel), id.into());
         self
     }
+    pub(super) fn lstat_fails_abs(mut self, path: &str, kind: io::ErrorKind) -> Self {
+        self.lstat_err.insert(PathBuf::from(path), kind);
+        self
+    }
     pub(super) fn on_volume(mut self, rel: &str, v: &str) -> Self {
         self.volume.insert(p(rel), v.into());
         self
@@ -199,6 +203,9 @@ impl Fs for FakeFs {
 
 pub(super) fn dir_node() -> Node {
     Node::Dir
+}
+pub(super) fn link_node() -> Node {
+    Node::Link
 }
 impl FakeFs {
     /// Files directly under an absolute directory outside home.
@@ -828,4 +835,166 @@ fn the_real_filesystem_counts_hard_links_once_skips_symlinks_and_reports_unreada
     assert_eq!(f.not_measured.len(), 1, "{:?}", f.not_measured);
     assert!(!f.measured_complete);
     assert_eq!(sum_of_terms(&f), num(&f.measured));
+}
+
+fn row_states(f: &Findings, id: &str) -> Vec<(String, String)> {
+    category(f, id)
+        .paths
+        .iter()
+        .map(|r| (r.path.clone(), r.state.clone()))
+        .collect()
+}
+
+#[test]
+fn a_denied_folder_inside_a_row_makes_that_row_partial_not_measured_in_full() {
+    let fs = FakeFs::new()
+        .file(".gradle/caches/ok", 300)
+        .dir(".gradle/caches/locked")
+        .list_fails(".gradle/caches/locked", io::ErrorKind::PermissionDenied)
+        .file(".npm/_cacache/fine", 200);
+    let (_, f) = run(&fs, config(Os::Linux));
+    let states = row_states(&f, "developer-caches");
+    assert!(
+        states.contains(&("/h/.gradle/caches".into(), "partial".into())),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("/h/.npm/_cacache".into(), "complete".into())),
+        "a sibling row is not affected: {states:?}"
+    );
+    assert_eq!(category(&f, "developer-caches").state, "partial");
+    assert_eq!(
+        category(&f, "developer-caches").allocated.as_deref(),
+        Some("500"),
+        "the floor is still shown"
+    );
+    assert!(!f.measured_complete);
+}
+
+#[test]
+fn every_incompleteness_kind_and_another_volume_below_a_row_makes_it_partial() {
+    let unreadable = FakeFs::new()
+        .file(".gradle/caches/a", 100)
+        .dir(".gradle/caches/odd")
+        .list_fails(".gradle/caches/odd", io::ErrorKind::Other);
+    let other_volume = FakeFs::new()
+        .file(".gradle/caches/a", 100)
+        .file(".gradle/caches/mnt/x", 5)
+        .on_volume(".gradle/caches/mnt", "v2");
+    let mut deep = config(Os::Linux);
+    deep.limits.depth = 3;
+    let too_deep = FakeFs::new()
+        .file(".gradle/caches/a", 100)
+        .file(".gradle/caches/d/e/f", 5);
+    for (name, fs, cfg) in [
+        ("unreadable", unreadable, config(Os::Linux)),
+        ("other-volume", other_volume, config(Os::Linux)),
+        ("too deep", too_deep, deep),
+    ] {
+        let (_, f) = run(&fs, cfg);
+        let states = row_states(&f, "developer-caches");
+        assert_eq!(
+            states,
+            vec![("/h/.gradle/caches".to_string(), "partial".to_string())],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn partial_passes_up_through_nested_folders_to_an_other_folders_row() {
+    let fs = FakeFs::new()
+        .file("proj/a/x", 600)
+        .file("proj/a/y", 600)
+        .dir("proj/a/locked")
+        .list_fails("proj/a/locked", io::ErrorKind::PermissionDenied)
+        .file("clean/x", 600)
+        .file("clean/y", 600);
+    let (_, f) = run(&fs, config(Os::Linux));
+    let state = |path: &str| {
+        f.other_folders
+            .rows
+            .iter()
+            .find(|r| r.path == path)
+            .map(|r| r.state.clone())
+    };
+    assert_eq!(state("/h/proj/a").as_deref(), Some("partial"));
+    assert_eq!(state("/h/clean").as_deref(), Some("complete"));
+}
+
+#[test]
+fn a_cloud_placeholder_below_a_row_does_not_make_it_partial() {
+    let fs = FakeFs::new()
+        .file("Library/Caches/Homebrew/a", 100)
+        .file("Library/Caches/Homebrew/icloud/x", 5)
+        .dataless("Library/Caches/Homebrew/icloud");
+    let (_, f) = run(&fs, config(Os::Macos));
+    assert_eq!(row_states(&f, "developer-caches")[0].1, "complete");
+}
+
+#[test]
+fn a_nested_build_folder_belongs_to_the_one_above_it() {
+    let fs = FakeFs::new()
+        .file("proj/node_modules/a", 300)
+        .file("proj/node_modules/foo/node_modules/x", 700);
+    let mut c = config(Os::Linux);
+    c.manifest = Box::new(|_, name| (name == "node_modules").then_some("Node dependencies"));
+    let (_, f) = run(&fs, c);
+    let build = category(&f, "build-output");
+    assert_eq!(build.paths_total, 1, "{:?}", build.paths);
+    assert_eq!(build.allocated.as_deref(), Some("1000"));
+}
+
+#[test]
+fn a_category_takes_the_weakest_safety_of_its_rows() {
+    use super::rules::{CategoryDef, Rule, Rules, Safety};
+    let def = CategoryDef {
+        id: "mixed",
+        name: "Mixed",
+        facts: vec![],
+        guidance: Default::default(),
+    };
+    let rule = |rel: &str, safety, why: Option<&str>| {
+        let path = p(rel);
+        Rule {
+            category: "mixed".into(),
+            key: super::rules::component_key(Os::Linux, &path),
+            path,
+            safety,
+            why_rebuildable: why.map(str::to_string),
+        }
+    };
+    let rules = Rules {
+        categories: vec![def],
+        rules: vec![
+            rule("a", Safety::Rebuildable, Some("tool")),
+            rule("b", Safety::ReviewFirst, None),
+        ],
+        managed: vec![],
+    };
+    let fs = FakeFs::new().file("a/x", 900).file("b/x", 100);
+    let c = WalkConfig::new(Os::Linux, PathBuf::from("/h"), rules);
+    let (_, f) = run(&fs, c);
+    assert_eq!(
+        category(&f, "mixed").safety,
+        "review-first",
+        "the larger row is rebuildable but the category is not"
+    );
+}
+
+#[test]
+fn a_refused_opted_in_folder_points_at_system_settings() {
+    let fs = FakeFs::new()
+        .dir("Documents")
+        .list_fails("Documents", io::ErrorKind::PermissionDenied);
+    let mut c = config(Os::Macos);
+    c.opt_in = true;
+    let (_, f) = run(&fs, c);
+    let n = notes(&f, "denied");
+    assert_eq!(n.len(), 1);
+    assert!(
+        n[0].reason.contains("System Settings") && n[0].reason.contains("Files and Folders"),
+        "{}",
+        n[0].reason
+    );
 }

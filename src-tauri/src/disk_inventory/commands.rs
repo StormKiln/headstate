@@ -326,7 +326,7 @@ pub(super) async fn load_settings(db: PathBuf) -> Result<Settings, String> {
     .map_err(|e| e.to_string())?
 }
 /// The saved inventory settings, for the home scan's prune list.
-pub async fn inventory_settings(db: PathBuf) -> Result<Settings, String> {
+pub(super) async fn inventory_settings(db: PathBuf) -> Result<Settings, String> {
     load_settings(db).await
 }
 #[tauri::command]

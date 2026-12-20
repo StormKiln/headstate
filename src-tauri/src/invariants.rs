@@ -201,6 +201,33 @@ mod tests {
         out
     }
 
+    /// Whether an item head is one that has a braced body or ends at its own
+    /// `;`: `fn`, `impl`, `mod`, `trait`, `struct`, `enum` or `union`, with any
+    /// visibility and qualifiers in front.
+    fn is_block_item(head: &str) -> bool {
+        let mut rest = head;
+        loop {
+            let before = rest;
+            for prefix in ["pub ", "async ", "unsafe ", "const ", "default "] {
+                rest = rest.strip_prefix(prefix).unwrap_or(rest);
+            }
+            if let Some(after) = rest.strip_prefix("pub(") {
+                rest = after.split_once(") ").map_or(after, |(_, tail)| tail);
+            }
+            if let Some(after) = rest.strip_prefix("extern \"") {
+                rest = after.split_once("\" ").map_or(after, |(_, tail)| tail);
+            }
+            if rest == before {
+                break;
+            }
+        }
+        [
+            "fn ", "impl", "mod ", "trait ", "struct ", "enum ", "union ",
+        ]
+        .iter()
+        .any(|k| rest.starts_with(k))
+    }
+
     /// For each of `src.lines()`, whether it is TEST code: the complement
     /// of [`production`], which is built from it, so the two can never
     /// disagree about where a test module ends.
@@ -260,13 +287,24 @@ mod tests {
                     out.push(true);
                     at += 1;
                 }
-                let mut depth = 0i32;
+                // A function, impl, module or type ends at its closing brace:
+                // a `where` clause line also ends in `,` at depth 0, and taking
+                // that for the end leaked a test-only body into production.
+                let block = lines.get(at).is_some_and(|l| is_block_item(l.trim_start()));
+                let (mut depth, mut opened) = (0i32, false);
                 while let Some(l) = lines.get(at) {
                     at += 1;
                     out.push(true);
                     depth += bracket_delta(l);
+                    opened |= l.contains('{');
                     let t = l.trim_end();
-                    if depth <= 0 && (t.ends_with(';') || t.ends_with(',') || t.ends_with('}')) {
+                    let ends = if block {
+                        depth <= 0
+                            && ((opened && t.ends_with('}')) || (!opened && t.ends_with(';')))
+                    } else {
+                        depth <= 0 && (t.ends_with(';') || t.ends_with(',') || t.ends_with('}'))
+                    };
+                    if ends {
                         break;
                     }
                 }
@@ -323,6 +361,22 @@ impl Controller {
     fn last(&self) {
         LAST_BODY;
     }
+    #[cfg(test)]
+    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        HIDDEN_WHERE_BODY;
+    }
+    #[cfg(not(test))]
+    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        KEPT_WHERE_BODY;
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -344,6 +398,7 @@ fn top_level_after() {
             "LAST_BODY",
             "TOP_AFTER",
             "platform::volumes(&stop);",
+            "KEPT_WHERE_BODY",
         ] {
             assert!(
                 prod.contains(kept),
@@ -357,6 +412,7 @@ fn top_level_after() {
             "one_line",
             "HIDDEN_HELPER",
             "HIDDEN_TEST",
+            "HIDDEN_WHERE_BODY",
         ] {
             assert!(
                 !prod.contains(hidden),
@@ -4613,16 +4669,30 @@ mod tests {
 
     /// Net opening minus closing brackets on a line, ignoring string literals.
     fn bracket_delta(line: &str) -> i32 {
-        let (mut delta, mut in_string, mut escaped) = (0i32, false, false);
-        for c in line.chars() {
+        let chars: Vec<char> = line.chars().collect();
+        let (mut delta, mut in_string, mut escaped, mut i) = (0i32, false, false, 0usize);
+        while i < chars.len() {
+            let c = chars[i];
             match c {
                 _ if escaped => escaped = false,
                 '\\' if in_string => escaped = true,
                 '"' => in_string = !in_string,
+                // A char literal ('{', '"', '\''); a lifetime has no closing quote.
+                '\'' if !in_string => {
+                    if chars.get(i + 1) == Some(&'\\') {
+                        i += 2;
+                        while i < chars.len() && chars[i] != '\'' {
+                            i += 1;
+                        }
+                    } else if chars.get(i + 2) == Some(&'\'') {
+                        i += 2;
+                    }
+                }
                 '(' | '[' | '{' if !in_string => delta += 1,
                 ')' | ']' | '}' if !in_string => delta -= 1,
                 _ => {}
             }
+            i += 1;
         }
         delta
     }
@@ -4732,6 +4802,23 @@ mod tests {
             "no scan_blocking in the file"
         );
 
+        // The permit itself: a test-only `under_permit` with a `where` clause must
+        // not stand in for the real one. Remove the real permit and the guard fails.
+        let permit = |real: &str| {
+            format!("impl C {{\n    #[cfg(test)]\n    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>\n    where\n        T: Send + 'static,\n        F: FnOnce() -> T + Send + 'static,\n    {{\n        match &self.hooks.permits {{\n            Some(p) => blocking_under(p.clone(), work).await,\n            None => crate::commands::scan_blocking(work).await,\n        }}\n    }}\n    #[cfg(not(test))]\n    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>\n    where\n        T: Send + 'static,\n        F: FnOnce() -> T + Send + 'static,\n    {{\n        {real}\n    }}\n    fn run_batch(&self) {{\n        scan.batch(1);\n    }}\n    async fn drive(&self) {{\n        let work = move || c.run_batch();\n        self.under_permit(work).await;\n    }}\n}}\n")
+        };
+        assert!(disk_walk_permit_problems(
+            &file,
+            &permit("crate::commands::scan_blocking(work).await")
+        )
+        .1
+        .is_empty());
+        let unpermitted = disk_walk_permit_problems(&file, &permit("Ok(work())"));
+        assert!(
+            !unpermitted.1.is_empty(),
+            "a controller that takes no permit must fail the guard: {unpermitted:?}"
+        );
+
         // An indented #[cfg(test)] hook must not hide the walk that follows it.
         let hooked = "fn walk(&self) {\n    #[cfg(test)]\n    if let Some(hook) = &self.hooks.before_walk {\n        hook();\n    }\n    scan.batch(1);\n}\nfn start(&self) {\n    let work = move || controller.walk(db);\n    scan_blocking(work);\n}\n";
         assert_eq!(
@@ -4770,6 +4857,12 @@ mod tests {
         "create_dir",
         "OpenOptions",
         "set_permissions",
+        "File::options(",
+        "fs::copy",
+        "fs::hard_link",
+        "fs::symlink(",
+        "symlink_file(",
+        "symlink_dir(",
     ];
     /// The tokens guard 2b bans in `disk_inventory/home`: the home scan starts
     /// no program of its own. `volumes()` is the inventory's existing read, and
@@ -4826,6 +4919,10 @@ mod tests {
             "fn f() {\n    std::fs::remove_file(path).ok();\n}\n",
             "fn f() {\n    std::fs::create_dir_all(path).ok();\n}\n",
             "fn f() {\n    let _ = OpenOptions::new();\n}\n",
+            "fn f() {\n    let _ = std::fs::File::options();\n}\n",
+            "fn f() {\n    std::fs::copy(a, b).ok();\n}\n",
+            "fn f() {\n    std::fs::hard_link(a, b).ok();\n}\n",
+            "fn f() {\n    std::os::unix::fs::symlink(a, b).ok();\n}\n",
         ] {
             assert!(
                 !banned_token_problems(&file, bad, DISK_WRITE_TOKENS).is_empty(),
@@ -4894,6 +4991,15 @@ mod tests {
     /// in the component. A runtime check, not `assert!(CONST)`.
     fn consent_problems(gate_open: bool, rust_version: u32, ts: &str) -> Vec<String> {
         const SENTENCE: &str = "macOS may ask for permission; the scan waits for your answer";
+        /// The sentence each consent version was given for, as an FNV-1a hash.
+        /// Changing the sentence without a new version leaves older consent
+        /// standing for words nobody saw: add a row here when bumping.
+        const SENTENCES: &[(u32, u64)] = &[(1, 0x441133a45e9a3f89)];
+        fn fnv(text: &str) -> u64 {
+            text.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        }
         let mut out = Vec::new();
         let ts_version = ts
             .split("const PROTECTED_CONSENT_VERSION")
@@ -4911,6 +5017,19 @@ mod tests {
         if gate_open && !ts.contains(SENTENCE) {
             out.push(format!("the protected-folder opt-in is open, but homeScanConsent.ts lacks the sentence `{SENTENCE}`"));
         }
+        let sentence = ts
+            .split("const PROTECTED_CONSENT_SENTENCE")
+            .nth(1)
+            .and_then(|rest| rest.split('"').nth(1));
+        match (SENTENCES.iter().find(|(v, _)| *v == rust_version), sentence) {
+            (None, _) => out.push(format!("consent version {rust_version} has no pinned sentence in this guard; add its hash to SENTENCES")),
+            (Some(_), None) if gate_open => out.push("homeScanConsent.ts has no PROTECTED_CONSENT_SENTENCE string".into()),
+            (Some(_), None) => {}
+            (Some((_, pinned)), Some(text)) if fnv(text) != *pinned => {
+                out.push(format!("the consent sentence changed but PROTECTED_CONSENT_VERSION is still {rust_version}: bump it and pin the new hash {:#x}", fnv(text)));
+            }
+            _ => {}
+        }
         out
     }
 
@@ -4926,20 +5045,42 @@ mod tests {
     }
 
     #[test]
+    fn bracket_delta_ignores_brackets_in_strings_and_char_literals() {
+        assert_eq!(bracket_delta("let a = '{';"), 0);
+        assert_eq!(bracket_delta("let a = '\\'';"), 0);
+        assert_eq!(bracket_delta("let a = \"}\";"), 0);
+        assert_eq!(bracket_delta("fn f<'a>(x: &'a str) {"), 1);
+        assert_eq!(bracket_delta("if c == '\"' {"), 1);
+    }
+
+    #[test]
     fn the_consent_guard_fails_when_the_sentence_or_version_drifts() {
-        let good = "export const PROTECTED_CONSENT_VERSION = 1;\nexport const S = \"macOS may ask for permission; the scan waits for your answer.\";\n";
+        let good = "export const PROTECTED_CONSENT_VERSION = 1;\nexport const PROTECTED_CONSENT_SENTENCE =\n  \"macOS may ask for permission; the scan waits for your answer.\";\n";
+        // Editing the sentence without bumping the version leaves older consent
+        // standing for words the user never saw.
+        let edited = good.replace("the scan waits for your answer", "the scan waits");
+        assert!(
+            !consent_problems(true, 1, &edited).is_empty(),
+            "edited sentence, same version"
+        );
+        // A new version needs its own pinned sentence.
+        let bumped = edited.replace("= 1;", "= 2;");
+        assert!(
+            !consent_problems(true, 2, &bumped).is_empty(),
+            "a version with no pinned sentence"
+        );
         assert!(consent_problems(true, 1, good).is_empty());
         assert!(consent_problems(false, 1, good).is_empty());
         // The opt-in is open but the sentence is gone.
         let no_sentence = "export const PROTECTED_CONSENT_VERSION = 1;\n";
-        assert_eq!(consent_problems(true, 1, no_sentence).len(), 1);
+        assert!(!consent_problems(true, 1, no_sentence).is_empty());
         // The gate is closed: the sentence is not yet required.
         assert!(consent_problems(false, 1, no_sentence).is_empty());
         // Only the TS version changed.
         let drifted = good.replace("= 1;", "= 2;");
         assert_eq!(consent_problems(true, 1, &drifted).len(), 1);
-        assert_eq!(consent_problems(true, 2, good).len(), 1);
-        assert_eq!(consent_problems(true, 1, "").len(), 2);
+        assert!(!consent_problems(true, 2, good).is_empty());
+        assert!(consent_problems(true, 1, "").len() >= 2);
     }
 
     /// **"Cannot confirm" must never be added to "running" (#1218).**

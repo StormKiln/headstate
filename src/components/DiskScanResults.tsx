@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { claudeRevealPath } from "../api/tauri";
 import { copyText } from "@/lib/clipboard";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { percent, size, time, type DiskUnit } from "../lib/diskFormat";
+import { percent, size, threshold, time, type DiskUnit } from "../lib/diskFormat";
 import { RECLAIM_TARGETS, useReclaimTargets } from "./reclaimTargets";
 import type { HomeCategory, HomeManagedRow, HomePathRow, HomeRanked, HomeScan } from "../types/disk";
 
@@ -15,8 +15,6 @@ const SAFETY: Record<HomeCategory["safety"], string> = {
 const MUTED = "text-[#8b949e]";
 const BUTTON = "tap-target rounded border border-[#30363d] px-2 py-1 text-xs text-[#58a6ff] hover:bg-[#21262d]";
 
-/// "1.0 GiB" reads "1 GiB" in a threshold.
-const threshold = (value: string, unit: DiskUnit) => size(value, unit).replace(".0 ", " ");
 
 function NotMeasured({ children }: { children?: React.ReactNode }) {
   return (
@@ -89,6 +87,7 @@ function PathLine({ row, unit, used, onError }: { row: HomePathRow; unit: DiskUn
       <div className={`text-xs ${MUTED}`}>
         {row.state === "measuring" ? "Measuring…" : row.state === "partial" ? "Partly measured" : "Measured in full"}
         {share ? ` · ${share} of reported used space` : ""}
+        {row.items > 0 ? ` · ${row.items.toLocaleString()} ${row.items === 1 ? "item" : "items"}` : ""}
         {row.shares_hard_links ? " · Shares files with other folders" : ""}
         {row.modified !== null ? ` · Modified ${time(row.modified)}` : ""}
       </div>
@@ -111,7 +110,7 @@ function Guidance({ category }: { category: HomeCategory }) {
           <div key={command.text} className="flex flex-wrap items-center gap-2">
             <code className="select-all break-all rounded bg-[#30363d] px-1.5 py-0.5 text-xs">{command.text}</code>
             <CopyTextButton text={command.text} label="Copy command" name={`Copy command ${command.text}`} done="Command copied" />
-            <span className={`text-xs ${MUTED}`}>Removes {command.removes.toLowerCase()}; {command.recreated_by.toLowerCase()}.</span>
+            <span className={`text-xs ${MUTED}`}>Removes: {command.removes}. Recreated by: {command.recreated_by}.</span>
           </div>
         ))}
       </div>
@@ -146,7 +145,9 @@ function CategoryRow({ category, rank, unit, used, onError }: { category: HomeCa
         <PathLine row={category.paths[0]} unit={unit} used={used} onError={onError} />
       ) : (
         <details className="mt-1">
-          <summary className="tap-target cursor-pointer text-xs text-[#58a6ff]">Show folders</summary>
+          <summary className="tap-target cursor-pointer text-xs text-[#58a6ff]">
+            {category.paths.length < category.paths_total ? `Show folders (${category.paths.length} of ${category.paths_total})` : "Show folders"}
+          </summary>
           {category.paths.map((row) => (
             <PathLine key={row.path} row={row} unit={unit} used={used} onError={onError} />
           ))}

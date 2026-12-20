@@ -9,7 +9,8 @@ export const cancelDiskScan = (runId: string) => call<void>("cancel_disk_invento
 import type { HomeCapabilities, HomeRead, HomeStatus } from "../types/disk";
 export const homeCapabilities = () => call<HomeCapabilities>("disk_home_scan_capabilities");
 export const saveHomeSettings = (settings: { protected_consent: number }) => call<void>("set_disk_home_scan_settings", { settings });
-export const startHomeScan = () => call<HomeStatus>("start_disk_home_scan");
+/// `fresh` drops a held, paused walk and starts over; without it a paused scan resumes.
+export const startHomeScan = (fresh = false) => call<HomeStatus>("start_disk_home_scan", { fresh });
 export const cancelHomeScan = (runId: string) => call<void>("cancel_disk_home_scan", { runId });
 export const homeStatus = () => call<HomeStatus>("disk_home_scan_status");
 export const homeResult = () => call<HomeRead>("disk_home_scan_result");

@@ -151,17 +151,14 @@ pub fn write_running(
 }
 /// Heartbeat only: rewrites nothing but the timestamp the other instances read.
 pub fn beat(conn: &Connection, run_id: &str, heartbeat_at: i64) -> Result<(), String> {
-    let key = slot_key(run_id);
-    let raw: Option<String> = conn
-        .query_row("SELECT value FROM settings WHERE key = ?1", [&key], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some(raw) = raw else { return Ok(()) };
-    let mut value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    value["heartbeat_at"] = heartbeat_at.into();
-    put(conn, &key, &value.to_string())
+    // One UPDATE: a slot that was just deleted stays deleted. A read followed
+    // by a write could put it back.
+    conn.execute(
+        "UPDATE settings SET value = json_set(value, '$.heartbeat_at', ?1) WHERE key = ?2 AND json_valid(value)",
+        (heartbeat_at, slot_key(run_id)),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 pub fn delete_slot(conn: &Connection, run_id: &str) -> Result<(), String> {
     conn.execute("DELETE FROM settings WHERE key = ?1", [slot_key(run_id)])
@@ -169,8 +166,8 @@ pub fn delete_slot(conn: &Connection, run_id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// One IMMEDIATE transaction: write the latest result, delete this run's slot
-/// and every stale slot of another instance. A fresh slot of another run is
+/// One IMMEDIATE transaction: write the latest result, delete this run's slot,
+/// this instance's other slots and every stale slot of another instance. A fresh slot of another run is
 /// never deleted.
 pub fn promote(
     conn: &mut Connection,
@@ -189,8 +186,10 @@ pub fn promote(
     put(&tx, LATEST_KEY, &text)?;
     delete_slot(&tx, run_id)?;
     for (key, value) in slots_raw(&tx)? {
+        // Another instance's stale slot, or any other slot of this one: a
+        // process has one live run, and it is the one being promoted.
         let stale = serde_json::from_str::<Beat>(&value).is_ok_and(|b| {
-            b.owner.instance_id != own_instance && now - b.heartbeat_at > STALE_AFTER
+            b.owner.instance_id == own_instance || now - b.heartbeat_at > STALE_AFTER
         });
         if stale {
             tx.execute("DELETE FROM settings WHERE key = ?1", [&key])

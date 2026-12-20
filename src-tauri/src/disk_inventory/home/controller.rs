@@ -6,7 +6,7 @@ use super::{
     reconcile::{inventory_managed, reconcile},
     rules::{component_key, rules, Os, Rule, Rules, Safety, PROTECTED_FOLDERS},
     store::{Owner, SqliteStore, Store},
-    walk::{Fs, HomeWalk, Limits, Outcome, RealFs, WalkConfig},
+    walk::{Fs, HomeWalk, Limits, Outcome, RealFs, StatKind, WalkConfig},
 };
 use crate::disk_inventory::{
     commands::inventory_configuration,
@@ -148,10 +148,14 @@ pub struct Hooks {
     pub before_batch: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     pub cancel_after_batches: Option<usize>,
     pub pause_after_batches: Option<usize>,
+    pub elapsed_per_batch: Option<Duration>,
     pub finished: tokio::sync::Notify,
 }
 
 struct Job {
+    /// The folder actually walked: the home folder, or its target when home is a link.
+    home: PathBuf,
+    home_device: Option<String>,
     walks: Vec<HomeWalk>,
     current: usize,
     configuration: HomeConfiguration,
@@ -195,11 +199,13 @@ fn platform_name(os: Option<Os>) -> String {
         None => std::env::consts::OS.into(),
     }
 }
-fn home_volume(volumes: &[Volume], home: &Path) -> Volume {
+/// The volume whose device holds the home folder, the way the inventory picks
+/// its volumes. A mount path is not evidence: on macOS `/` is the sealed system
+/// volume and the home folder lives on `/System/Volumes/Data`.
+fn home_volume(volumes: &[Volume], device: Option<&str>) -> Volume {
     volumes
         .iter()
-        .filter(|v| home.starts_with(&v.mount))
-        .max_by_key(|v| v.mount.len())
+        .find(|v| device.is_some_and(|d| !d.is_empty() && v.device == d))
         .cloned()
         .unwrap_or(Volume {
             id: "unverified:home".into(),
@@ -372,6 +378,7 @@ impl HomeController {
         self: Arc<Self>,
         roots: Vec<String>,
         inventory: Settings,
+        fresh: bool,
     ) -> Result<HomeStatus, String> {
         let _configuration = self.configuration.clone().lock_owned().await;
         let os = self
@@ -392,10 +399,20 @@ impl HomeController {
             if state.status.running {
                 return Ok(state.status.clone());
             }
-            let resumed = state.continuation.take().filter(|j| {
-                j.configuration.inventory_configuration == configuration
-                    && j.configuration.protected_opted_in == opt_in
-            });
+            // The held walk is always taken, so a fresh start drops it; a resume
+            // gets a whole new time budget, not what the first run had left.
+            let resumed = state
+                .continuation
+                .take()
+                .filter(|j| {
+                    !fresh
+                        && j.configuration.inventory_configuration == configuration
+                        && j.configuration.protected_opted_in == opt_in
+                })
+                .map(|mut job| {
+                    job.elapsed = Duration::ZERO;
+                    job
+                });
             let run_id = format!("{}-{}-{}", std::process::id(), (self.clock)(), counter());
             state.stop = Arc::new(AtomicBool::new(false));
             state.live = None;
@@ -451,8 +468,8 @@ impl HomeController {
         let mut job = match resumed {
             Some(job) => job,
             None => {
-                let (controller, stop_for_setup) = (self.clone(), stop.clone());
-                let work = move || controller.setup(request, &stop_for_setup);
+                let controller = self.clone();
+                let work = move || controller.setup(request);
                 match self.under_permit(work).await.and_then(|r| r) {
                     Ok(job) => job,
                     Err(error) => return self.fail(&run_id, error).await,
@@ -499,7 +516,7 @@ impl HomeController {
             }
         };
         heartbeat.abort();
-        self.finalize(run_id, stop, job, outcome).await;
+        self.finalize(run_id, job, outcome).await;
     }
 
     #[cfg(test)]
@@ -535,11 +552,7 @@ impl HomeController {
     /// Start-up. Every filesystem call it makes runs here, inside the first
     /// `scan_blocking` closure and under the iopolicy guard: nothing under a
     /// protected folder is resolved while the opt-in is off.
-    fn setup(
-        &self,
-        request: (Vec<String>, Settings, bool, String),
-        stop: &Arc<AtomicBool>,
-    ) -> Result<Job, String> {
+    fn setup(&self, request: (Vec<String>, Settings, bool, String)) -> Result<Job, String> {
         let (roots, inventory, opt_in, configuration) = request;
         let os = self
             .deps
@@ -547,9 +560,25 @@ impl HomeController {
             .ok_or("Home scan is not available on this platform.")?;
         let _guard = IoPolicyGuard::enter()
             .map_err(|e| format!("Could not stop cloud downloads for this scan: {e}"))?;
-        let home = self.deps.home.clone();
+        let mut home = self.deps.home.clone();
         let canonical_home = (self.deps.canonicalize)(&home).unwrap_or_else(|_| home.clone());
-        let volume = home_volume(&(self.deps.volumes)(stop), &canonical_home);
+        // A home folder that is itself a link is walked through to its target.
+        if self
+            .deps
+            .fs
+            .lstat(&home)
+            .is_ok_and(|s| s.kind == StatKind::Symlink)
+        {
+            home.clone_from(&canonical_home);
+        }
+        let home_device = self.deps.fs.lstat(&home).ok().map(|s| s.volume);
+        // A fresh flag, not the run's: the platform read starts a program that
+        // refuses once the run is cancelled, and the saved result would lose
+        // the volume's facts.
+        let volume = home_volume(
+            &(self.deps.volumes)(&Arc::new(AtomicBool::new(false))),
+            home_device.as_deref(),
+        );
         let (mut prune, mut pruned_roots, mut unresolved) = (HashSet::new(), vec![], vec![]);
         let mut overlap = false;
         for root in discovery::scope_paths(&roots, &inventory) {
@@ -592,13 +621,17 @@ impl HomeController {
             .recycle_bin
             .clone()
             .map(|bin| (bin_rules(os, &table, &bin), bin));
-        let mut config = WalkConfig::new(os, home, table);
+        let mut config = WalkConfig::new(os, home.clone(), table);
         config.opt_in = opt_in;
         config.prune = prune;
         config.limits = self.deps.limits.clone();
         let primary = HomeWalk::start(config, &*self.deps.fs)?;
         let mut walks = vec![primary];
         let mut extra_notes = vec![];
+        // A bin that has never been used does not exist yet: empty, not unreadable.
+        let trash = trash.filter(|(_, bin)| {
+            !matches!(self.deps.fs.lstat(bin), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        });
         if let Some((bin_rules, bin)) = trash {
             let mut config = WalkConfig::new(os, bin.clone(), bin_rules);
             config.limits = self.deps.limits.clone();
@@ -613,6 +646,8 @@ impl HomeController {
             }
         }
         Ok(Job {
+            home,
+            home_device,
             walks,
             current: 0,
             configuration: HomeConfiguration {
@@ -652,6 +687,10 @@ impl HomeController {
         let mut outcome =
             job.walks[at].batch(&*self.deps.fs, timing.batch_steps, timing.batch_time, stop);
         job.elapsed += started.elapsed();
+        #[cfg(test)]
+        if let Some(extra) = self.hooks.elapsed_per_batch {
+            job.elapsed += extra;
+        }
         if outcome == Outcome::Done && at + 1 < job.walks.len() {
             job.current += 1;
             outcome = Outcome::Paused;
@@ -663,16 +702,11 @@ impl HomeController {
         Ok((job, outcome))
     }
 
-    fn finish(
-        &self,
-        job: Job,
-        status: &str,
-        reason: Option<&str>,
-        stop: &Arc<AtomicBool>,
-    ) -> (Job, HomeScan) {
-        let os_home =
-            (self.deps.canonicalize)(&self.deps.home).unwrap_or_else(|_| self.deps.home.clone());
-        let volume = home_volume(&(self.deps.volumes)(stop), &os_home);
+    fn finish(&self, job: Job, status: &str, reason: Option<&str>) -> (Job, HomeScan) {
+        let volume = home_volume(
+            &(self.deps.volumes)(&Arc::new(AtomicBool::new(false))),
+            job.home_device.as_deref(),
+        );
         let scan = self.build_scan(&job, status, reason, volume, false);
         (job, scan)
     }
@@ -695,8 +729,6 @@ impl HomeController {
                 .not_measured
                 .extend(job.extra_notes.iter().cloned());
         }
-        let mut configuration = job.configuration.clone();
-        configuration.pruned.clone_from(&job.configuration.pruned);
         HomeScan {
             schema_version: HOME_SCAN_SCHEMA,
             id: self
@@ -705,11 +737,11 @@ impl HomeController {
                 .and_then(|s| s.run_id)
                 .unwrap_or_default(),
             platform: platform_name(self.deps.os),
-            home: self.deps.home.display().to_string(),
+            home: job.home.display().to_string(),
             volume,
             used_at_start: job.used_at_start.clone(),
             method: HOME_METHOD.into(),
-            configuration,
+            configuration: job.configuration.clone(),
             started_at: job.started_at,
             finished_at: (self.clock)(),
             status: status.into(),
@@ -779,21 +811,15 @@ impl HomeController {
         self.hooks.finished.notify_one();
     }
 
-    async fn finalize(
-        self: Arc<Self>,
-        run_id: String,
-        stop: Arc<AtomicBool>,
-        job: Job,
-        outcome: Outcome,
-    ) {
+    async fn finalize(self: Arc<Self>, run_id: String, job: Job, outcome: Outcome) {
         let (status, reason) = match outcome {
             Outcome::Done => ("complete", None),
             Outcome::Canceled => ("canceled", Some("canceled")),
             Outcome::Paused => ("paused", Some("time-budget")),
             Outcome::MemoryLimit => ("partial", Some("memory-limit")),
         };
-        let (controller, stop_for_finish) = (self.clone(), stop.clone());
-        let work = move || controller.finish(job, status, reason, &stop_for_finish);
+        let controller = self.clone();
+        let work = move || controller.finish(job, status, reason);
         let (job, mut scan) = match self.under_permit(work).await {
             Ok(done) => done,
             Err(error) => return self.fail(&run_id, error).await,
@@ -818,9 +844,7 @@ impl HomeController {
             state.status.found = Some(scan.findings.measured.clone());
             state.status.resumable = outcome == Outcome::Paused;
             state.continuation = (outcome == Outcome::Paused).then_some(job);
-            state.live = (keep_live || !counted)
-                .then_some(scan)
-                .filter(|_| keep_live);
+            state.live = keep_live.then_some(scan);
         }
         #[cfg(test)]
         self.hooks.finished.notify_one();
@@ -866,10 +890,13 @@ impl HomeController {
             )
         };
         let now = (self.clock)();
+        let shown_run = running_id
+            .clone()
+            .or_else(|| live.as_ref().map(|s| s.id.clone()));
         let latest = self.store.latest()?;
         let slots = self
             .store
-            .slots(&self.instance_id, running_id.as_deref(), now)?;
+            .slots(&self.instance_id, shown_run.as_deref(), now)?;
         let scan = live.or(latest.scan);
         let observations = self.store.observations()?;
         let matching: Option<&Observation> = scan.as_ref().and_then(|s| {
@@ -913,11 +940,10 @@ impl HomeController {
                 return id.clone();
             }
         }
-        let home =
-            (self.deps.canonicalize)(&self.deps.home).unwrap_or_else(|_| self.deps.home.clone());
+        let device = self.deps.fs.lstat(&self.deps.home).ok().map(|s| s.volume);
         let volume = home_volume(
             &(self.deps.volumes)(&Arc::new(AtomicBool::new(false))),
-            &home,
+            device.as_deref(),
         );
         let id = (volume.id != "unverified:home").then_some(volume.id);
         *cache = Some((Instant::now(), id.clone()));
@@ -969,11 +995,16 @@ pub async fn set_disk_home_scan_settings(
     controller(&app).set_settings(settings).await
 }
 #[tauri::command]
-pub async fn start_disk_home_scan(app: tauri::AppHandle) -> Result<HomeStatus, String> {
+pub async fn start_disk_home_scan(
+    app: tauri::AppHandle,
+    fresh: Option<bool>,
+) -> Result<HomeStatus, String> {
     let roots = crate::commands::get_worktree_dirs(app.clone()).await?;
     let inventory =
         crate::disk_inventory::commands::inventory_settings(crate::commands::db_path(&app)).await?;
-    controller(&app).start(roots, inventory).await
+    controller(&app)
+        .start(roots, inventory, fresh.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub fn cancel_disk_home_scan(run_id: String) -> Result<(), String> {

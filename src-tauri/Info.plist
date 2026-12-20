@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>Headstate reads the size of the files in your Desktop folder to show where disk space goes. It does not read file contents, and nothing is uploaded.</string>
+	<string>Headstate reads the repositories you keep in your Desktop folder, and measures folder sizes for its disk scan. The disk scan reads file sizes, not file contents.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Headstate reads the size of the files in your Documents folder to show where disk space goes. It does not read file contents, and nothing is uploaded.</string>
+	<string>Headstate reads the repositories you keep in your Documents folder, and measures folder sizes for its disk scan. The disk scan reads file sizes, not file contents.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Headstate reads the size of the files in your Downloads folder to show where disk space goes. It does not read file contents, and nothing is uploaded.</string>
+	<string>Headstate reads the repositories you keep in your Downloads folder, and measures folder sizes for its disk scan. The disk scan reads file sizes, not file contents.</string>
 </dict>
 </plist>

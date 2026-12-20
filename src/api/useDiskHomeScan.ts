@@ -31,7 +31,10 @@ export function useDiskHomeScan() {
   const [read, setRead] = useState<HomeRead | undefined>(undefined);
   const [readError, setReadError] = useState<string | null>(null);
   const [status, setStatus] = useState<HomeStatus | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  // What failed, kept apart: a status read that fails is not a start that failed.
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const [consentError, setConsentError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // The newest scan that had something in it, kept while a new one starts.
@@ -68,7 +71,7 @@ export function useDiskHomeScan() {
     void reloadResult();
     api.homeStatus().then(
       (s) => live.current && setStatus(s),
-      (e: unknown) => live.current && setActionError(message(e)),
+      (e: unknown) => live.current && setStatusError(message(e)),
     );
     return () => {
       live.current = false;
@@ -86,13 +89,14 @@ export function useDiskHomeScan() {
         const next = await api.homeStatus();
         if (!alive) return;
         setStatus(next);
+        setStatusError(null);
         tick += 1;
         // The result is heavier than the status: refresh it every few
         // seconds, and once more when the run ends.
         if (!next.running || tick % 5 === 0) await reloadResult();
         if (alive && next.running) timer = setTimeout(() => void poll(), 1000);
       } catch (error) {
-        if (alive) setActionError(message(error));
+        if (alive) setStatusError(message(error));
       }
     }
     timer = setTimeout(() => void poll(), 1000);
@@ -102,13 +106,13 @@ export function useDiskHomeScan() {
     };
   }, [running, reloadResult]);
 
-  const perform = useCallback(async (action: () => Promise<void>) => {
+  const perform = useCallback(async (action: () => Promise<void>, fail: (message: string | null) => void) => {
     setBusy(true);
-    setActionError(null);
+    fail(null);
     try {
       await action();
     } catch (error) {
-      setActionError(message(error));
+      fail(message(error));
     } finally {
       setBusy(false);
     }
@@ -120,20 +124,23 @@ export function useDiskHomeScan() {
     read,
     readError,
     status,
-    actionError,
+    statusError,
+    startError,
+    cancelError,
     consentError,
     busy,
     previous,
-    start: () =>
+    /// `fresh` discards a paused walk; without it a held walk is resumed.
+    start: (fresh = false) =>
       perform(async () => {
-        const next = await api.startHomeScan();
+        const next = await api.startHomeScan(fresh);
         setStatus(next);
         await reloadResult();
-      }),
+      }, setStartError),
     cancel: () =>
       perform(async () => {
         if (status?.run_id) await api.cancelHomeScan(status.run_id);
-      }),
+      }, setCancelError),
     /// Include the protected folders on the next scan. Consent is the version
     /// of the sentence the reader is shown; 0 withdraws it.
     setProtected: async (include: boolean) => {
