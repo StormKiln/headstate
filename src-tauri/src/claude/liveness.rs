@@ -214,6 +214,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::clock::ClockExt;
 use serde::{Deserialize, Serialize};
 
 /// How far apart two readings of one process's start time may be and
@@ -781,9 +782,8 @@ pub fn read_registry(dir: &Path) -> Registry {
 /// caller turns that into [`Liveness::Unknown`], because a session whose
 /// start time we cannot read cannot be distinguished from a reused pid.
 pub fn parse_proc_start(text: &str) -> Option<i64> {
-    chrono::NaiveDateTime::parse_from_str(text.trim(), "%a %b %e %H:%M:%S %Y")
-        .ok()
-        .map(|dt| dt.and_utc().timestamp())
+    crate::clock::parse_ctime_in(text.trim(), &jiff::tz::TimeZone::UTC)
+        .map(|t| crate::clock::ClockExt::timestamp(&t))
 }
 
 /// Parse a hook-recorded run's `pid_start_time` into epoch seconds.
@@ -798,7 +798,7 @@ pub fn parse_proc_start(text: &str) -> Option<i64> {
 /// because a run built from it (the tests, and any older writer) carries
 /// the same instant.
 pub fn parse_run_start(text: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(text.trim())
+    crate::clock::parse_rfc3339(text.trim())
         .ok()
         .map(|t| t.timestamp())
         .or_else(|| parse_proc_start(text))
@@ -1253,6 +1253,7 @@ fn from_records<P: ProcessProbe>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
 
     /// A probe whose answers -- including its FAILURE -- are chosen by
     /// the test.
@@ -1320,12 +1321,10 @@ mod tests {
         assert_eq!(
             parse_proc_start("Sun Sep  6 01:02:03 2026"),
             Some(
-                chrono::NaiveDate::from_ymd_opt(2026, 9, 6)
+                jiff::tz::TimeZone::UTC
+                    .to_timestamp(jiff::civil::DateTime::new(2026, 9, 6, 1, 2, 3, 0).unwrap())
                     .unwrap()
-                    .and_hms_opt(1, 2, 3)
-                    .unwrap()
-                    .and_utc()
-                    .timestamp()
+                    .as_second()
             )
         );
     }
@@ -2381,7 +2380,7 @@ mod tests {
     fn a_key_only_process_is_not_named_by_a_run_that_does_not_match_exactly() {
         let probe = table(&[(4242, PROC_START_EPOCH, WIDGET)]);
         let reg = key_only_registry(Some(PROC_START));
-        let one_second_out = chrono::DateTime::from_timestamp(PROC_START_EPOCH + 1, 0)
+        let one_second_out = crate::clock::from_secs(PROC_START_EPOCH + 1)
             .unwrap()
             .to_rfc3339();
         let ended = Run {
@@ -2505,7 +2504,7 @@ mod tests {
         );
         // And it is in the past: a start time in the future would mean the
         // units line up but the epoch does not.
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now().timestamp();
         assert!(
             got <= now + 60,
             "a process cannot have started {got} > now {now}"

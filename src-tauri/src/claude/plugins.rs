@@ -114,6 +114,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -1450,15 +1452,11 @@ fn file_key(path: &Path) -> Result<(i64, i64), String> {
 /// Zero-filled because a day with no calls IS a measured zero once the
 /// scan covered it -- unlike an absent plugin, whose zero is unknown.
 /// The two are different claims and the chart may only draw the first.
-pub fn fill_window(
-    days: &BTreeMap<String, u64>,
-    now: chrono::DateTime<chrono::Utc>,
-    span: i64,
-) -> Vec<DayCount> {
+pub fn fill_window(days: &BTreeMap<String, u64>, now: Timestamp, span: i64) -> Vec<DayCount> {
     (0..span)
         .rev()
         .map(|back| {
-            let day = (now - chrono::Duration::days(back))
+            let day = (now - crate::clock::days(back))
                 .format("%Y-%m-%d")
                 .to_string();
             let calls = days.get(&day).copied().unwrap_or(0);
@@ -1522,10 +1520,7 @@ fn merge_rows(
 /// inventory does not discard the usage counts, and an unreadable
 /// transcript does not discard the inventory -- each says what it could
 /// not do, beside what it could.
-pub fn report(
-    conn: &Connection,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<PluginsReport, rusqlite::Error> {
+pub fn report(conn: &Connection, now: Timestamp) -> Result<PluginsReport, rusqlite::Error> {
     let t0 = std::time::Instant::now();
     let stamp = now.to_rfc3339();
     let mut out = PluginsReport::default();
@@ -2207,9 +2202,7 @@ mod tests {
     fn the_window_is_zero_filled() {
         let mut days = BTreeMap::new();
         days.insert("2026-09-16".to_string(), 3u64);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-16T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::clock::parse_rfc3339("2026-09-16T12:00:00Z").unwrap();
         let got = fill_window(&days, now, ACTIVITY_DAYS);
         assert_eq!(got.len(), ACTIVITY_DAYS as usize);
         assert_eq!(got[got.len() - 1].day, "2026-09-16");

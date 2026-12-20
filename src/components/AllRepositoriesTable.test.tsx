@@ -26,6 +26,7 @@ vi.mock("@/api/hooks", () => ({
   useCancelUpdateAll: () => vi.fn(),
   useUpdateAllProgress: () => null,
   useUpdateAllState: () => ({ data: null, refetch: () => Promise.resolve(null) }),
+  useRepoUpdateSchedule: () => ({ data: undefined, error: null, set: vi.fn() }),
 }));
 
 import { AllRepositoriesTable } from "./AllRepositoriesTable";

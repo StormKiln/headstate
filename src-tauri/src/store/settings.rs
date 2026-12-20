@@ -118,6 +118,13 @@ pub mod keys {
     /// search. Absent until one has been read.
     pub const JIRA_ASSIGNED: &str = "jira_assigned";
 
+    /// How often Update All runs by itself, as a JSON
+    /// `repos::schedule::SchedulePref` (#2108). Absent means off.
+    pub const REPO_UPDATE_SCHEDULE: &str = "repo_update_schedule";
+    /// The last scheduled run, as a JSON `repos::schedule::LastRun`.
+    /// Written only by the scheduler; read strictly.
+    pub const REPO_UPDATE_SCHEDULE_LAST: &str = "repo_update_schedule_last";
+
     /// Automatic cleanup preferences (#382).
     pub const CLEANUP_PREFS: &str = "cleanup_prefs";
     /// Whether the phone listener starts with the app, as a JSON bool.

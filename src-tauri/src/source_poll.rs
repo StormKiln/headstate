@@ -1,11 +1,13 @@
 //! Each source/list owns its attempts, last successful receipt and error.
 //! GitLab fetching is not enabled here. Slice 4 plugs its bounded page loader
 //! into this channel; slice 6 consumes it instead of the legacy GitHub events.
+use crate::clock::ClockExt;
 use crate::{
     github::client::FetchedList,
     identity::Source,
     store::{source_cache::Coverage, CachedList},
 };
+use jiff::Timestamp;
 use serde::Serialize;
 #[path = "source_poll_measurement.rs"]
 mod observation;
@@ -129,7 +131,11 @@ impl Default for SourcePolls {
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
-            format!("{}:{}", std::process::id(), chrono::Utc::now().to_rfc3339()),
+            format!(
+                "{}:{}",
+                std::process::id(),
+                crate::clock::now().to_rfc3339()
+            ),
             Mutex::default(),
             Mutex::default(),
             std::sync::atomic::AtomicU64::new(0),
@@ -144,7 +150,7 @@ pub struct Publication {
     /// When the attempt's result reached its caller, before waiting for
     /// this permit. A receipt is stamped with this, never with the time it
     /// was published behind other work (#1933).
-    received_at: chrono::DateTime<chrono::Utc>,
+    received_at: Timestamp,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -309,7 +315,7 @@ impl SourcePolls {
         (attempt, self.get(&source, list))
     }
     async fn publication(&self, attempt: &Attempt) -> Option<Publication> {
-        let received_at = chrono::Utc::now();
+        let received_at = crate::clock::now();
         let guard = self.gate(&attempt.source, attempt.list).lock_owned().await;
         let current = self
             .0
@@ -324,7 +330,7 @@ impl SourcePolls {
         })
     }
     async fn success_publication(&self, attempt: &Attempt) -> Option<Publication> {
-        let received_at = chrono::Utc::now();
+        let received_at = crate::clock::now();
         let guard = self.gate(&attempt.source, attempt.list).lock_owned().await;
         if self.before_mutation(attempt) {
             self.observe_measurement(
@@ -420,7 +426,7 @@ impl SourcePolls {
         attempt: &Attempt,
         state: &crate::queue_scan::State,
         coverage: Coverage,
-        received_at: chrono::DateTime<chrono::Utc>,
+        received_at: Timestamp,
     ) -> Option<Status> {
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (generation, status) = entries.get_mut(&(attempt.source.clone(), attempt.list))?;
@@ -716,13 +722,13 @@ impl SourcePolls {
     }
     #[cfg(test)]
     fn finish(&self, attempt: &Attempt, result: Result<Coverage, Failure>) -> Option<Status> {
-        self.finish_at(attempt, result, chrono::Utc::now())
+        self.finish_at(attempt, result, crate::clock::now())
     }
     fn finish_at(
         &self,
         attempt: &Attempt,
         result: Result<Coverage, Failure>,
-        received_at: chrono::DateTime<chrono::Utc>,
+        received_at: Timestamp,
     ) -> Option<Status> {
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (generation, status) = entries.get_mut(&(attempt.source.clone(), attempt.list))?;
@@ -980,7 +986,7 @@ fn apply_checking_snapshot(
             *old = crate::inventory::reconcile_delta(
                 vec![old.clone()],
                 vec![new.clone()],
-                chrono::Utc::now(),
+                crate::clock::now(),
             )
             .pop()
             .expect("one existing matched row");
@@ -1162,7 +1168,7 @@ async fn fetch_github_step_mode(
                 app.state::<crate::poll::PollInterval>()
                     .0
                     .load(std::sync::atomic::Ordering::Relaxed),
-                chrono::Utc::now().timestamp(),
+                crate::clock::now().timestamp(),
             )
         },
     )
@@ -1439,13 +1445,13 @@ fn reconcile_github_snapshot_observed(
     // the optional head probe) does not invalidate other accepted observations.
     // The scan failure remains on the list status and durable checkpoint.
     result.prs = if result.scan.is_some() {
-        crate::inventory::reconcile_delta(previous, result.prs, chrono::Utc::now())
+        crate::inventory::reconcile_delta(previous, result.prs, crate::clock::now())
     } else {
         crate::inventory::reconcile(
             previous,
             result.prs,
             matches!(result.coverage, Coverage::Complete),
-            chrono::Utc::now(),
+            crate::clock::now(),
         )
     };
     if let Some(scan) = &result.scan {
@@ -1611,7 +1617,7 @@ fn reconcile_gitlab_snapshot_current(
             .collect(),
         result.mrs,
         matches!(result.coverage, Coverage::Complete),
-        chrono::Utc::now(),
+        crate::clock::now(),
     );
     if let Some(scan) = &result.scan {
         result
@@ -2188,7 +2194,10 @@ async fn record_github_effect_at(
                                     && r.commit_oid == submitted.commit_oid
                             }) {
                                 let before = effect.unresolved;
-                                crate::inventory::qualify_review_effect(effect, chrono::Utc::now());
+                                crate::inventory::qualify_review_effect(
+                                    effect,
+                                    crate::clock::now(),
+                                );
                                 changed |= effect.unresolved != before;
                             }
                         }
@@ -2964,7 +2973,7 @@ mod tests {
                     &crate::inventory::ConfirmedReview {
                         head_oid: "head-a".into(),
                         review: crate::github::model::ReviewState::Approved,
-                        confirmed_at: chrono::Utc::now(),
+                        confirmed_at: crate::clock::now(),
                         receipt: None,
                         unresolved: false,
                         confirmed_by_read: false,
@@ -3691,7 +3700,7 @@ mod tests {
                 &a,
                 &state,
                 Coverage::Partial { total: Some(1001) },
-                chrono::Utc::now(),
+                crate::clock::now(),
             )
             .unwrap();
         assert_eq!(status.phase, Phase::Partial);
@@ -3708,7 +3717,7 @@ mod tests {
                 &a,
                 &state,
                 Coverage::Partial { total: Some(1001) },
-                chrono::Utc::now(),
+                crate::clock::now(),
             )
             .unwrap();
         assert_eq!(status.phase, Phase::Partial);
@@ -4188,7 +4197,7 @@ printf 'HTTP/2 200\n\n{"id":%s,"username":"fixture"}' "$id"
         incoming.scan = Some(scan.clone());
         let mut accepted = reconcile_github_snapshot(&conn, &source, list, incoming, None)
             .unwrap_or_else(|e| panic!("{}", e.message));
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let row = &mut accepted.prs[0];
         let written = crate::github::mutate::SubmittedReview {
             review_id: "review".into(),
@@ -4280,7 +4289,8 @@ printf 'HTTP/2 200\n\n{"id":%s,"username":"fixture"}' "$id"
         newer["isDraft"] = serde_json::json!(true);
         newer["updatedAt"] = serde_json::json!("2026-10-01T11:00:00Z");
         let observation =
-            crate::store::github_facts::Observation::from_node(&newer, chrono::Utc::now()).unwrap();
+            crate::store::github_facts::Observation::from_node(&newer, crate::clock::now())
+                .unwrap();
         let polls = SourcePolls::default();
         let mut errors = Vec::new();
         record_github_effect_at(

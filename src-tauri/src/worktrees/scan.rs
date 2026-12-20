@@ -1,4 +1,6 @@
 use super::model::{GitOperation, Lock, Repo, Safety, Upstream, Worktree};
+use crate::clock::ClockExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -495,8 +497,8 @@ pub(super) fn fetched_at(dir: &Path) -> Option<String> {
     let meta = std::fs::metadata(dir.join(".git").join("FETCH_HEAD"))
         .or_else(|_| std::fs::metadata(dir.join("FETCH_HEAD")))
         .ok()?;
-    let t: chrono::DateTime<chrono::Utc> = meta.modified().ok()?.into();
-    Some(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    let t = Timestamp::try_from(meta.modified().ok()?).ok()?;
+    Some(t.to_rfc3339_secs_z())
 }
 
 /// GitHub keeps its established owner/repo key. Other hosts retain their
@@ -1162,7 +1164,7 @@ fn holder_in(reason: &str) -> Option<LockHolder> {
 /// tolerance in `holder_is_running` absorbs the rest.
 ///
 /// The weekday is parsed and discarded rather than skipped by position:
-/// `%a` consumes it and chrono then validates the rest, where slicing a
+/// `%a` consumes it and the parser then validates the rest, where slicing a
 /// fixed number of characters off the front would silently misread any
 /// locale or format that differs.
 ///
@@ -1174,15 +1176,11 @@ fn start_time_in(tail: &str) -> Option<i64> {
     let after = tail.split("start ").nth(1)?;
     // Up to the closing paren of `(pid N start <ctime>)`, or the end.
     let stamp = after.split(')').next()?.trim();
-    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%a %b %e %H:%M:%S %Y").ok()?;
-    // `Local` rather than `Utc`: see the doc above. An ambiguous or
-    // non-existent local time -- the hour a DST transition skips or
-    // repeats -- resolves to whichever candidate chrono offers first
-    // rather than to `None`, because a lock taken in that hour is an
-    // ordinary lock and refusing to read it would lose the signal.
-    chrono::TimeZone::from_local_datetime(&chrono::Local, &naive)
-        .earliest()
-        .map(|dt| dt.timestamp())
+    // This machine's zone rather than UTC: see the doc above. A time in the
+    // hour a DST transition repeats resolves to the first of the two, and one
+    // in the hour it skips is `None` (the pid-only check), because a start
+    // time we cannot place is not a mismatch.
+    crate::clock::parse_ctime_local(stamp).map(|t| crate::clock::ClockExt::timestamp(&t))
 }
 
 /// Whether the process a lock names is still the process that took it.
@@ -6429,14 +6427,9 @@ prunable gitdir file points to non-existent location
         )
         .expect("our own lock format must parse");
         assert_eq!(h.pid, 90962);
-        let expected = chrono::TimeZone::from_local_datetime(
-            &chrono::Local,
-            &chrono::NaiveDateTime::parse_from_str("2026-09-05 01:52:48", "%Y-%m-%d %H:%M:%S")
-                .unwrap(),
-        )
-        .earliest()
-        .unwrap()
-        .timestamp();
+        let expected = crate::clock::parse_ctime_local("Sat Sep  5 01:52:48 2026")
+            .unwrap()
+            .as_second();
         assert_eq!(h.started_at, Some(expected));
 
         // A bare pid is the common case for anybody else's lock, and it

@@ -479,6 +479,10 @@ const ROWS: Row[] = [
   row(api.updateAllRepositories, [], "update_all_repositories"),
   row(api.cancelUpdateAll, [], "cancel_update_all"),
   row(api.updateAllState, [], "update_all_state"),
+  // The scheduled Update All (#2108). The read takes nothing; the write
+  // takes only WHEN -- the scope still comes from the desktop's scan roots.
+  row(api.getRepoUpdateSchedule, [], "get_repo_update_schedule"),
+  row(api.setRepoUpdateSchedule, [{ kind: "hours", every: 2 }], "set_repo_update_schedule", { schedule: { kind: "hours", every: 2 } }),
   row(api.takeNotificationPr, [], "take_notification_pr"),
 ];
 
@@ -669,6 +673,8 @@ const POLL_EVENTS: [string, () => unknown][] = [
   // #1946. Update All's progress; it was never forwarded, so a phone sat
   // on its first frame for a run of up to ~22 minutes.
   ["update-all-progress", () => hooks.useUpdateAllProgress(1)],
+  // #2108. A scheduled run started or ended, or the setting changed.
+  ["repo-update-schedule", () => hooks.useRepoUpdateSchedule()],
 ];
 
 function wrapper({ children }: { children: ReactNode }) {

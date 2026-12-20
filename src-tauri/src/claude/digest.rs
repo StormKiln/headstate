@@ -66,7 +66,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path};
 
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use jiff::Timestamp;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,7 @@ use super::liveness::Registry;
 use super::sessions::{ListLiveness, ListRow, SessionList};
 use super::signals::Waiting;
 use super::subagent::Kind;
+use crate::clock::ClockExt;
 
 /// At most this many rows. Running sessions first, then by recency.
 ///
@@ -180,7 +181,7 @@ pub struct Failure {
 
 /// Read the digest: one registry read, the list derived from it, and
 /// the newest turn failure per session.
-pub fn read(conn: &Connection, now: DateTime<Utc>) -> Result<SessionDigest, rusqlite::Error> {
+pub fn read(conn: &Connection, now: Timestamp) -> Result<SessionDigest, rusqlite::Error> {
     let registry = super::sessions::live_registry();
     let list = super::sessions::list_with(conn, &registry)?;
     let failures = newest_failures(conn)?;
@@ -198,7 +199,7 @@ pub(super) fn assemble_measured(
     list: &SessionList,
     registry: &Registry,
     failures: &HashMap<String, Failure>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     recorder: Option<&crate::measurement::Recorder>,
 ) -> SessionDigest {
     if let Some(r) = recorder.filter(|r| r.enabled()) {
@@ -218,7 +219,7 @@ pub(super) fn assemble_measured(
                 entry.filter(|_| idle).and_then(|e| e.status_since_ms()),
                 failures
                     .get(&row.session_id)
-                    .and_then(|f| DateTime::parse_from_rfc3339(&f.at).ok())
+                    .and_then(|f| crate::clock::parse_rfc3339(&f.at).ok())
                     .map(|t| t.timestamp_millis()),
             );
         }
@@ -260,9 +261,9 @@ pub fn assemble(
     list: &SessionList,
     registry: &Registry,
     failures: &HashMap<String, Failure>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> SessionDigest {
-    let cutoff = now - TimeDelta::hours(RECENT_HOURS);
+    let cutoff = now - crate::clock::hours(RECENT_HOURS);
     let mut rows: Vec<DigestRow> = list
         .sessions
         .iter()
@@ -303,7 +304,7 @@ fn row(r: &ListRow, registry: &Registry, failures: &HashMap<String, Failure>) ->
             .entries
             .get(&r.session_id)
             .and_then(|e| e.status_since_ms())
-            .and_then(DateTime::from_timestamp_millis)
+            .and_then(crate::clock::from_millis)
     } else {
         None
     };
@@ -325,11 +326,11 @@ fn row(r: &ListRow, registry: &Registry, failures: &HashMap<String, Failure>) ->
 
 /// The turn that just ended, from the idle transition and the newest
 /// failure. `None` without an idle transition: see the module docs.
-pub fn last_turn(idle_since: Option<DateTime<Utc>>, failure: Option<&Failure>) -> Option<LastTurn> {
+pub fn last_turn(idle_since: Option<Timestamp>, failure: Option<&Failure>) -> Option<LastTurn> {
     let idle = idle_since?;
     let failed = failure
         .and_then(|f| parse(&f.at).map(|at| (at, f)))
-        .filter(|(at, _)| *at >= idle - TimeDelta::seconds(FAILURE_SLACK_SECS));
+        .filter(|(at, _)| *at >= idle - crate::clock::seconds(FAILURE_SLACK_SECS));
     Some(match failed {
         // The later of the two, so a failure recorded a moment after the
         // idle write does not move the turn's end BACKWARDS -- the phone
@@ -367,14 +368,12 @@ pub fn project_label(cwd: &str) -> Option<String> {
     parts.last().cloned()
 }
 
-fn parse(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+fn parse(s: &str) -> Option<Timestamp> {
+    crate::clock::parse_instant(s)
 }
 
-fn stamp(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+fn stamp(at: Timestamp) -> String {
+    crate::clock::rfc3339_millis_z(at)
 }
 
 #[cfg(test)]
@@ -383,8 +382,9 @@ mod tests {
     use crate::claude::liveness::RegistryEntry;
     use crate::claude::sessions::CwdState;
     use crate::claude::signals::NotWaiting;
+    use crate::clock::ClockExt;
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         parse("2026-09-26T12:00:00Z").unwrap()
     }
 
@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_failure_at_the_idle_transition_is_the_turns_outcome() {
-        let idle = DateTime::from_timestamp_millis(IDLE_MS);
+        let idle = crate::clock::from_millis(IDLE_MS);
         // Just before, and just after.
         for (at, ended) in [
             ("2026-09-26T11:58:50Z", "2026-09-26T11:59:00.000Z"),
@@ -590,7 +590,7 @@ mod tests {
             at: "2026-09-26T11:50:00Z".into(),
             error_type: Some("rate_limit".into()),
         };
-        let t = last_turn(DateTime::from_timestamp_millis(IDLE_MS), Some(&f)).unwrap();
+        let t = last_turn(crate::clock::from_millis(IDLE_MS), Some(&f)).unwrap();
         assert_eq!(t.outcome, TurnOutcome::Completed);
     }
 
@@ -768,7 +768,7 @@ mod tests {
             if !hook_first {
                 assemble_measured(&idle, &registry, &HashMap::new(), now(), Some(&r));
             }
-            let hook_at = DateTime::from_timestamp_millis(IDLE_MS - 30_000)
+            let hook_at = crate::clock::from_millis(IDLE_MS - 30_000)
                 .unwrap()
                 .to_rfc3339();
             let path = root.join("handoff");
@@ -867,7 +867,7 @@ mod tests {
                 &path,
             );
             let text = std::fs::read_to_string(path).unwrap();
-            assert!(DateTime::parse_from_rfc3339(&failures["synthetic-session"].at).is_ok());
+            assert!(crate::clock::parse_rfc3339(&failures["synthetic-session"].at).is_ok());
             let comparisons: Vec<serde_json::Value> = text
                 .lines()
                 .filter_map(|line| serde_json::from_str(line).ok())

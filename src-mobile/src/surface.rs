@@ -156,6 +156,7 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("preview_cleanup", Class::Read),
     ("cleanup_log", Class::Read),
     ("get_cleanup_prefs", Class::Read),
+    ("get_repo_update_schedule", Class::Read),
     ("assessed_worktrees", Class::Read),
     // Reads the desktop's disk to summarise a worktree; no side
     // effects, and the phone needs it to decide what to clean up.
@@ -426,6 +427,7 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("mark_assessed", Class::Write),
     ("clear_assessed", Class::Write),
     ("set_cleanup_prefs", Class::Write),
+    ("set_repo_update_schedule", Class::Write),
     ("set_poll_interval", Class::Write),
     // `open_update_pr` was a `Write` row here, mirroring the desktop's,
     // and both are gone (#964). Removed in the SAME change, which is

@@ -178,8 +178,9 @@ tauri-plugin-barcode-scanner = "2.4"
 # promise the component dropped.
 tauri-plugin-opener = "2"
 # ISO 8601 for `connection_state.last_poll` and the snapshot's
-# `received_at`. Already in the lock.
-chrono = "0.4"
+# `received_at`, through `clock.rs`. No time-zone database: the phone only
+# ever uses UTC.
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 thiserror = "2"
 
 [dev-dependencies]

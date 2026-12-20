@@ -193,6 +193,28 @@ describe("BackgroundTaskStates (#2036)", () => {
     expect(screen.queryByText(/GitLab/)).toBeNull();
   });
 
+  it("names the scheduled repository update, and says where it is switched off (#2108)", () => {
+    render(
+      <BackgroundTaskStates
+        tasks={[task({ task: "repo-update-schedule", parked: true })]}
+      />,
+    );
+    expect(
+      screen.getByText("Scheduled repository updates is off: it is switched off on the Repositories page."),
+    ).toBeTruthy();
+  });
+
+  it("explains a degraded scheduled update in terms of default branches (#2108)", () => {
+    render(
+      <BackgroundHealthNotice
+        tasks={[task({ task: "repo-update-schedule", consecutive_failures: 2, degraded: true, last_error: "offline" })]}
+        now={NOW}
+      />,
+    );
+    expect(screen.getByText("Scheduled repository updates has failed 2 times in a row.")).toBeTruthy();
+    expect(screen.getByText(/Default branches may be behind their remotes\./)).toBeTruthy();
+  });
+
   it("names the Jira refresh in a degraded notice", () => {
     render(
       <BackgroundHealthNotice

@@ -359,7 +359,7 @@ mod tests {
                 state = result.scan.unwrap().state;
                 state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
                 inventory =
-                    crate::inventory::reconcile(inventory, result.mrs, false, chrono::Utc::now());
+                    crate::inventory::reconcile(inventory, result.mrs, false, crate::clock::now());
             }
             assert_eq!(inventory.len(), 601);
             assert!(state.done);

@@ -370,7 +370,7 @@ async fn integrated_inventory_publications_retain_large_owned_progress_through_o
     let effect = crate::inventory::ConfirmedReview {
         head_oid: "head-1".into(),
         review: crate::github::model::ReviewState::Approved,
-        confirmed_at: chrono::Utc::now(),
+        confirmed_at: crate::clock::now(),
         receipt: Some(receipt),
         unresolved: false,
         confirmed_by_read: false,
@@ -1799,7 +1799,7 @@ async fn pending_continuation_allows_real_detail_and_review_and_cannot_erase_rec
         GithubEffect::Review(crate::inventory::ConfirmedReview {
             head_oid: receipt.commit_oid.clone(),
             review: crate::github::model::ReviewState::Approved,
-            confirmed_at: chrono::Utc::now(),
+            confirmed_at: crate::clock::now(),
             receipt: Some(receipt),
             unresolved: false,
             confirmed_by_read: false,
@@ -3240,7 +3240,7 @@ async fn concurrent_distinct_pr_actions_both_publish_facts() {
         let mut raw = node(n, false);
         raw["isDraft"] = json!(true);
         let mut observation =
-            crate::store::github_facts::Observation::from_node(&raw, chrono::Utc::now()).unwrap();
+            crate::store::github_facts::Observation::from_node(&raw, crate::clock::now()).unwrap();
         observation
             .facts
             .retain(|f| matches!(f.value, crate::store::github_facts::Value::Draft(_)));
@@ -3409,7 +3409,7 @@ async fn replaced_source_client_rejects_held_old_owner_fact_completion() {
     let mut raw = node(1, false);
     raw["isDraft"] = json!(true);
     let mut proof =
-        crate::store::github_facts::Observation::from_node(&raw, chrono::Utc::now()).unwrap();
+        crate::store::github_facts::Observation::from_node(&raw, crate::clock::now()).unwrap();
     for fact in &mut proof.facts {
         fact.operation = Some(polls.fact_operation().await);
     }
@@ -3508,7 +3508,7 @@ async fn terminal_detail_then_newer_positive_list_reopens_without_stale_resurrec
     terminal["state"] = json!("CLOSED");
     terminal["updatedAt"] = json!("2026-10-01T11:00:00Z");
     let proof =
-        crate::store::github_facts::Observation::from_node(&terminal, chrono::Utc::now()).unwrap();
+        crate::store::github_facts::Observation::from_node(&terminal, crate::clock::now()).unwrap();
     record_github_effect_at(
         path.clone(),
         &polls,
@@ -3718,7 +3718,7 @@ async fn equal_version_later_target_head_wins_but_earlier_started_head_cannot_re
     let mut newer = raw.clone();
     newer["headRefOid"] = json!("equal-version-new-head");
     let mut proof =
-        crate::store::github_facts::Observation::from_node(&newer, chrono::Utc::now()).unwrap();
+        crate::store::github_facts::Observation::from_node(&newer, crate::clock::now()).unwrap();
     proof
         .facts
         .retain(|f| matches!(f.value, crate::store::github_facts::Value::Queue(_)));
@@ -3745,7 +3745,7 @@ async fn equal_version_later_target_head_wins_but_earlier_started_head_cannot_re
         .contains(&crate::inventory::ReadinessField::Ci));
     // The earlier-started response completes last, even with a later wall acquisition.
     let mut old =
-        crate::store::github_facts::Observation::from_node(&raw, chrono::Utc::now()).unwrap();
+        crate::store::github_facts::Observation::from_node(&raw, crate::clock::now()).unwrap();
     for fact in &mut old.facts {
         fact.operation = Some(earlier.clone());
     }
@@ -3819,7 +3819,7 @@ async fn ordinary_equal_version_new_head_fences_old_detail_started_before_public
         let mut newer = old_raw.clone();
         newer["headRefOid"] = json!("ordinary-new-head");
         let mut fresh = receipt(newer);
-        fresh.prs[0].observation.as_mut().unwrap().last_observed_at = Some(chrono::Utc::now());
+        fresh.prs[0].observation.as_mut().unwrap().last_observed_at = Some(crate::clock::now());
         let (attempt, _) = polls
             .begin_attempt(Source::default(), CachedList::Reviewing)
             .await;
@@ -3835,7 +3835,7 @@ async fn ordinary_equal_version_new_head_fences_old_detail_started_before_public
             "ordinary head has no targeted journal to provide a fence"
         );
         let mut delayed =
-            crate::store::github_facts::Observation::from_node(&old_raw, chrono::Utc::now())
+            crate::store::github_facts::Observation::from_node(&old_raw, crate::clock::now())
                 .unwrap();
         for fact in &mut delayed.facts {
             fact.operation = Some(held_operation.clone());
@@ -3900,7 +3900,7 @@ async fn ordinary_equal_version_new_head_fences_old_detail_started_before_public
         let mut next_head = old_raw.clone();
         next_head["headRefOid"] = json!("later-target-head");
         let mut observation =
-            crate::store::github_facts::Observation::from_node(&next_head, chrono::Utc::now())
+            crate::store::github_facts::Observation::from_node(&next_head, crate::clock::now())
                 .unwrap();
         for fact in &mut observation.facts {
             fact.operation = Some(later.clone());
@@ -3989,7 +3989,7 @@ async fn identical_targeted_reads_preserve_repair_progress_and_completed_proof()
                 .await;
             let operation = polls.fact_operation_for("octocat/repo-1", 1).await;
             let mut observation =
-                crate::store::github_facts::Observation::from_node(&raw, chrono::Utc::now())
+                crate::store::github_facts::Observation::from_node(&raw, crate::clock::now())
                     .unwrap();
             for fact in &mut observation.facts {
                 fact.operation = Some(operation.clone());
@@ -4066,7 +4066,7 @@ async fn identical_targeted_reads_preserve_repair_progress_and_completed_proof()
     .await;
     let operation = polls.fact_operation_for("octocat/repo-1", 1).await;
     let mut observation =
-        crate::store::github_facts::Observation::from_node(&raw, chrono::Utc::now()).unwrap();
+        crate::store::github_facts::Observation::from_node(&raw, crate::clock::now()).unwrap();
     for fact in &mut observation.facts {
         fact.operation = Some(operation.clone());
     }
@@ -4128,7 +4128,7 @@ async fn identical_targeted_reads_preserve_repair_progress_and_completed_proof()
         changed["updatedAt"] = json!(format!("2099-01-0{}T00:00:00Z", index + 1));
         let operation = polls.fact_operation_for("octocat/repo-1", 1).await;
         let mut observation =
-            crate::store::github_facts::Observation::from_node(&changed, chrono::Utc::now())
+            crate::store::github_facts::Observation::from_node(&changed, crate::clock::now())
                 .unwrap();
         for fact in &mut observation.facts {
             fact.operation = Some(operation.clone());
@@ -4258,7 +4258,7 @@ async fn an_older_receipt_is_stamped_when_it_arrived_not_when_it_was_published()
     let (older, _) = polls.begin_attempt(source.clone(), list).await;
     let (_newer, _) = polls.begin_attempt(source.clone(), list).await;
     let permit = polls.success_publication(&older).await.unwrap();
-    let arrived_by = chrono::Utc::now();
+    let arrived_by = crate::clock::now();
     // Publication work (reconcile, persistence) happens after arrival.
     std::thread::sleep(Duration::from_millis(20));
     polls.complete(
@@ -4274,7 +4274,7 @@ async fn an_older_receipt_is_stamped_when_it_arrived_not_when_it_was_published()
     );
     let status = polls.get(&source, list);
     assert!(status.receipt_revision.is_some());
-    let stamped = chrono::DateTime::parse_from_rfc3339(&status.last_received_at.unwrap()).unwrap();
+    let stamped = crate::clock::parse_rfc3339(&status.last_received_at.unwrap()).unwrap();
     assert!(
         stamped <= arrived_by,
         "stamped {stamped}, but the data had arrived by {arrived_by}"

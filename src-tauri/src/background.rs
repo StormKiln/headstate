@@ -288,7 +288,7 @@ impl Task {
 
     /// [`Task::snapshot`] against a given monotonic instant, so a test can
     /// look past a deadline without sleeping through it.
-    fn snapshot_at(&self, mono_now: u64) -> TaskHealth {
+    pub(crate) fn snapshot_at(&self, mono_now: u64) -> TaskHealth {
         let consecutive = self.consecutive.load(Ordering::Relaxed);
         let last = self.last_success_ms.load(Ordering::Relaxed);
         let tick = self.last_tick_ms.load(Ordering::Relaxed);
@@ -398,9 +398,13 @@ pub static CLAUDE_ACTIVITY: Task = Task::new("claude-activity");
 /// cache every ten minutes, window open or not. Parked while Jira is off.
 pub static JIRA_REFRESH: Task = Task::new("jira-refresh");
 
+/// The scheduled Update All (#2108): fast-forwards default branches on the
+/// user's schedule, window open or not. Parked while the schedule is off.
+pub static REPO_SCHEDULE: Task = Task::new("repo-update-schedule");
+
 /// Every tracked task, for the command.
 ///
-/// Still a fixed list rather than a registry, now of eight: every
+/// Still a fixed list rather than a registry, now of nine: every
 /// long-running loop, plus the transcript indexer that rides on the live
 /// pass and fails independently of it. A registry would let a loop
 /// register itself and so make the list correct by construction -- but
@@ -419,6 +423,7 @@ pub fn snapshot_all() -> Vec<TaskHealth> {
         GITLAB_POLL.snapshot(),
         CLAUDE_ACTIVITY.snapshot(),
         JIRA_REFRESH.snapshot(),
+        REPO_SCHEDULE.snapshot(),
     ]
 }
 
@@ -441,7 +446,7 @@ pub fn announce_degraded<R: tauri::Runtime>(app: &tauri::AppHandle<R>, task: &Ta
 /// `Instant`, not wall time, for the reason the module docs give: it is
 /// the clock the loops' own sleeps run on, so a suspended machine pauses
 /// both together.
-fn mono_ms() -> u64 {
+pub(crate) fn mono_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now)
         .elapsed()
@@ -635,8 +640,10 @@ mod tests {
         // untracked, so the page said "healthy" while PR polling stopped.
         //
         // Eight since #2036: the Jira status refresh.
+        //
+        // Nine since #2108: the scheduled repository update.
         let all = snapshot_all();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         let names: Vec<&str> = all.iter().map(|t| t.task.as_str()).collect();
         for name in [
             "health-sampler",
@@ -647,6 +654,7 @@ mod tests {
             "gitlab-poll",
             "claude-activity",
             "jira-refresh",
+            "repo-update-schedule",
         ] {
             assert!(names.contains(&name), "{name} missing from {names:?}");
         }

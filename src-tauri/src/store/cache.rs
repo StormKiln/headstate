@@ -4,7 +4,9 @@
 //! GitHub search stays authoritative for the displayed numbers; this is
 //! purely a cache of the last successful fetch.
 
+use crate::clock::SpanExt;
 use crate::github::model::PullRequest;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Which cached list a row holds.
@@ -59,11 +61,11 @@ pub(super) const MAX_SNAPSHOT_AGE_SECS: i64 = 60 * 60;
 /// An UNPARSEABLE timestamp counts as too old. That direction is
 /// deliberate: the cost of refusing a good snapshot is one slow view, and
 /// the cost of accepting a bad one is showing merged work as open.
-pub(super) fn is_fresh(fetched_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    let Ok(naive) = chrono::NaiveDateTime::parse_from_str(fetched_at, "%Y-%m-%d %H:%M:%S") else {
+pub(super) fn is_fresh(fetched_at: &str, now: Timestamp) -> bool {
+    let Some(at) = crate::clock::parse_sqlite_utc(fetched_at) else {
         return false;
     };
-    let age = now.signed_duration_since(naive.and_utc()).num_seconds();
+    let age = now.duration_since(at).num_seconds();
     // A NEGATIVE age -- a row written in the future -- is treated as
     // fresh rather than as an error. Clocks move backwards (NTP
     // corrections, timezone changes, a VM resuming), and refusing a
@@ -95,9 +97,9 @@ pub struct CachedSnapshot {
 }
 
 /// How old `fetched_at` is, or `None` if it cannot be parsed.
-pub(super) fn age_secs(fetched_at: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
-    let naive = chrono::NaiveDateTime::parse_from_str(fetched_at, "%Y-%m-%d %H:%M:%S").ok()?;
-    Some(now.signed_duration_since(naive.and_utc()).num_seconds())
+pub(super) fn age_secs(fetched_at: &str, now: Timestamp) -> Option<i64> {
+    let at = crate::clock::parse_sqlite_utc(fetched_at)?;
+    Some(now.duration_since(at).num_seconds())
 }
 
 // The bare-rows reader `load_snapshot` and its writer `save_snapshot`
@@ -112,6 +114,7 @@ pub(super) fn age_secs(fetched_at: &str, now: chrono::DateTime<chrono::Utc>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockExt;
     use crate::github::model::MergeStateStatus;
     use crate::store::source_cache::{
         load_source_snapshot, save_owned_source_snapshot, Coverage, SnapshotData,
@@ -294,9 +297,9 @@ mod tests {
     fn freshness_is_bounded_at_an_hour() {
         // Whole seconds, so `at` loses nothing to the stored format and the
         // exact boundary can be asserted without racing the clock.
-        let now = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+        let now = crate::clock::from_secs(crate::clock::now().timestamp()).unwrap();
         let at = |secs: i64| {
-            (now - chrono::Duration::seconds(secs))
+            (now - crate::clock::seconds(secs))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         };
@@ -317,8 +320,8 @@ mod tests {
     /// only shows up for users away from UTC, which is most of them.
     #[test]
     fn the_timestamp_is_read_as_utc_not_local() {
-        let now = chrono::Utc::now();
-        let recent = (now - chrono::Duration::minutes(2))
+        let now = crate::clock::now();
+        let recent = (now - crate::clock::minutes(2))
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         assert!(
@@ -333,8 +336,8 @@ mod tests {
     /// showing it.
     #[test]
     fn a_future_timestamp_is_treated_as_fresh() {
-        let now = chrono::Utc::now();
-        let ahead = (now + chrono::Duration::hours(3))
+        let now = crate::clock::now();
+        let ahead = (now + crate::clock::hours(3))
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         assert!(is_fresh(&ahead, now));
@@ -345,7 +348,7 @@ mod tests {
     /// work as open.
     #[test]
     fn an_unparseable_timestamp_is_not_fresh() {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         assert!(!is_fresh("", now));
         assert!(!is_fresh("not a date", now));
         assert!(

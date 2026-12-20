@@ -50,6 +50,7 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 
 use super::registry::{Live, Sweep};
+use crate::clock::ClockExt;
 
 /// The `end_reason` this module writes, and nothing else does.
 ///
@@ -131,7 +132,7 @@ pub struct Crashed {
 /// Unknown and never as Running.
 fn pid_start(rec: &Live) -> Option<String> {
     rec.pid_start_epoch
-        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .and_then(crate::clock::from_secs)
         .map(|d| d.to_rfc3339())
 }
 
@@ -165,7 +166,7 @@ fn upsert_session(conn: &Connection, rec: &Live, now: &str) -> Result<(), rusqli
             // still wins -- so this can only ever be an upper bound that
             // gets corrected, never a claim that displaces a fact.
             rec.pid_start_epoch
-                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+                .and_then(crate::clock::from_secs)
                 .map(|d| d.to_rfc3339())
                 .unwrap_or_else(|| now.to_owned()),
         ],
@@ -301,7 +302,7 @@ fn record_crashed(conn: &Connection, rec: &Live, now: &str) -> Result<bool, rusq
 /// collected and reported instead of aborting: one malformed record must
 /// not cost the user the other three.
 pub fn record(conn: &mut Connection, sweep: &Sweep) -> Result<Recorded, String> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let mut out = Recorded {
         unreadable: sweep.unreadable.clone(),
         ..Default::default()

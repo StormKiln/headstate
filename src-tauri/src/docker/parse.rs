@@ -93,8 +93,8 @@ fn parse_created(s: &str) -> String {
     // last token unconditionally then removed the OFFSET, parsing failed,
     // and an empty date broke the sort that drives supersession, which
     // decides what gets deleted.
-    if let Ok(d) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S %z") {
-        return d.to_rfc3339();
+    if let Some(d) = crate::clock::rfc3339_keeping_offset(trimmed) {
+        return d;
     }
     // Only then drop a trailing ALPHABETIC token, which is what a zone
     // abbreviation looks like. A numeric offset is never stripped.
@@ -103,9 +103,7 @@ fn parse_created(s: &str) -> String {
         .filter(|(_, tail)| !tail.is_empty() && tail.chars().all(char::is_alphabetic))
         .map(|(head, _)| head)
         .unwrap_or(trimmed);
-    chrono::DateTime::parse_from_str(without_abbrev, "%Y-%m-%d %H:%M:%S %z")
-        .map(|d| d.to_rfc3339())
-        .unwrap_or_default()
+    crate::clock::rfc3339_keeping_offset(without_abbrev).unwrap_or_default()
 }
 
 /// `1.33GB`, `411MB`, `58.3MB`, `23.7kB` -> bytes.
@@ -272,7 +270,7 @@ mod tests {
         );
     }
 
-    /// Docker prints a zone abbreviation chrono cannot parse, after the
+    /// Docker prints a zone abbreviation the parser cannot read, after the
     /// numeric offset it duplicates.
     #[test]
     fn created_parses_dockers_local_time_format() {
@@ -303,6 +301,9 @@ mod tests {
                 imgs[0].created
             );
         }
+        // The offset the producer wrote is kept, as it always was.
+        assert_eq!(images(with)[0].created, "2026-08-21T21:39:15-04:00");
+        assert_eq!(images(without)[0].created, "2026-08-21T21:39:15+00:00");
     }
 
     /// A malformed line must not hide every other image.

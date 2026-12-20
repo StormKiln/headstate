@@ -3,6 +3,7 @@
 use super::admission::{retry_seconds, Admission, Bucket, ReadContext};
 use super::client::ClientError;
 use super::read_diagnostics::{Diagnostics, Event, Reason, Stage};
+use crate::clock::ClockExt;
 use octocrab::{FromResponse, Octocrab};
 use serde_json::Value;
 use std::{
@@ -211,7 +212,7 @@ impl ReadTransport {
         let retry = headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| retry_seconds(v, chrono::Utc::now()));
+            .and_then(|v| retry_seconds(v, crate::clock::now()));
         let exhausted = remaining == Some(0);
         let refused = status == 429 || (status == 403 && (retry.is_some() || exhausted));
         if exhausted && current_window {
@@ -229,7 +230,7 @@ impl ReadTransport {
         let quota = &value["data"]["rateLimit"];
         let reset = quota["resetAt"]
             .as_str()
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .and_then(|v| crate::clock::parse_rfc3339(v).ok())
             .map(|v| v.timestamp().max(0) as u64);
         let remaining = quota["remaining"].as_u64();
         let current_window = self.admission.observe(Bucket::Graphql, remaining, reset);
@@ -471,7 +472,7 @@ impl ReadTransport {
                             .headers()
                             .get("retry-after")
                             .and_then(|v| v.to_str().ok())
-                            .and_then(|v| retry_seconds(v, chrono::Utc::now()));
+                            .and_then(|v| retry_seconds(v, crate::clock::now()));
                         self.observe_headers(read.bucket(), status, response.headers());
                         let exhausted = remaining == Some(0);
                         let refused = status == 429
@@ -587,7 +588,7 @@ pub(super) fn response_retry(headers: &hyper::HeaderMap) -> Option<u64> {
     headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| retry_seconds(v, chrono::Utc::now()))
+        .and_then(|v| retry_seconds(v, crate::clock::now()))
 }
 fn secondary_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
@@ -595,7 +596,7 @@ fn secondary_message(message: &str) -> bool {
 }
 
 fn seconds_until(epoch: u64) -> u64 {
-    epoch.saturating_sub(chrono::Utc::now().timestamp().max(0) as u64)
+    epoch.saturating_sub(crate::clock::now().timestamp().max(0) as u64)
 }
 
 fn graphql_exhausted(value: &Value) -> bool {
@@ -622,6 +623,7 @@ fn graphql_exhausted(value: &Value) -> bool {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    use crate::clock::ClockExt;
     use std::sync::Arc;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
@@ -971,7 +973,7 @@ mod admission_tests {
                     .insert_header("x-ratelimit-remaining", "4321")
                     .insert_header(
                         "x-ratelimit-reset",
-                        (chrono::Utc::now().timestamp() + 3600).to_string(),
+                        (crate::clock::now().timestamp() + 3600).to_string(),
                     )
                     .set_body_json(serde_json::json!({"ok":true})),
             )
@@ -1000,7 +1002,7 @@ mod admission_tests {
                         .insert_header("x-ratelimit-remaining", "0")
                         .insert_header(
                             "x-ratelimit-reset",
-                            (chrono::Utc::now().timestamp() + 3600).to_string(),
+                            (crate::clock::now().timestamp() + 3600).to_string(),
                         )
                         .insert_header("retry-after", "120")
                         .set_body_json(serde_json::json!({"message":"secondary rate limit"})),
@@ -1037,13 +1039,13 @@ mod admission_tests {
         let server = MockServer::start().await;
         let transport = ReadTransport::default();
         let crab = client(&server).await;
-        let reset = chrono::Utc::now().timestamp() + 3600;
+        let reset = crate::clock::now().timestamp() + 3600;
         for (remaining, window) in [(900, reset), (12, reset - 1800)] {
             server.reset().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "data":{"rateLimit":{"remaining":remaining,"resetAt":
-                        chrono::DateTime::from_timestamp(window, 0).unwrap().to_rfc3339()}}
+                        crate::clock::from_secs(window).unwrap().to_rfc3339()}}
                 })))
                 .mount(&server)
                 .await;
@@ -1077,7 +1079,7 @@ mod admission_tests {
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data":{"rateLimit":{"remaining":7,"resetAt":
-                    chrono::DateTime::from_timestamp(reset - 7200, 0).unwrap().to_rfc3339()}}
+                    crate::clock::from_secs(reset - 7200).unwrap().to_rfc3339()}}
             })))
             .mount(&server)
             .await;
@@ -1130,7 +1132,7 @@ mod admission_tests {
         use super::super::client::GitHubClient;
         let server = MockServer::start().await;
         let base = GitHubClient::new(client(&server).await);
-        let reset = chrono::Utc::now().timestamp() + 1800;
+        let reset = crate::clock::now().timestamp() + 1800;
         Mock::given(method("PUT"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -1184,7 +1186,7 @@ mod admission_tests {
                 );
                 headers.insert(
                     "x-ratelimit-reset",
-                    (chrono::Utc::now().timestamp() + 1800)
+                    (crate::clock::now().timestamp() + 1800)
                         .to_string()
                         .parse()
                         .unwrap(),
@@ -1279,7 +1281,7 @@ mod admission_tests {
     #[tokio::test]
     async fn old_window_exhaustion_does_not_block_a_new_window() {
         let transport = ReadTransport::default();
-        let reset = chrono::Utc::now().timestamp() as u64 + 3600;
+        let reset = crate::clock::now().timestamp() as u64 + 3600;
         let mut headers = hyper::HeaderMap::new();
         headers.insert("x-ratelimit-reset", reset.to_string().parse().unwrap());
         headers.insert("x-ratelimit-remaining", "5000".parse().unwrap());

@@ -3,7 +3,7 @@ use crate::{
     identity::{PrIdentity, Source},
     store::{CachedList, StoreError},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -81,7 +81,7 @@ impl Default for GithubPartition {
 }
 impl GithubPartition {
     fn valid(&self) -> bool {
-        let time = |t| DateTime::from_timestamp(t, 0).is_some();
+        let time = |t| crate::clock::from_secs(t).is_some();
         let window = |w: &Window| {
             w.lo <= w.hi
                 && time(w.lo)
@@ -159,7 +159,8 @@ pub struct Candidate {
     pub identity: PrIdentity,
     pub id: String,
     pub head: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::serde_utc")]
+    pub created_at: Timestamp,
     pub negative_at: Option<i64>,
     pub eligible_at: i64,
     pub failures: u32,
@@ -606,7 +607,7 @@ mod tests {
             },
             id: "PR1".into(),
             head: "head".into(),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             negative_at: Some(1),
             eligible_at: 2000,
             failures: 2,
@@ -827,7 +828,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.sqlite");
-        let a = crate::store::open_db(&path).unwrap();
+        let mut a = crate::store::open_db(&path).unwrap();
         let b = crate::store::open_db(&path).unwrap();
         b.busy_timeout(std::time::Duration::from_millis(50))
             .unwrap();

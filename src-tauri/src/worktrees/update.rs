@@ -181,7 +181,7 @@ pub fn reconcile_update_scope(
 /// happen is an unattended run with no end at all. Cancellation is the
 /// tool for "I did not mean this" and fires in seconds; this is only the
 /// floor under an unattended one.
-const RUN_CEILING: Duration = Duration::from_secs(20 * 60);
+pub const RUN_CEILING: Duration = Duration::from_secs(20 * 60);
 
 /// What happened to one repository.
 ///
@@ -217,7 +217,7 @@ const RUN_CEILING: Duration = Duration::from_secs(20 * 60);
 /// nothing while git's refusal usually names the problem exactly, and at
 /// N repositories that is the only thing making a failure list
 /// actionable.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum UpdateResult {
     /// Fast-forwarded, carrying git's own output.
@@ -251,7 +251,7 @@ pub enum UpdateResult {
 /// outcome in a dependency-update run. Two same-named types in one crate,
 /// both about "an update", is the kind of collision a reader resolves
 /// wrongly once and then trusts.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RepoUpdateOutcome {
     pub path: String,
     pub result: UpdateResult,
@@ -288,7 +288,7 @@ pub struct RepoUpdateOutcome {
 /// repositories. They are not repositories; they are a hole in the list,
 /// and summing them into a per-repository outcome would invent rows for
 /// things that were never enumerated.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAllReport {
     pub diagnostics: Vec<super::scan::DiscoveryDiagnostic>,

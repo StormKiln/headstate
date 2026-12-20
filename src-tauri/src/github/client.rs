@@ -1700,7 +1700,7 @@ impl GitHubClient {
             "variables": { "owner": owner, "repo": name, "number": number }
         });
         let mut v = self.graphql_partial_ok(&body).await?;
-        let acquired_at = chrono::Utc::now();
+        let acquired_at = crate::clock::now();
         if let Some(viewer) = map_viewer(&v).filter(|v| !v.is_empty()) {
             let _ = self.viewer.set(viewer);
         }

@@ -16,17 +16,7 @@ version = 2
 # unic-* crates reach us only through tauri-utils -> urlpattern, are
 # "unmaintained" notices rather than vulnerabilities, and have no safe
 # upgrade. Revisit when Tauri moves urlpattern off unic.
-# ZIP extraction in the pinned libsodium 1.24.0 source is ONLY a Windows
-# MSVC fallback. iOS/Android compile signed tar.gz sources; failure never
-# falls back to ZIP. make deny-mobile verifies exact registry checksums,
-# phone target scope, and the sole build-only dependency edge before audit.
-# ZIP >=9 is not published at time of triage. Remove these acceptances via
-# #1829 when a compatible patched dependency exists; any scope drift fails.
 ignore = [
-  "RUSTSEC-2026-0367",  # unreachable ZIP permission extraction on phone targets
-  "RUSTSEC-2026-0368",  # unreachable ZIP symlink extraction on phone targets
-  "RUSTSEC-2026-0369",  # unreachable ZIP chmod extraction on phone targets
-  "RUSTSEC-2026-0429",  # unreachable ZIP oversized-symlink abort on phone targets
   "RUSTSEC-2025-0075",  # unic-char-range unmaintained
   "RUSTSEC-2025-0080",  # unic-common unmaintained
   "RUSTSEC-2025-0081",  # unic-char-property unmaintained
@@ -51,6 +41,16 @@ ignore = [
   # the fix (0.7.7). Accepted 2026-10-24. Revisit when the stronghold
   # plugin moves off k256 0.13.
   "RUSTSEC-2026-0387",  # crypto-bigint 0.5.5 via stronghold, no fixed 0.5.x
+  # curve25519-dalek 4.1.3 reaches us only through tauri-plugin-stronghold ->
+  # iota_stronghold / iota-crypto 0.23.2 (latest, unreleased since 2024-08),
+  # which require dalek 4; the fix is >=5.1.0, so nothing here can move to it.
+  # RUSTSEC-2026-0620 is the AVX512 backend: on 4.0-4.1.3 it is selected only
+  # on a nightly build running on x86_64 with avx512ifma/vl. Both phone
+  # targets are aarch64 and every build here is stable (rust-toolchain.toml
+  # pins 1.98.1; no nightly in CI). By ID because cargo-deny cannot scope an
+  # ignore to a version or arch. Accepted 2026-12-19. Remove with stronghold
+  # itself: the plugin is deprecated upstream (plugins-workspace#3494) -- #2110.
+  "RUSTSEC-2026-0620",  # curve25519-dalek 4.1.3 AVX512 backend, nightly x86_64 only
 ]
 
 [licenses]

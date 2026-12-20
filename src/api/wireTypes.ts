@@ -40,6 +40,8 @@ export interface RemoteEvents {
   "claude-transcript-activity": TranscriptActivity;
   /// `(done, total)`, counts only (#1946).
   "update-all-progress": [number, number];
+  /// No payload (#2108): re-read the schedule.
+  "repo-update-schedule": null;
 }
 
 /// Existing remote command without a frontend wrapper. Mirrors ClaudeLiveState
