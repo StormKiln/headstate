@@ -430,3 +430,11 @@ fn component_keys_fold_case_per_os() {
         component_key(Os::Linux, Path::new("/h/code"))
     );
 }
+
+#[test]
+fn the_production_gate_is_open_by_user_decision_and_consent_starts_at_zero() {
+    use super::model::{Gate, HomeSettings, PROTECTED_CONSENT_VERSION};
+    assert!(Gate::production().protected_opt_in_verified);
+    assert_eq!(HomeSettings::default().protected_consent, 0);
+    assert_eq!(PROTECTED_CONSENT_VERSION, 1);
+}

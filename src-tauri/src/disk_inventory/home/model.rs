@@ -108,3 +108,27 @@ pub struct Findings {
     pub links_skipped: u64,
     pub thresholds: Thresholds,
 }
+
+/// User decision (2026-12-20): the macOS protected-folder opt-in ships on.
+/// The gate stays an injected value so tests can close it.
+pub const PROTECTED_OPT_IN_VERIFIED: bool = true;
+/// Bump whenever the consent sentence changes; older consent is void.
+pub const PROTECTED_CONSENT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    pub protected_opt_in_verified: bool,
+}
+impl Gate {
+    pub fn production() -> Self {
+        Gate {
+            protected_opt_in_verified: PROTECTED_OPT_IN_VERIFIED,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeSettings {
+    /// 0 means no consent. Effective only when equal to `PROTECTED_CONSENT_VERSION`.
+    pub protected_consent: u32,
+}

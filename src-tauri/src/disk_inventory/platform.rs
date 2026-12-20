@@ -45,6 +45,27 @@ pub fn file_facts(_path: &Path, _metadata: &Metadata) -> Result<FileFacts, Strin
     Err("File allocation and identity are unavailable on this platform".into())
 }
 
+/// The identity of what `path` resolves to, following links (a junction or
+/// symlink root gives its target's identity). Matches the identity format of
+/// [`file_facts`], so it can be compared with the walker's directory identities.
+pub fn followed_identity(path: &Path) -> std::io::Result<String> {
+    #[cfg(windows)]
+    {
+        windows::followed_identity(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let metadata = std::fs::metadata(path)?;
+        file_facts_io(path, &metadata).map(|facts| facts.identity)
+    }
+}
+
+/// The current user's SID as text, for the per-user Recycle Bin folder.
+#[cfg(windows)]
+pub fn current_user_sid() -> Option<String> {
+    windows::current_user_sid()
+}
+
 pub fn volumes(stop: &Arc<AtomicBool>) -> Vec<Volume> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut out: Vec<Volume> = disks.iter().map(|d| {
@@ -238,9 +259,18 @@ mod windows {
             &out[..out.iter().position(|c| *c == 0).unwrap_or(out.len())],
         ))
     }
-    pub fn facts(path: &Path, metadata: &Metadata) -> std::io::Result<FileFacts> {
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // Metadata access only, share read/write/delete, open existing, no reparse traversal.
+    fn identity_of(info: &Info) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            info.volume, info.index_high, info.index_low, info.created[0], info.created[1]
+        )
+    }
+    /// Opens `path` for metadata only and reads its file information.
+    /// `flags` decides whether a reparse point is followed.
+    fn query(path: &[u16], flags: u32) -> std::io::Result<Info> {
+        // SAFETY: `path` is NUL-terminated and outlives the call; the handle is
+        // checked against INVALID_HANDLE_VALUE, closed exactly once, and `info`
+        // is a plain struct that GetFileInformationByHandle fills.
         unsafe {
             let handle = CreateFileW(
                 path.as_ptr(),
@@ -248,7 +278,7 @@ mod windows {
                 7,
                 std::ptr::null_mut(),
                 3,
-                0x02200000,
+                flags,
                 std::ptr::null_mut(),
             );
             if handle as isize == -1 {
@@ -256,28 +286,104 @@ mod windows {
             }
             let mut info: Info = std::mem::zeroed();
             let ok = GetFileInformationByHandle(handle, &mut info);
+            let error = std::io::Error::last_os_error();
             CloseHandle(handle);
             if ok == 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(error);
             }
+            Ok(info)
+        }
+    }
+    pub fn facts(path: &Path, metadata: &Metadata) -> std::io::Result<FileFacts> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Metadata access only, share read/write/delete, open existing, no reparse traversal.
+        let info = query(&wide, 0x02200000)?;
+        // SAFETY: `wide` is NUL-terminated; the out-pointer is a live local.
+        let allocated = unsafe {
             SetLastError(0);
             let mut high = 0;
-            let low = GetCompressedFileSizeW(path.as_ptr(), &mut high);
-            let allocated = if low == u32::MAX && GetLastError() != 0 {
+            let low = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+            if low == u32::MAX && GetLastError() != 0 {
                 None
             } else {
                 Some((u64::from(high) << 32) | u64::from(low))
-            };
-            Ok(FileFacts {
-                identity: format!(
-                    "{}:{}:{}:{}:{}",
-                    info.volume, info.index_high, info.index_low, info.created[0], info.created[1]
-                ),
-                volume: info.volume.to_string(),
-                logical: metadata.len(),
-                allocated,
-                links: u64::from(info.links),
-            })
+            }
+        };
+        Ok(FileFacts {
+            identity: identity_of(&info),
+            volume: info.volume.to_string(),
+            logical: metadata.len(),
+            allocated,
+            links: u64::from(info.links),
+        })
+    }
+    /// FILE_FLAG_BACKUP_SEMANTICS without OPEN_REPARSE_POINT: a junction or
+    /// symlink resolves to its target.
+    pub fn followed_identity(path: &Path) -> std::io::Result<String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        query(&wide, 0x02000000).map(|info| identity_of(&info))
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process: *mut std::ffi::c_void,
+            access: u32,
+            token: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token: *mut std::ffi::c_void,
+            class: u32,
+            info: *mut std::ffi::c_void,
+            length: u32,
+            returned: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, out: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    pub fn current_user_sid() -> Option<String> {
+        const TOKEN_QUERY: u32 = 8;
+        const TOKEN_USER: u32 = 1;
+        // SAFETY: every pointer is to a live local or buffer; the token handle
+        // is closed once; the string from ConvertSidToStringSidW is freed with
+        // LocalFree after it is copied. The buffer is sized by the first call
+        // and the SID pointer inside TOKEN_USER points into that same buffer.
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+            let mut buffer = vec![0u8; needed as usize];
+            let mut sid_text = None;
+            if needed > 0
+                && GetTokenInformation(
+                    token,
+                    TOKEN_USER,
+                    buffer.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                ) != 0
+            {
+                let sid = *(buffer.as_ptr() as *const *mut std::ffi::c_void);
+                let mut out: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(sid, &mut out) != 0 && !out.is_null() {
+                    let mut len = 0;
+                    while *out.add(len) != 0 {
+                        len += 1;
+                    }
+                    sid_text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                        out, len,
+                    )));
+                    LocalFree(out.cast());
+                }
+            }
+            CloseHandle(token);
+            sid_text
         }
     }
 }
