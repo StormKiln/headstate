@@ -47,7 +47,7 @@ function scan(over: Partial<HomeScan> = {}): HomeScan {
         thresholds: { large_file: b(1), other_folder: b(1), large_files_top: 50, other_folders_top: 25 }, save_error: null, ...over,
     };
 }
-const read = (over: Partial<HomeRead> = {}): HomeRead => ({ scan: scan(), reconciliation: null, interrupted: null, running_elsewhere: false, managed_inventory: [], unreadable: 0, volume_changed: false, ...over });
+const read = (over: Partial<HomeRead> = {}): HomeRead => ({ scan: scan(), reconciliation: null, interrupted: null, running_elsewhere: false, managed_inventory: [], unreadable: 0, volume_changed: false, last_complete_at: null, ...over });
 const status = (over: Partial<HomeStatus> = {}): HomeStatus => ({ run_id: null, running: false, phase: null, visited: 0, current_path: null, found: null, resumable: false, error: null, error_kind: null, ...over });
 const caps = (over: Partial<HomeCapabilities> = {}): HomeCapabilities => ({ platform: "macos", supported: true, unsupported_reason: null, protected_folders: [], opt_in_available: true, consent_version: PROTECTED_CONSENT_VERSION, settings: { protected_consent: 0 }, ...over });
 
@@ -503,5 +503,49 @@ describe("home scan: counts are qualified", () => {
         const caches = screen.getAllByTestId("disk-scan-category")[1];
         fireEvent.click(within(caches).getByText("How to clean up"));
         expect(within(caches).getByText(/Homebrew/)).toBeTruthy();
+    });
+});
+
+describe("home scan: a partial run beside the last complete scan", () => {
+    it("shows the cancelled run as current, labelled 'at least', with the last complete scan's date", async () => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ status: "canceled", stop_reason: "canceled", measured_complete: false }), last_complete_at: 1700000000 }));
+        await show();
+        expect(screen.getByText("Scan cancelled. Showing what was measured.")).toBeTruthy();
+        expect(screen.getByText(/At least 60\.0 GiB measured/)).toBeTruthy();
+        expect(screen.getByText(`Last complete scan: ${new Date(1700000000 * 1000).toLocaleString()}.`)).toBeTruthy();
+    });
+    it("says nothing about an earlier scan when the shown one is complete or none exists", async () => {
+        await show();
+        expect(screen.queryByText(/Last complete scan/)).toBeNull();
+        cleanup();
+        api.homeResult.mockResolvedValue(read({ scan: scan({ status: "canceled", measured_complete: false }), last_complete_at: null }));
+        await show();
+        expect(screen.queryByText(/Last complete scan/)).toBeNull();
+    });
+});
+
+describe("home scan: Try again and stale errors", () => {
+    it("Try again with no saved scan starts a fresh run too", async () => {
+        api.homeStatus.mockResolvedValue(status({ error: "disk unreadable", error_kind: "failed" }));
+        api.homeResult.mockResolvedValue(read({ scan: null }));
+        api.startHomeScan.mockResolvedValue(status({ running: true, run_id: "n" }));
+        await show();
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Try again" })); });
+        expect(api.startHomeScan).toHaveBeenLastCalledWith(true);
+    });
+    it("a failed cancel is not still on screen after the next scan starts", async () => {
+        api.homeStatus.mockResolvedValueOnce(status({ running: true, run_id: "r1" })).mockResolvedValue(status());
+        api.cancelHomeScan.mockRejectedValue(new Error("That scan is no longer current."));
+        api.startHomeScan.mockResolvedValue(status({ running: true, run_id: "r2" }));
+        vi.useFakeTimers();
+        try {
+            await show();
+            await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel scan" })); });
+            expect(screen.getByRole("alert").textContent).toContain("Could not cancel the scan");
+            await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+            api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r2" }));
+            await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Scan again" })); });
+            expect(screen.queryByText(/Could not cancel the scan/)).toBeNull();
+        } finally { vi.useRealTimers(); }
     });
 });

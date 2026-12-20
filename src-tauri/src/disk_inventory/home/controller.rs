@@ -560,17 +560,9 @@ impl HomeController {
             .ok_or("Home scan is not available on this platform.")?;
         let _guard = IoPolicyGuard::enter()
             .map_err(|e| format!("Could not stop cloud downloads for this scan: {e}"))?;
-        let mut home = self.deps.home.clone();
-        let canonical_home = (self.deps.canonicalize)(&home).unwrap_or_else(|_| home.clone());
-        // A home folder that is itself a link is walked through to its target.
-        if self
-            .deps
-            .fs
-            .lstat(&home)
-            .is_ok_and(|s| s.kind == StatKind::Symlink)
-        {
-            home.clone_from(&canonical_home);
-        }
+        let home = self.walked_home();
+        let canonical_home =
+            (self.deps.canonicalize)(&self.deps.home).unwrap_or_else(|_| self.deps.home.clone());
         let home_device = self.deps.fs.lstat(&home).ok().map(|s| s.volume);
         // A fresh flag, not the run's: the platform read starts a program that
         // refuses once the run is cancelled, and the saved result would lose
@@ -897,7 +889,16 @@ impl HomeController {
         let slots = self
             .store
             .slots(&self.instance_id, shown_run.as_deref(), now)?;
-        let scan = live.or(latest.scan);
+        // The run in front of the user: the live one, else a newer cancelled or
+        // partial run, else the saved complete scan.
+        let last_complete_at = latest
+            .scan
+            .as_ref()
+            .filter(|s| s.status == "complete")
+            .map(|s| s.finished_at);
+        let scan = live.or(latest.partial).or(latest.scan);
+        let last_complete_at =
+            last_complete_at.filter(|_| scan.as_ref().is_some_and(|s| s.status != "complete"));
         let observations = self.store.observations()?;
         let matching: Option<&Observation> = scan.as_ref().and_then(|s| {
             observations
@@ -922,6 +923,7 @@ impl HomeController {
                 .as_ref()
                 .map(|s| inventory_managed(&s.configuration.pruned, matching))
                 .unwrap_or_default(),
+            last_complete_at,
             volume_changed: scan
                 .as_ref()
                 .is_some_and(|s| self.current_volume_id().is_some_and(|id| id != s.volume.id)),
@@ -933,6 +935,23 @@ impl HomeController {
     }
 
     /// The home volume's id, cached for a minute: finding it can start a program.
+    /// The folder the scan walks: the home folder, or what it links to when the
+    /// home folder is itself a link. Setup and the read-time disk check both ask
+    /// this, so they never disagree about which disk home is on.
+    fn walked_home(&self) -> PathBuf {
+        let home = self.deps.home.clone();
+        let is_link = self
+            .deps
+            .fs
+            .lstat(&home)
+            .is_ok_and(|s| s.kind == StatKind::Symlink);
+        if is_link {
+            (self.deps.canonicalize)(&home).unwrap_or(home)
+        } else {
+            home
+        }
+    }
+
     fn current_volume_id(&self) -> Option<String> {
         let mut cache = self.volume_cache.lock().ok()?;
         if let Some((at, id)) = cache.as_ref() {
@@ -940,7 +959,12 @@ impl HomeController {
                 return id.clone();
             }
         }
-        let device = self.deps.fs.lstat(&self.deps.home).ok().map(|s| s.volume);
+        let device = self
+            .deps
+            .fs
+            .lstat(&self.walked_home())
+            .ok()
+            .map(|s| s.volume);
         let volume = home_volume(
             &(self.deps.volumes)(&Arc::new(AtomicBool::new(false))),
             device.as_deref(),

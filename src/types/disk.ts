@@ -196,6 +196,8 @@ export interface HomeRead {
     managed_inventory: HomeManagedRow[];
     unreadable: number;
     volume_changed: boolean;
+    /** When the last COMPLETE scan finished, while `scan` is a cancelled or partial run shown beside it. */
+    last_complete_at: number | null;
 }
 export interface HomeStatus {
     run_id: string | null;

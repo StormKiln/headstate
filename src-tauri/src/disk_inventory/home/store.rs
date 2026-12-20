@@ -8,6 +8,9 @@ use std::path::PathBuf;
 
 pub const SETTINGS_KEY: &str = "disk_home_scan_settings_v1";
 pub const LATEST_KEY: &str = "disk_home_scan_latest_v1";
+/// A cancelled or partial run kept beside a saved COMPLETE scan, which it must
+/// never replace.
+pub const PARTIAL_KEY: &str = "disk_home_scan_partial_v1";
 /// A prefix: one key per run, `disk_home_scan_running_v1:<run_id>`.
 pub const RUNNING_PREFIX: &str = "disk_home_scan_running_v1:";
 /// More than twice a batch: a slot older than this has no live owner.
@@ -60,6 +63,8 @@ pub struct Slots {
 #[derive(Debug)]
 pub struct LatestRead {
     pub scan: Option<HomeScan>,
+    /// A newer cancelled or partial run kept beside a saved complete scan.
+    pub partial: Option<HomeScan>,
     pub unreadable: u64,
 }
 
@@ -107,31 +112,31 @@ pub fn save_settings(conn: &Connection, settings: &HomeSettings) -> Result<(), S
     crate::store::settings::set(conn, SETTINGS_KEY, settings).map_err(|e| e.to_string())
 }
 
-pub fn read_latest(conn: &Connection) -> Result<LatestRead, String> {
+/// One saved result: the scan, and whether it could not be read.
+fn read_saved(conn: &Connection, key: &str) -> Result<(Option<HomeScan>, u64), String> {
     let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            [LATEST_KEY],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(|e| e.to_string())?;
     Ok(
         match raw.map(|text| serde_json::from_str::<Latest>(&text)) {
-            None => LatestRead {
-                scan: None,
-                unreadable: 0,
-            },
-            Some(Ok(latest)) if latest.schema_version <= HOME_SCAN_SCHEMA => LatestRead {
-                scan: Some(latest.payload),
-                unreadable: 0,
-            },
-            Some(_) => LatestRead {
-                scan: None,
-                unreadable: 1,
-            },
+            None => (None, 0),
+            Some(Ok(saved)) if saved.schema_version <= HOME_SCAN_SCHEMA => (Some(saved.payload), 0),
+            Some(_) => (None, 1),
         },
     )
+}
+
+pub fn read_latest(conn: &Connection) -> Result<LatestRead, String> {
+    let (scan, bad_latest) = read_saved(conn, LATEST_KEY)?;
+    let (partial, bad_partial) = read_saved(conn, PARTIAL_KEY)?;
+    Ok(LatestRead {
+        scan,
+        partial,
+        unreadable: bad_latest + bad_partial,
+    })
 }
 
 pub fn write_running(
@@ -166,7 +171,7 @@ pub fn delete_slot(conn: &Connection, run_id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// One IMMEDIATE transaction: write the latest result, delete this run's slot,
+/// One IMMEDIATE transaction: write the result (see below), delete this run's slot,
 /// this instance's other slots and every stale slot of another instance. A fresh slot of another run is
 /// never deleted.
 pub fn promote(
@@ -183,7 +188,17 @@ pub fn promote(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    put(&tx, LATEST_KEY, &text)?;
+    // A complete scan is the result. A cancelled or partial one is, too, unless
+    // a complete scan is already saved: that one stays, and the newer run is
+    // kept beside it.
+    let (saved, _) = read_saved(&tx, LATEST_KEY)?;
+    if scan.status == "complete" || !saved.is_some_and(|s| s.status == "complete") {
+        put(&tx, LATEST_KEY, &text)?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [PARTIAL_KEY])
+            .map_err(|e| e.to_string())?;
+    } else {
+        put(&tx, PARTIAL_KEY, &text)?;
+    }
     delete_slot(&tx, run_id)?;
     for (key, value) in slots_raw(&tx)? {
         // Another instance's stale slot, or any other slot of this one: a

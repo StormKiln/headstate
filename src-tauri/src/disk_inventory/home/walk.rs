@@ -276,11 +276,6 @@ fn safety_str(s: Safety) -> &'static str {
 fn newer(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.max(b)
 }
-/// A folder that became an Other-folders row owns its subtree: its
-/// incompleteness is recorded on that row and does not travel upward.
-fn claimed(frame: &Frame, remaining: u64, qualified: bool) -> bool {
-    frame.owner == Owner::None && remaining == 0 && qualified && !frame.qualified
-}
 fn plural(n: u64) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
@@ -840,7 +835,7 @@ impl HomeWalk {
                 parent.modified = newer(parent.modified, frame.modified);
                 // What is unmeasured below a folder is unmeasured in whatever
                 // row or Other-folders candidate that folder's bytes belong to.
-                if parent.owner == frame.owner && !claimed(&frame, un, qualified) {
+                if parent.owner == frame.owner {
                     parent.incomplete |= incomplete;
                 }
             }

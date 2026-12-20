@@ -276,3 +276,111 @@ fn promotion_also_removes_this_instances_other_dead_slots() {
     assert!(!slot_exists(&conn, "old-own"));
     assert!(slot_exists(&conn, "fresh-other"));
 }
+
+fn with_status(id: &str, status: &str, finished_at: i64) -> HomeScan {
+    let mut scan = sample_scan(id);
+    scan.status = status.into();
+    scan.findings.measured_complete = status == "complete";
+    scan.finished_at = finished_at;
+    scan
+}
+
+#[test]
+fn a_cancelled_or_partial_scan_never_replaces_a_saved_complete_one() {
+    let (_dir, mut conn) = db();
+    promote(
+        &mut conn,
+        "a",
+        "me",
+        2000,
+        &with_status("a", "complete", 1010),
+    )
+    .unwrap();
+    promote(
+        &mut conn,
+        "b",
+        "me",
+        2001,
+        &with_status("b", "canceled", 1500),
+    )
+    .unwrap();
+    let read = read_latest(&conn).unwrap();
+    assert_eq!(
+        read.scan.as_ref().unwrap().id,
+        "a",
+        "the complete result stays"
+    );
+    assert_eq!(
+        read.partial.as_ref().unwrap().id,
+        "b",
+        "the newer partial is kept beside it"
+    );
+    // A later partial replaces the earlier partial, not the complete one.
+    promote(
+        &mut conn,
+        "c",
+        "me",
+        2002,
+        &with_status("c", "paused", 1600),
+    )
+    .unwrap();
+    let read = read_latest(&conn).unwrap();
+    assert_eq!(
+        (
+            read.scan.unwrap().id.as_str(),
+            read.partial.unwrap().id.as_str()
+        ),
+        ("a", "c")
+    );
+}
+
+#[test]
+fn a_complete_scan_replaces_both_and_a_partial_with_nothing_complete_becomes_the_latest() {
+    let (_dir, mut conn) = db();
+    promote(
+        &mut conn,
+        "p",
+        "me",
+        2000,
+        &with_status("p", "canceled", 1000),
+    )
+    .unwrap();
+    let read = read_latest(&conn).unwrap();
+    assert_eq!(
+        read.scan.as_ref().unwrap().id,
+        "p",
+        "nothing complete to protect"
+    );
+    assert!(read.partial.is_none());
+    promote(
+        &mut conn,
+        "a",
+        "me",
+        2001,
+        &with_status("a", "complete", 1100),
+    )
+    .unwrap();
+    promote(
+        &mut conn,
+        "q",
+        "me",
+        2002,
+        &with_status("q", "canceled", 1200),
+    )
+    .unwrap();
+    assert!(read_latest(&conn).unwrap().partial.is_some());
+    promote(
+        &mut conn,
+        "b",
+        "me",
+        2003,
+        &with_status("b", "complete", 1300),
+    )
+    .unwrap();
+    let read = read_latest(&conn).unwrap();
+    assert_eq!(read.scan.unwrap().id, "b");
+    assert!(
+        read.partial.is_none(),
+        "a new complete result retires the older partial"
+    );
+}

@@ -122,6 +122,10 @@ impl FakeFs {
         self.lstat_err.insert(PathBuf::from(path), kind);
         self
     }
+    pub(super) fn on_volume_abs(mut self, path: &str, v: &str) -> Self {
+        self.volume.insert(PathBuf::from(path), v.into());
+        self
+    }
     pub(super) fn on_volume(mut self, rel: &str, v: &str) -> Self {
         self.volume.insert(p(rel), v.into());
         self
@@ -997,4 +1001,45 @@ fn a_refused_opted_in_folder_points_at_system_settings() {
         "{}",
         n[0].reason
     );
+}
+
+#[test]
+fn a_denied_folder_deep_inside_a_row_makes_the_row_partial() {
+    // The note lands three folders below the row, so the mark has to travel up.
+    let fs = FakeFs::new()
+        .file(".gradle/caches/ok", 300)
+        .file(".gradle/caches/x/y/data", 50)
+        .dir(".gradle/caches/x/y/locked")
+        .list_fails(".gradle/caches/x/y/locked", io::ErrorKind::PermissionDenied);
+    let (_, f) = run(&fs, config(Os::Linux));
+    assert_eq!(
+        row_states(&f, "developer-caches"),
+        vec![("/h/.gradle/caches".to_string(), "partial".to_string())]
+    );
+}
+
+#[test]
+fn a_partial_row_does_not_make_the_folder_around_it_partial() {
+    // `proj` is an Other-folders row; `proj/target` is a build row with a denied folder.
+    // Each is a different attribution, so the row's gap is not the folder's.
+    let fs = FakeFs::new()
+        .file("proj/a1", 600)
+        .file("proj/a2", 600)
+        .file("proj/target/x", 10)
+        .dir("proj/target/locked")
+        .list_fails("proj/target/locked", io::ErrorKind::PermissionDenied);
+    let mut c = config(Os::Linux);
+    c.manifest = Box::new(|_, name| (name == "target").then_some("Cargo output"));
+    let (_, f) = run(&fs, c);
+    assert_eq!(
+        row_states(&f, "build-output"),
+        vec![("/h/proj/target".to_string(), "partial".to_string())]
+    );
+    let proj = f
+        .other_folders
+        .rows
+        .iter()
+        .find(|r| r.path == "/h/proj")
+        .expect("proj is an Other folders row");
+    assert_eq!(proj.state, "complete");
 }

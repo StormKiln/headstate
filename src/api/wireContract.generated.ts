@@ -903,7 +903,7 @@ export const wireGraph: WireGraph = {
   {"t":"array","item":711},
   {"t":"object","props":[["path",10,false],["always_excluded",41,false]]},
   {"t":"object","props":[["protected_consent",37,false]]},
-  {"t":"object","props":[["scan",714,false],["reconciliation",744,false],["interrupted",714,false],["running_elsewhere",41,false],["managed_inventory",736,false],["unreadable",37,false],["volume_changed",41,false]]},
+  {"t":"object","props":[["scan",714,false],["reconciliation",744,false],["interrupted",714,false],["running_elsewhere",41,false],["managed_inventory",736,false],["unreadable",37,false],["volume_changed",41,false],["last_complete_at",92,false]]},
   {"t":"union","of":[0,715]},
   {"t":"object","props":[["schema_version",37,false],["id",10,false],["platform",10,false],["home",10,false],["volume",716,false],["used_at_start",9,false],["method",10,false],["configuration",717,false],["started_at",37,false],["finished_at",37,false],["status",718,false],["stop_reason",9,false],["visited",37,false],["vanished",37,false],["measured",10,false],["measured_complete",41,false],["categories",722,false],["other_folders",735,false],["large_files",735,false],["below_threshold",10,false],["managed",736,false],["not_measured",741,false],["links_skipped",37,false],["thresholds",743,false],["save_error",9,false]]},
   {"t":"object","props":[["id",10,false],["identity_stable",41,false],["mount",10,false],["label",10,false],["scope",10,false],["capacity",9,false],["used",9,false],["available",9,false],["method",10,false],["limitation",9,false]]},

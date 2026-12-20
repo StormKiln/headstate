@@ -894,19 +894,42 @@ async fn the_home_volume_is_the_one_whose_device_holds_the_home_folder() {
 
 #[tokio::test]
 async fn a_home_that_is_a_symlink_is_scanned_through_to_its_target() {
-    let mut fs = FakeFs::new().file("real-file", 40);
+    let mut fs = FakeFs::new()
+        .file("real-file", 40)
+        .on_volume_abs("/linkhome", "rootdev");
     fs.nodes.insert(
         std::path::PathBuf::from("/linkhome"),
         super::tests_walk::link_node(),
     );
-    let env = make(Os::Linux, true, fs, |d, _| {
+    // The link sits on the system disk, the folder it points to on another.
+    let root = Volume {
+        id: "rootvol".into(),
+        device: "rootdev".into(),
+        mount: "/".into(),
+        ..volume()
+    };
+    let target = Volume {
+        id: "vol".into(),
+        device: "v1".into(),
+        mount: "/data".into(),
+        ..volume()
+    };
+    let env = make(Os::Linux, true, fs, move |d, _| {
         d.home = "/linkhome".into();
         d.canonicalize = Arc::new(|_| Ok(std::path::PathBuf::from("/h")));
+        let vols = vec![root.clone(), target.clone()];
+        d.volumes = Arc::new(move |_| vols.clone());
     });
     run(&env).await;
-    let scan = read(&env).scan.unwrap();
+    let result = read(&env);
+    let scan = result.scan.unwrap();
     assert_eq!(scan.findings.measured, "40");
     assert!(scan.findings.measured_complete);
+    assert_eq!(scan.volume.id, "vol");
+    assert!(
+        !result.volume_changed,
+        "the link's own disk is not the disk the home folder is on"
+    );
 }
 
 #[tokio::test]
@@ -934,4 +957,58 @@ async fn a_run_whose_result_could_not_be_saved_is_not_also_interrupted() {
         result.interrupted.is_none(),
         "the same run must not show as both the result and an interruption"
     );
+}
+
+#[tokio::test]
+async fn a_cancelled_run_never_replaces_the_saved_complete_scan_and_is_shown_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db });
+    let first = make_with(
+        Os::Linux,
+        true,
+        FakeFs::new().file(".npm/_cacache/a", 100),
+        store.clone(),
+        tempfile::tempdir().unwrap(),
+        |_, _| {},
+    );
+    run(&first).await;
+    let complete = read(&first).scan.unwrap();
+    assert_eq!(complete.status, "complete");
+
+    let mut fs = FakeFs::new();
+    for i in 0..10 {
+        fs = fs.file(&format!(".npm/_cacache/f{i}"), 100);
+    }
+    first.clock.store(20_000, Ordering::SeqCst);
+    let second = make_with(Os::Linux, true, fs, store.clone(), dir, |d, h| {
+        d.timing.batch_steps = 3;
+        h.cancel_after_batches = Some(1);
+    });
+    second.clock.store(20_000, Ordering::SeqCst);
+    run(&second).await;
+    let result = read(&second);
+    let shown = result.scan.unwrap();
+    assert_eq!(
+        shown.status, "canceled",
+        "the cancelled run is the current one"
+    );
+    assert_eq!(
+        result.last_complete_at,
+        Some(complete.finished_at),
+        "and says when the last complete scan was"
+    );
+    let saved = store.latest().unwrap().scan.unwrap();
+    assert_eq!(
+        (saved.id.as_str(), saved.status.as_str()),
+        (complete.id.as_str(), "complete")
+    );
+}
+
+#[tokio::test]
+async fn a_complete_scan_has_no_earlier_complete_date() {
+    let env = make(Os::Linux, true, FakeFs::new().file("a", 5), |_, _| {});
+    run(&env).await;
+    assert_eq!(read(&env).last_complete_at, None);
 }

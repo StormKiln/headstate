@@ -120,7 +120,7 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
                 </button>
               )}
               {!(scan === null && read === undefined && !h.readError) && (
-                <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start(scan !== null)}>
+                <button type="button" className={PRIMARY} disabled={h.busy} data-testid="disk-scan-start" onClick={() => void h.start(scan !== null || retry)}>
                   {retry ? "Try again" : scan === null ? "Scan home folder" : "Scan again"}
                 </button>
               )}
@@ -188,6 +188,7 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
             <>
               {/* While it runs, the progress line above is the one state line. */}
               {!live && !running && <p role="status">{statusLine(scan, unit, incomplete)}</p>}
+              {!live && read?.last_complete_at != null && <p className={MUTED}>Last complete scan: {time(read.last_complete_at)}.</p>}
               {!live && !running && scan.status !== "complete" && (
                 <p>At least {size(scan.measured, unit)} measured.{incomplete > 0 ? ` ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured.` : ""}</p>
               )}

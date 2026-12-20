@@ -232,4 +232,8 @@ pub struct HomeRead {
     /// Newer-schema or undecodable slots (#1963).
     pub unreadable: u64,
     pub volume_changed: bool,
+    /// When the last COMPLETE scan finished, while `scan` is a cancelled or
+    /// partial run shown beside it.
+    #[serde(default)]
+    pub last_complete_at: Option<i64>,
 }

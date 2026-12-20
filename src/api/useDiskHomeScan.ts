@@ -131,12 +131,15 @@ export function useDiskHomeScan() {
     busy,
     previous,
     /// `fresh` discards a paused walk; without it a held walk is resumed.
-    start: (fresh = false) =>
-      perform(async () => {
+    start: (fresh = false) => {
+      // A cancel that failed belongs to the run it was for.
+      setCancelError(null);
+      return perform(async () => {
         const next = await api.startHomeScan(fresh);
         setStatus(next);
         await reloadResult();
-      }, setStartError),
+      }, setStartError);
+    },
     cancel: () =>
       perform(async () => {
         if (status?.run_id) await api.cancelHomeScan(status.run_id);
