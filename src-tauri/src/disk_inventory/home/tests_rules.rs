@@ -487,6 +487,23 @@ fn component_keys_fold_case_per_os() {
 }
 
 #[test]
+fn windows_keys_ignore_the_verbatim_prefix_the_separator_and_case() {
+    let key = |path: &str| component_key(Os::Windows, Path::new(path));
+    let plain = key(r"C:\Users\sam");
+    assert_eq!(plain, ["c:", "users", "sam"]);
+    for same in [r"\\?\C:\Users\Sam", "c:/users/sam", r"C:\Users\.\sam\"] {
+        assert_eq!(key(same), plain, "{same}");
+    }
+    assert!(plain.starts_with(&key(r"\\?\C:\")));
+    assert_eq!(key(r"\\?\UNC\Srv\share\a"), key(r"\\srv\share\a"));
+    // A share, a rooted path and a relative one stay three different places.
+    assert_ne!(key(r"\\srv\share"), key(r"\srv\share"));
+    assert_ne!(key(r"\srv\share"), key(r"srv\share"));
+    assert_ne!(key(r"D:\Users\sam"), plain);
+    assert!(!plain.starts_with(&key(r"C:\Use")));
+}
+
+#[test]
 fn the_production_gate_is_open_by_user_decision_and_consent_starts_at_zero() {
     use super::model::{Gate, HomeSettings, PROTECTED_CONSENT_VERSION};
     assert!(Gate::production().protected_opt_in_verified);

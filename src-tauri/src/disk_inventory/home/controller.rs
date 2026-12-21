@@ -577,6 +577,7 @@ impl HomeController {
             home_device.as_deref(),
         );
         let (mut prune, mut pruned_roots, mut unresolved) = (HashSet::new(), vec![], vec![]);
+        let home_key = component_key(os, &canonical_home);
         let mut overlap = false;
         for root in discovery::scope_paths(&roots, &inventory) {
             match protected_chain(&root, &home, &canonical_home, os, opt_in, &*self.deps.links) {
@@ -586,7 +587,7 @@ impl HomeController {
                     let Ok(id) = (self.deps.identity)(&path) else {
                         continue;
                     };
-                    overlap |= canonical_home.starts_with(&path);
+                    overlap |= home_key.starts_with(&component_key(os, &path));
                     prune.insert(id);
                     pruned_roots.push(path.display().to_string());
                 }
@@ -929,7 +930,8 @@ impl HomeController {
                 .map(|s| reconcile(s, &observations)),
             managed_inventory: scan
                 .as_ref()
-                .map(|s| inventory_managed(&s.configuration.pruned, matching))
+                .zip(self.deps.os)
+                .map(|(s, os)| inventory_managed(os, &s.configuration.pruned, matching))
                 .unwrap_or_default(),
             last_complete_at,
             // An unverified id means `diskutil` did not answer, which says

@@ -2,6 +2,7 @@
 //! shows a combined "unexplained" figure only when it cannot be confidently
 //! wrong: every doubt suppresses it.
 use super::model::{HomeScan, ManagedRow, Reconciliation};
+use super::rules::{component_key, Os};
 use crate::disk_inventory::model::Observation;
 
 /// Two scans further apart than this are never combined (an outer bound).
@@ -119,19 +120,29 @@ pub fn reconcile(scan: &HomeScan, history: &[Observation]) -> Reconciliation {
 }
 
 /// The areas the home walk pruned because the inventory measures them, sized
-/// from the inventory's locations under each pruned path.
-pub fn inventory_managed(pruned: &[String], observation: Option<&Observation>) -> Vec<ManagedRow> {
+/// from the inventory's locations under each pruned path. The inventory saves
+/// canonical paths and the roots are as the user gave them, so both sides are
+/// compared by key.
+pub fn inventory_managed(
+    os: Os,
+    pruned: &[String],
+    observation: Option<&Observation>,
+) -> Vec<ManagedRow> {
+    let key = |path: &str| component_key(os, std::path::Path::new(path));
+    let locations: Vec<_> = observation
+        .iter()
+        .flat_map(|o| &o.locations)
+        .map(|l| (key(&l.path), l))
+        .collect();
     pruned
         .iter()
         .map(|root| {
-            let under: Vec<_> = observation
-                .map(|o| {
-                    o.locations
-                        .iter()
-                        .filter(|l| std::path::Path::new(&l.path).starts_with(root))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let root_key = key(root);
+            let under: Vec<_> = locations
+                .iter()
+                .filter(|(path, _)| path.starts_with(&root_key))
+                .map(|(_, l)| l)
+                .collect();
             let sizes: Vec<Option<u64>> = under
                 .iter()
                 .map(|l| parse(l.allocated.as_deref()))

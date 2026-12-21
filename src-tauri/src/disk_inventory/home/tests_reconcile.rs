@@ -1,4 +1,4 @@
-use super::{model::*, reconcile::*, tests_store::sample_scan};
+use super::{model::*, reconcile::*, rules::Os, tests_store::sample_scan};
 use crate::disk_inventory::model::Observation;
 
 const GIB: u64 = 1 << 30;
@@ -193,33 +193,39 @@ fn exclusions_are_flagged_and_the_standing_limits_are_stated() {
     );
 }
 
+fn location(
+    id: &str,
+    path: &str,
+    bytes: &str,
+    complete: bool,
+) -> crate::disk_inventory::model::Location {
+    crate::disk_inventory::model::Location {
+        id: id.into(),
+        identity_stable: true,
+        path: path.into(),
+        aliases: vec![],
+        owners: vec![],
+        category: "Cargo output".into(),
+        evidence: vec![],
+        logical: None,
+        allocated: Some(bytes.into()),
+        known_allocated: None,
+        reclaimable: None,
+        complete,
+        active: false,
+        review_only: true,
+    }
+}
+
 #[test]
 fn inventory_managed_rows_sum_locations_under_a_pruned_root() {
     let mut o = obs(Some(100 * GIB), 1, 10_000, "cfg");
-    let location = |id: &str, path: &str, bytes: &str, complete: bool| {
-        crate::disk_inventory::model::Location {
-            id: id.into(),
-            identity_stable: true,
-            path: path.into(),
-            aliases: vec![],
-            owners: vec![],
-            category: "Cargo output".into(),
-            evidence: vec![],
-            logical: None,
-            allocated: Some(bytes.into()),
-            known_allocated: None,
-            reclaimable: None,
-            complete,
-            active: false,
-            review_only: true,
-        }
-    };
     o.locations = vec![
         location("a", "/h/repos/a/target", "100", true),
         location("b", "/h/repos/b/target", "50", true),
         location("c", "/h/elsewhere", "9", true),
     ];
-    let rows = inventory_managed(&["/h/repos".to_string()], Some(&o));
+    let rows = inventory_managed(Os::Linux, &["/h/repos".to_string()], Some(&o));
     assert_eq!(rows.len(), 1);
     assert_eq!(
         (
@@ -230,9 +236,25 @@ fn inventory_managed_rows_sum_locations_under_a_pruned_root() {
         ("inventory", Some("150"), true)
     );
     o.locations[1].complete = false;
-    assert!(!inventory_managed(&["/h/repos".to_string()], Some(&o))[0].complete);
+    assert!(!inventory_managed(Os::Linux, &["/h/repos".to_string()], Some(&o))[0].complete);
     assert_eq!(
-        inventory_managed(&["/h/repos".to_string()], None)[0].allocated,
+        inventory_managed(Os::Linux, &["/h/repos".to_string()], None)[0].allocated,
         None
     );
+}
+
+#[test]
+fn a_plain_pruned_root_holds_the_verbatim_locations_the_inventory_saved_on_windows() {
+    let mut o = obs(Some(100 * GIB), 1, 10_000, "cfg");
+    o.locations = vec![
+        location("a", r"\\?\C:\Users\Sam\repos\a\target", "100", true),
+        location("b", r"\\?\C:\Users\Sam\repos2\target", "50", true),
+        location("c", r"\\?\D:\Users\Sam\repos\target", "9", true),
+    ];
+    for root in [r"C:\Users\Sam\repos", r"\\?\C:\Users\Sam\repos"] {
+        let rows = inventory_managed(Os::Windows, &[root.to_string()], Some(&o));
+        assert_eq!(rows[0].allocated.as_deref(), Some("100"), "{root}");
+        assert!(rows[0].complete && rows[0].reason.is_none(), "{root}");
+        assert_eq!(rows[0].label, root, "shown as the user gave it");
+    }
 }

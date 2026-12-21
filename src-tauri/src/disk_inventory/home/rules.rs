@@ -152,8 +152,12 @@ pub const MAC_PRIVACY_FOLDERS: &[&str] = &[
 ];
 
 /// Components compared for equality: case-folded where the filesystem is
-/// case-insensitive by default.
+/// case-insensitive by default. Purely lexical, so it is safe on a path that
+/// must not be touched.
 pub fn component_key(os: Os, path: &Path) -> Vec<String> {
+    if os == Os::Windows {
+        return windows_key(&path.to_string_lossy());
+    }
     path.components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .map(|c| {
@@ -164,6 +168,29 @@ pub fn component_key(os: Os, path: &Path) -> Vec<String> {
                 text.to_lowercase()
             }
         })
+        .collect()
+}
+
+/// `canonicalize` returns the verbatim form (`\\?\C:\x`, `\\?\UNC\srv\share`)
+/// of what users and the environment spell `C:\x` and `\\srv\share`, and
+/// `Path::starts_with` treats the two as different places. Split by hand so the
+/// rule is the same, and testable, on every host.
+fn windows_key(text: &str) -> Vec<String> {
+    let text = text.to_lowercase().replace('/', r"\");
+    let (lead, rest) = if let Some(share) = text.strip_prefix(r"\\?\unc\") {
+        (Some(r"\\"), share)
+    } else if let Some(plain) = text.strip_prefix(r"\\?\") {
+        (None, plain)
+    } else if let Some(share) = text.strip_prefix(r"\\") {
+        (Some(r"\\"), share)
+    } else if let Some(rooted) = text.strip_prefix('\\') {
+        (Some(r"\"), rooted)
+    } else {
+        (None, text.as_str())
+    };
+    lead.into_iter()
+        .chain(rest.split('\\').filter(|c| !c.is_empty() && *c != "."))
+        .map(str::to_string)
         .collect()
 }
 

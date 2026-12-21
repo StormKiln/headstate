@@ -203,7 +203,7 @@ mod iopolicy {
 mod windows_real {
     use crate::disk_inventory::{
         home::{
-            rules::{rules, Os},
+            rules::{component_key, rules, Os},
             walk::*,
         },
         platform::followed_identity,
@@ -255,6 +255,19 @@ mod windows_real {
         assert_eq!(
             followed_identity(&plain).unwrap(),
             followed_identity(&verbatim).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_real_canonical_path_has_the_same_key_as_its_plain_spelling() {
+        // The Windows folder, not a temp folder: a temp path can hold an 8.3
+        // short name, which canonicalize expands.
+        let plain = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let canonical = plain.canonicalize().unwrap();
+        assert!(!canonical.starts_with(&plain), "{canonical:?}");
+        assert_eq!(
+            component_key(Os::Windows, &canonical),
+            component_key(Os::Windows, &plain)
         );
     }
 }

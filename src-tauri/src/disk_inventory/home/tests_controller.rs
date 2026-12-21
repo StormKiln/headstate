@@ -498,6 +498,29 @@ async fn inventory_roots_are_pruned_and_overlap_is_detected() {
 }
 
 #[tokio::test]
+async fn a_plain_root_above_a_verbatim_canonical_home_overlaps_on_windows() {
+    for (root, expected) in [
+        (r"C:\Users", true),
+        (r"\\?\C:\Users", true),
+        (r"C:\Use", false),
+        (r"D:\Users", false),
+    ] {
+        let fs = FakeFs::new().file("a", 5);
+        let env = make(Os::Windows, true, fs, |d, _| {
+            d.canonicalize = Arc::new(|_| Ok(std::path::PathBuf::from(r"\\?\C:\Users\Sam")));
+        });
+        env.ctl
+            .clone()
+            .start(vec![root.into()], Settings::default(), false)
+            .await
+            .unwrap();
+        finished(&env).await;
+        let scan = read(&env).scan.unwrap();
+        assert_eq!(scan.configuration.overlap, expected, "{root}");
+    }
+}
+
+#[tokio::test]
 async fn roots_in_or_linking_into_a_protected_folder_are_never_resolved() {
     let fs = FakeFs::new().file("Documents/code/x", 5);
     let env = make(Os::Macos, true, fs, |_, _| {});
