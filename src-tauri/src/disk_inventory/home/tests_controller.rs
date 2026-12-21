@@ -893,6 +893,34 @@ async fn the_home_volume_is_the_one_whose_device_holds_the_home_folder() {
 }
 
 #[tokio::test]
+async fn two_volumes_sharing_the_home_device_resolve_to_the_one_with_a_used_figure() {
+    // Stock macOS: the sealed system volume and the Data volume report one
+    // device, and the sealed one sorts first and has no used figure.
+    let sealed = Volume {
+        id: "unverified:/".into(),
+        device: "b".into(),
+        mount: "/".into(),
+        used: None,
+        ..volume()
+    };
+    let data = Volume {
+        id: "data".into(),
+        device: "b".into(),
+        mount: "/System/Volumes/Data".into(),
+        ..volume()
+    };
+    let fs = FakeFs::new().file("x", 5).on_volume("", "b");
+    let env = make(Os::Linux, true, fs, move |d, _| {
+        let vols = vec![sealed.clone(), data.clone()];
+        d.volumes = Arc::new(move |_| vols.clone());
+    });
+    run(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(scan.volume.id, "data");
+    assert!(scan.volume.used.is_some());
+}
+
+#[tokio::test]
 async fn a_home_that_is_a_symlink_is_scanned_through_to_its_target() {
     let mut fs = FakeFs::new()
         .file("real-file", 40)

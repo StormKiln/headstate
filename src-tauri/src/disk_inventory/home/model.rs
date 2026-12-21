@@ -113,7 +113,7 @@ pub struct Findings {
 /// The gate stays an injected value so tests can close it.
 pub const PROTECTED_OPT_IN_VERIFIED: bool = true;
 /// Bump whenever the consent sentence changes; older consent is void.
-pub const PROTECTED_CONSENT_VERSION: u32 = 1;
+pub const PROTECTED_CONSENT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gate {

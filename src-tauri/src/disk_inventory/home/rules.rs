@@ -98,8 +98,9 @@ pub const PROTECTED_FOLDERS: &[Protected] = &[
 ];
 /// macOS folders that refuse a read without Full Disk Access (relative to
 /// home). An `EPERM` at exactly one of these is a scope exclusion; anywhere
-/// else it is incompleteness. From memory until the host run (U10) records the
-/// real list.
+/// else it is incompleteness. The Apple-owned entries were recorded on a stock
+/// macOS 27 host run; another app's data (for example a browser profile) is
+/// deliberately absent, because whether it is readable varies by machine.
 pub const MAC_PRIVACY_FOLDERS: &[&str] = &[
     "Library/Mail",
     "Library/Messages",
@@ -113,6 +114,40 @@ pub const MAC_PRIVACY_FOLDERS: &[&str] = &[
     "Library/Suggestions",
     "Library/Metadata/CoreSpotlight",
     "Library/IdentityServices",
+    "Library/Biome",
+    "Library/Daemon Containers",
+    "Library/Accounts",
+    "Library/Sharing",
+    "Library/Trial",
+    "Library/Weather",
+    "Library/Shortcuts",
+    "Library/AppleMediaServices",
+    "Library/DuetExpertCenter",
+    "Library/IntelligencePlatform",
+    "Library/ContainerManager",
+    "Library/PersonalizationPortrait",
+    "Library/CoreFollowUp",
+    "Library/StatusKit",
+    "Library/DoNotDisturb",
+    "Library/Assistant/SiriVocabulary",
+    "Library/com.apple.aiml.instrumentation",
+    "Library/Photos",
+    "Library/Application Support/Knowledge",
+    "Library/Application Support/FileProvider",
+    "Library/Application Support/FaceTime",
+    "Library/Application Support/DifferentialPrivacy",
+    "Library/Application Support/CallHistoryTransactions",
+    "Library/Application Support/com.apple.sharedfilelist",
+    "Library/Application Support/com.apple.avfoundation/Frecents",
+    "Library/Caches/familycircled",
+    "Library/Caches/com.apple.HomeKit",
+    "Library/Caches/CloudKit",
+    "Library/Caches/com.apple.Safari",
+    "Library/Caches/com.apple.Safari.SafeBrowsing",
+    "Library/Caches/com.apple.containermanagerd",
+    "Library/Caches/com.apple.textunderstandingd/Private",
+    "Library/Caches/com.apple.homed",
+    "Library/Caches/com.apple.ap.adprivacyd",
     ".Trash",
 ];
 

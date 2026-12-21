@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>Headstate reads the repositories you keep in your Desktop folder, and measures folder sizes for its disk scan. The disk scan reads file sizes, not file contents.</string>
+	<string>Headstate measures the space that files in your Desktop folder use, to show what takes space on your Mac. It reads file names and sizes, not contents, and also finds your code repositories there.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Headstate reads the repositories you keep in your Documents folder, and measures folder sizes for its disk scan. The disk scan reads file sizes, not file contents.</string>
+	<string>Headstate measures the space that files in your Documents folder use, to show what takes space on your Mac. It reads file names and sizes, not contents, and also finds your code repositories there.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Headstate reads the repositories you keep in your Downloads folder, and measures folder sizes for its disk scan. The disk scan reads file sizes, not file contents.</string>
+	<string>Headstate measures the space that files in your Downloads folder use, to show what takes space on your Mac. It reads file names and sizes, not contents, and also finds your code repositories there.</string>
 </dict>
 </plist>

@@ -420,6 +420,49 @@ fn macos_protected_and_privacy_tables() {
 }
 
 #[test]
+fn the_stable_apple_paths_seen_on_a_stock_mac_are_privacy_folders_and_third_party_data_is_not() {
+    for rel in [
+        "Library/Biome",
+        "Library/Daemon Containers",
+        "Library/Accounts",
+        "Library/Sharing",
+        "Library/Trial",
+        "Library/Weather",
+        "Library/Shortcuts",
+        "Library/AppleMediaServices",
+        "Library/DuetExpertCenter",
+        "Library/IntelligencePlatform",
+        "Library/ContainerManager",
+        "Library/PersonalizationPortrait",
+        "Library/CoreFollowUp",
+        "Library/StatusKit",
+        "Library/DoNotDisturb",
+        "Library/Assistant/SiriVocabulary",
+        "Library/com.apple.aiml.instrumentation",
+        "Library/Photos",
+        "Library/Application Support/Knowledge",
+        "Library/Application Support/FileProvider",
+        "Library/Application Support/FaceTime",
+        "Library/Application Support/DifferentialPrivacy",
+        "Library/Application Support/CallHistoryTransactions",
+        "Library/Application Support/com.apple.sharedfilelist",
+        "Library/Application Support/com.apple.avfoundation/Frecents",
+        "Library/Caches/familycircled",
+        "Library/Caches/com.apple.HomeKit",
+        "Library/Caches/CloudKit",
+        "Library/Caches/com.apple.Safari",
+        "Library/Caches/com.apple.Safari.SafeBrowsing",
+        "Library/Caches/com.apple.containermanagerd",
+        "Library/Caches/com.apple.textunderstandingd/Private",
+        "Library/Caches/com.apple.homed",
+        "Library/Caches/com.apple.ap.adprivacyd",
+    ] {
+        assert!(MAC_PRIVACY_FOLDERS.contains(&rel), "{rel}");
+    }
+    assert!(!MAC_PRIVACY_FOLDERS.contains(&"Library/Application Support/Google/Chrome"));
+}
+
+#[test]
 fn component_keys_fold_case_per_os() {
     assert_eq!(
         component_key(Os::Macos, Path::new("/H/Code")),
@@ -436,7 +479,7 @@ fn the_production_gate_is_open_by_user_decision_and_consent_starts_at_zero() {
     use super::model::{Gate, HomeSettings, PROTECTED_CONSENT_VERSION};
     assert!(Gate::production().protected_opt_in_verified);
     assert_eq!(HomeSettings::default().protected_consent, 0);
-    assert_eq!(PROTECTED_CONSENT_VERSION, 1);
+    assert_eq!(PROTECTED_CONSENT_VERSION, 2);
 }
 
 #[test]

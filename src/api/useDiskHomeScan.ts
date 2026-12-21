@@ -25,6 +25,8 @@ export function hasRows(scan: HomeScan | null): boolean {
 /// `read` is `undefined` until the saved result has been read (a skeleton),
 /// and a failed read is `readError` -- two states that must not render alike,
 /// and neither is "no scan yet".
+const STALL_MS = 5000;
+
 export function useDiskHomeScan() {
   const [capabilities, setCapabilities] = useState<HomeCapabilities | null>(null);
   const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
@@ -37,6 +39,9 @@ export function useDiskHomeScan() {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [consentError, setConsentError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // True once the entry count has not moved for STALL_MS: a walk blocked on a
+  // macOS permission prompt looks exactly like this.
+  const [stalled, setStalled] = useState(false);
   // The newest scan that had something in it, kept while a new one starts.
   const [previous, setPrevious] = useState<HomeScan | null>(null);
   const live = useRef(true);
@@ -83,6 +88,8 @@ export function useDiskHomeScan() {
     if (!running) return;
     let alive = true;
     let tick = 0;
+    let lastVisited = -1;
+    let lastMoved = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function poll() {
       try {
@@ -90,6 +97,13 @@ export function useDiskHomeScan() {
         if (!alive) return;
         setStatus(next);
         setStatusError(null);
+        if (next.visited !== lastVisited) {
+          lastVisited = next.visited;
+          lastMoved = Date.now();
+          setStalled(false);
+        } else if (Date.now() - lastMoved >= STALL_MS) {
+          setStalled(true);
+        }
         tick += 1;
         // The result is heavier than the status: refresh it every few
         // seconds, and once more when the run ends.
@@ -102,6 +116,7 @@ export function useDiskHomeScan() {
     timer = setTimeout(() => void poll(), 1000);
     return () => {
       alive = false;
+      setStalled(false);
       if (timer) clearTimeout(timer);
     };
   }, [running, reloadResult]);
@@ -128,6 +143,7 @@ export function useDiskHomeScan() {
     startError,
     cancelError,
     consentError,
+    stalled: running && stalled,
     busy,
     previous,
     /// `fresh` discards a paused walk; without it a held walk is resumed.

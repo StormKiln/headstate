@@ -201,11 +201,14 @@ fn platform_name(os: Option<Os>) -> String {
 }
 /// The volume whose device holds the home folder, the way the inventory picks
 /// its volumes. A mount path is not evidence: on macOS `/` is the sealed system
-/// volume and the home folder lives on `/System/Volumes/Data`.
+/// volume and the home folder lives on `/System/Volumes/Data`. Both report one
+/// device there, so among equal devices the one with a used figure wins (the
+/// sealed volume has none), then the first.
 fn home_volume(volumes: &[Volume], device: Option<&str>) -> Volume {
     volumes
         .iter()
-        .find(|v| device.is_some_and(|d| !d.is_empty() && v.device == d))
+        .filter(|v| device.is_some_and(|d| !d.is_empty() && v.device == d))
+        .min_by_key(|v| v.used.is_none())
         .cloned()
         .unwrap_or(Volume {
             id: "unverified:home".into(),

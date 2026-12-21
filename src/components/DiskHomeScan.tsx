@@ -138,6 +138,11 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
           </span>
         </p>
       )}
+      {running && optIn && consented && h.stalled && (
+        <p data-testid="disk-scan-waiting" className={`text-xs ${MUTED}`}>
+          No progress for a few seconds. If macOS is asking for permission, the scan continues when you answer.
+        </p>
+      )}
       {failed && <p role="alert">{failed}</p>}
       {startError && <p role="alert">{startError}</p>}
       {cancelError && <p role="alert">{cancelError}</p>}

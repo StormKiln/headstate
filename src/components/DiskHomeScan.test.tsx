@@ -423,6 +423,52 @@ describe("home scan: what is said while it runs", () => {
         expect(screen.queryByText(/measured\. \d+ folders? not measured/)).toBeNull();
         expect(screen.getByTestId("disk-scan-progress")).toBeTruthy();
     });
+    describe("a scan that stops moving while the macOS prompt is up", () => {
+        const waiting = () => screen.queryByTestId("disk-scan-waiting");
+        const tick = async (times: number, visited: (i: number) => number) => {
+            for (let i = 1; i <= times; i++) {
+                api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r1", visited: visited(i) }));
+                await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+            }
+        };
+        const start = async (consent: number) => {
+            api.homeCapabilities.mockResolvedValue(caps({ settings: { protected_consent: consent } }));
+            api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r1", visited: 100 }));
+            await show();
+        };
+        it("says it may be waiting for a macOS prompt after several seconds with no progress, when opted in", async () => {
+            vi.useFakeTimers();
+            try {
+                await start(PROTECTED_CONSENT_VERSION);
+                await tick(3, () => 100);
+                expect(waiting()).toBeNull();
+                await tick(4, () => 100);
+                expect(waiting()?.textContent).toContain("macOS is asking for permission");
+            } finally { vi.useRealTimers(); }
+        });
+        it("goes away when the count moves again", async () => {
+            vi.useFakeTimers();
+            try {
+                await start(PROTECTED_CONSENT_VERSION);
+                await tick(7, () => 100);
+                expect(waiting()).not.toBeNull();
+                await tick(1, () => 101);
+                expect(waiting()).toBeNull();
+            } finally { vi.useRealTimers(); }
+        });
+        it("is not shown while the count keeps moving, or when the opt-in is off", async () => {
+            vi.useFakeTimers();
+            try {
+                await start(PROTECTED_CONSENT_VERSION);
+                await tick(8, (i) => 100 + i);
+                expect(waiting()).toBeNull();
+                cleanup();
+                await start(0);
+                await tick(8, () => 100);
+                expect(waiting()).toBeNull();
+            } finally { vi.useRealTimers(); }
+        });
+    });
     it("announces progress coarsely, and the announcement changes as the count grows", async () => {
         api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r", visited: 250000 }));
         await show();

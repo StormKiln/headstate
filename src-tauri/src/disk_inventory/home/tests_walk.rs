@@ -588,6 +588,38 @@ fn with_the_opt_in_documents_is_walked_and_containers_stays_out_of_scope() {
 }
 
 #[test]
+fn macos_media_library_packages_are_never_opened_with_or_without_the_opt_in() {
+    let fs = FakeFs::new()
+        .file("Pictures/Photos Library.photoslibrary/originals/a", 900)
+        .file("Movies/Old.TVLIBRARY/x", 900)
+        .file("Music/Music Library.musiclibrary/x", 900)
+        .file("Pictures/plain/x", 50);
+    for opt_in in [false, true] {
+        let mut c = config(Os::Macos);
+        c.opt_in = opt_in;
+        let (_, f) = run(&fs, c);
+        assert_eq!(notes(&f, "protected").len(), 3, "opt_in {opt_in}");
+        assert_eq!(f.measured, "50", "opt_in {opt_in}");
+        assert!(f.measured_complete, "a scope exclusion, opt_in {opt_in}");
+    }
+    for rel in [
+        "Pictures/Photos Library.photoslibrary",
+        "Movies/Old.TVLIBRARY",
+        "Music/Music Library.musiclibrary",
+    ] {
+        assert_eq!(fs.list_count(rel), 0, "{rel}");
+    }
+}
+
+#[test]
+fn a_package_named_like_a_photos_library_is_an_ordinary_folder_off_macos() {
+    let fs = FakeFs::new().file("Pictures/Photos Library.photoslibrary/a", 900);
+    let (_, f) = run(&fs, config(Os::Linux));
+    assert_eq!(f.measured, "900");
+    assert_eq!(notes(&f, "protected").len(), 0);
+}
+
+#[test]
 fn eperm_at_a_privacy_folder_is_an_exclusion_and_elsewhere_is_incomplete() {
     let fs = FakeFs::new()
         .dir("Library/Mail")

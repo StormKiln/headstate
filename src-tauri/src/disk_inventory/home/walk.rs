@@ -57,6 +57,16 @@ pub struct Stat {
     /// A Windows reparse attribute seen by the handle query.
     pub reparse: bool,
 }
+/// Media library packages that macOS guards with its own permission.
+fn is_media_library(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        MEDIA_LIBRARY_EXTENSIONS
+            .iter()
+            .any(|m| e.eq_ignore_ascii_case(m))
+    })
+}
+const MEDIA_LIBRARY_EXTENSIONS: [&str; 3] = ["photoslibrary", "tvlibrary", "musiclibrary"];
+
 /// The filesystem seam. `lstat` never follows links.
 pub trait Fs: Send + Sync {
     fn lstat(&self, path: &Path) -> io::Result<Stat>;
@@ -681,6 +691,21 @@ impl HomeWalk {
         true
     }
 
+    /// A Photos, TV or Music library package. Opening one asks for the
+    /// separate Photos or Media permission, which the folder opt-in does not
+    /// cover, so it is left alone whether or not the opt-in is on.
+    fn media_library_check(&mut self, path: &Path) -> bool {
+        if self.cfg.os != Os::Macos || !is_media_library(path) {
+            return false;
+        }
+        self.note(
+            path,
+            Kind::Protected,
+            "macOS protects this media library; Headstate does not open it.",
+        );
+        true
+    }
+
     fn enter_dir(&mut self, fs: &dyn Fs, path: PathBuf, stat: &Stat, top: usize) {
         if stat.volume != self.root_volume {
             return self.note(
@@ -700,7 +725,7 @@ impl HomeWalk {
                 "Not downloaded from the cloud; not opened.",
             );
         }
-        if self.protected_check(&path) {
+        if self.protected_check(&path) || self.media_library_check(&path) {
             return;
         }
         if self.cfg.prune.contains(&stat.identity) {
