@@ -193,6 +193,12 @@ pub struct HomeConfiguration {
     pub home_canonical: String,
     #[serde(default)]
     pub pruned_canonical: Vec<String>,
+    /// The inventory observation this scan was set up against, and the folders
+    /// it measured that no longer existed then.
+    #[serde(default)]
+    pub inventory_checked: Option<String>,
+    #[serde(default)]
+    pub inventory_missing: Vec<String>,
 }
 
 /// Persisted as is; it holds no read-time field.

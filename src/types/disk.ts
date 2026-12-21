@@ -162,6 +162,8 @@ export interface HomeScan {
         overlap: boolean;
         home_canonical: string;
         pruned_canonical: string[];
+        inventory_checked: string | null;
+        inventory_missing: string[];
     };
     started_at: number;
     finished_at: number;

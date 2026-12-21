@@ -3,7 +3,7 @@ use super::{
     model::*,
     rules::Os,
     store::{LatestRead, Owner, Slots, SqliteStore, Store},
-    tests_walk::{p, FakeFs},
+    tests_walk::{p, shown, FakeFs},
     walk::Limits,
 };
 use crate::disk_inventory::model::{Settings, Volume};
@@ -1130,12 +1130,23 @@ async fn the_phase_is_walking_only_while_the_walker_holds_a_permit() {
         .start(vec![], Settings::default(), false)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let phase = || env.ctl.status().unwrap().phase;
+    // Before it queues, the run writes its slot, which takes as long as it takes.
+    let set_up = async {
+        while phase().as_deref() == Some("setup") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), set_up)
+        .await
+        .expect("setup ends");
     assert_eq!(
-        env.ctl.status().unwrap().phase.as_deref(),
+        phase().as_deref(),
         Some("queued"),
         "waiting for a permit is not walking"
     );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phase().as_deref(), Some("queued"), "and stays queued");
     drop(held);
     finished(&env).await;
 }
@@ -1265,7 +1276,7 @@ async fn a_complete_scan_has_no_earlier_complete_date() {
 /// lies outside it.
 fn inventory_with_a_worktree_outside(scan: &HomeScan, id: &str, at: i64) -> serde_json::Value {
     let location = |rel: &str, bytes: &str| {
-        serde_json::json!({"id":rel,"identity_stable":true,"path":p(rel).display().to_string(),
+        serde_json::json!({"id":rel,"identity_stable":true,"path":shown(rel),
             "aliases":[],"owners":[],"category":"Repository files","evidence":[],"logical":bytes,"allocated":bytes,
             "reclaimable":null,"complete":true,"active":false,"review_only":false})
     };
@@ -1324,6 +1335,11 @@ async fn a_linked_worktree_outside_the_roots_is_not_counted_by_both_scans() {
     let again = scan_once().await;
     let scan = again.scan.unwrap();
     assert_eq!(scan.findings.measured, "10");
+    assert_eq!(
+        scan.configuration.pruned,
+        ["repos", "wt/feature"].map(shown),
+        "a folder inside a pruned one is not pruned again"
+    );
     assert!(scan.findings.large_files.rows.is_empty(), "not a new win");
     let handled: Vec<_> = again
         .managed_inventory
@@ -1334,7 +1350,7 @@ async fn a_linked_worktree_outside_the_roots_is_not_counted_by_both_scans() {
         handled,
         [
             (p("repos").display().to_string(), "900".to_string()),
-            (p("wt/feature").display().to_string(), "5070".to_string())
+            (shown("wt/feature"), "5070".to_string())
         ]
     );
     let after = again.reconciliation.unwrap();
@@ -1394,4 +1410,226 @@ async fn the_recycle_bins_unmeasured_folders_are_counted_and_the_cut_is_marked()
     assert_eq!(f.not_measured.len(), 1000);
     let last = f.not_measured.last().unwrap();
     assert!(last.path.is_empty() && last.reason.contains("not listed"));
+}
+
+struct GoneLinks(std::path::PathBuf);
+impl super::identity::LinkFs for GoneLinks {
+    fn link_target(&self, path: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        if path == self.0 {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(None)
+    }
+}
+/// An environment with the root `repos` and one home scan done, so that a
+/// matching inventory can be saved.
+async fn scanned(
+    os: Os,
+    fs: FakeFs,
+    tweak: impl FnOnce(&mut Deps, &mut Hooks),
+) -> (Env, std::path::PathBuf, HomeScan) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db: db.clone() });
+    let env = make_with(os, true, fs, store, dir, tweak);
+    let first = scan_repos(&env).await.scan.unwrap();
+    (env, db, first)
+}
+async fn scan_repos(env: &Env) -> HomeRead {
+    env.ctl
+        .clone()
+        .start(
+            vec![p("repos").display().to_string()],
+            Settings::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    finished(env).await;
+    read(env)
+}
+fn save_inventory(db: &std::path::Path, observation: serde_json::Value) {
+    crate::store::disk_observations::save(
+        &mut crate::store::open_db(db).unwrap(),
+        &serde_json::from_value(observation).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_worktree_asks_for_the_inventory_and_not_for_another_home_scan() {
+    for os in [Os::Linux, Os::Macos] {
+        let fs = FakeFs::new().file("repos/a/x", 900).file("keep/b", 10);
+        let (env, db, first) = scanned(os, fs, |d, _| {
+            d.identity = Arc::new(|path| {
+                if path.starts_with(p("wt")) {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                Ok(path.display().to_string())
+            });
+            d.links = Arc::new(GoneLinks(p("wt/feature")));
+        })
+        .await;
+        save_inventory(
+            &db,
+            inventory_with_a_worktree_outside(&first, "obs-1", first.finished_at),
+        );
+        for run in 1..=2 {
+            let again = scan_repos(&env).await;
+            let note = again.reconciliation.unwrap();
+            assert!(note.unexplained.is_none(), "{os:?} run {run}");
+            assert!(
+                note.note.contains("no longer exist")
+                    && note.note.contains("rescan the disk usage inventory")
+                    && !note.note.contains("scan again"),
+                "{os:?} run {run}: {}",
+                note.note
+            );
+        }
+        // What the note asks for clears it.
+        let mut fresh = inventory_with_a_worktree_outside(&first, "obs-2", first.finished_at + 5);
+        fresh["locations"].as_array_mut().unwrap().truncate(1);
+        save_inventory(&db, fresh);
+        let cleared = read(&env).reconciliation.unwrap();
+        assert!(
+            !cleared.note.contains("no longer exist") && !cleared.note.contains("scan again"),
+            "{os:?}: {}",
+            cleared.note
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_measured_only_in_part_stays_in_the_walk() {
+    let fs = || {
+        FakeFs::new()
+            .file("repos/a/x", 900)
+            .file("wt/feature/src", 5000)
+            .file("wt/feature/target/o", 70)
+            .file("keep/b", 10)
+    };
+    for (field, value) in [
+        ("complete", serde_json::json!(false)),
+        ("allocated", serde_json::Value::Null),
+    ] {
+        let (env, db, first) = scanned(Os::Linux, fs(), |_, _| {}).await;
+        let mut partly = inventory_with_a_worktree_outside(&first, "obs-1", first.finished_at);
+        partly["locations"].as_array_mut().unwrap().truncate(2);
+        partly["locations"][1][field] = value;
+        partly["allocation_complete"] = serde_json::json!(false);
+        save_inventory(&db, partly);
+        let scan = scan_repos(&env).await.scan.unwrap();
+        assert_eq!(scan.findings.measured, "5080", "{field}");
+        assert_eq!(
+            scan.configuration.pruned,
+            [p("repos").display().to_string()],
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_inventory_does_not_take_a_worktree_out_of_the_walk() {
+    let fs = FakeFs::new()
+        .file("repos/a/x", 900)
+        .file("wt/feature/src", 900_000)
+        .file("keep/b", 10);
+    let (env, db, first) = scanned(Os::Linux, fs, |_, _| {}).await;
+    save_inventory(
+        &db,
+        inventory_with_a_worktree_outside(&first, "obs-1", first.finished_at),
+    );
+    env.clock
+        .fetch_add(super::reconcile::RECONCILE_WINDOW, Ordering::SeqCst);
+    let at_the_limit = scan_repos(&env).await.scan.unwrap();
+    assert_eq!(at_the_limit.findings.measured, "10");
+    env.clock.fetch_add(1, Ordering::SeqCst);
+    let later = scan_repos(&env).await;
+    assert_eq!(later.scan.unwrap().findings.measured, "900010");
+    let note = later.reconciliation.unwrap().note;
+    assert!(
+        note.contains("more than a day apart") && note.contains("the disk usage inventory"),
+        "the scan that is too old is the inventory: {note}"
+    );
+}
+
+/// The same on the real filesystem of the machine the test runs on, where
+/// identities come from the system and the inventory's paths are canonical
+/// (verbatim on Windows) while home and the root are as a user gives them.
+#[tokio::test]
+async fn a_real_worktree_outside_the_roots_is_left_to_the_inventory() {
+    use super::walk::{Fs, RealFs};
+    let Some(os) = Os::from_name(std::env::consts::OS) else {
+        return;
+    };
+    let tree = tempfile::tempdir().unwrap();
+    let home = tree.path().to_path_buf();
+    let at = |names: &[&str]| {
+        names
+            .iter()
+            .fold(home.clone(), |path, name| path.join(name))
+    };
+    for folder in [&["repos", "a"][..], &["wt", "feature"], &["keep"]] {
+        std::fs::create_dir_all(at(folder)).unwrap();
+        std::fs::write(at(folder).join("file"), vec![1u8; 20_000]).unwrap();
+    }
+    let device = RealFs.lstat(&home).unwrap().volume;
+    let size = |names: &[&str]| {
+        let stat = RealFs.lstat(&at(names).join("file")).unwrap();
+        stat.allocated.unwrap()
+    };
+    let start = |env: &Env| {
+        env.ctl.clone().start(
+            vec![at(&["repos"]).display().to_string()],
+            Settings::default(),
+            true,
+        )
+    };
+    let (walked_home, real_device) = (home.clone(), device.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db: db.clone() });
+    let env = make_with(os, true, FakeFs::new(), store, dir, move |d, _| {
+        d.home = walked_home;
+        d.fs = Arc::new(RealFs);
+        d.links = Arc::new(super::identity::RealLinks);
+        d.identity = Arc::new(crate::disk_inventory::platform::followed_identity);
+        d.canonicalize = Arc::new(|path| std::fs::canonicalize(path));
+        d.volumes = Arc::new(move |_| {
+            vec![Volume {
+                device: real_device.clone(),
+                ..volume()
+            }]
+        });
+    });
+    start(&env).await.unwrap();
+    finished(&env).await;
+    let first = read(&env).scan.unwrap();
+    let both = size(&["wt", "feature"]) + size(&["keep"]);
+    assert_eq!(first.findings.measured, both.to_string());
+
+    let mut saved = inventory_with_a_worktree_outside(&first, "obs-1", first.finished_at);
+    let locations = saved["locations"].as_array_mut().unwrap();
+    locations.truncate(2);
+    for (location, names) in locations
+        .iter_mut()
+        .zip([["repos", "a"], ["wt", "feature"]])
+    {
+        let canonical = std::fs::canonicalize(at(&names)).unwrap();
+        location["path"] = serde_json::json!(canonical.display().to_string());
+    }
+    save_inventory(&db, saved);
+    start(&env).await.unwrap();
+    finished(&env).await;
+    let again = read(&env);
+    let scan = again.scan.unwrap();
+    assert_eq!(scan.findings.measured, size(&["keep"]).to_string());
+    let sizes: Vec<_> = again
+        .managed_inventory
+        .iter()
+        .map(|row| row.allocated.as_deref())
+        .collect();
+    assert_eq!(sizes, [Some("900"), Some("5000")]);
 }

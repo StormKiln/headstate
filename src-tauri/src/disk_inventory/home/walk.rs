@@ -88,8 +88,9 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     pub cut_short: Option<io::Error>,
 }
-/// Keeps what was listed before an error: partial is not nothing.
-pub fn collect_listing(entries: impl Iterator<Item = io::Result<Entry>>) -> Listing {
+/// Keeps what was listed before an error: partial is not nothing. An error with
+/// nothing listed is the folder's own error, and is told apart by its kind.
+pub fn collect_listing(entries: impl Iterator<Item = io::Result<Entry>>) -> io::Result<Listing> {
     let mut listing = Listing {
         entries: vec![],
         cut_short: None,
@@ -97,13 +98,14 @@ pub fn collect_listing(entries: impl Iterator<Item = io::Result<Entry>>) -> List
     for entry in entries {
         match entry {
             Ok(entry) => listing.entries.push(entry),
+            Err(e) if listing.entries.is_empty() => return Err(e),
             Err(e) => {
                 listing.cut_short = Some(e);
                 break;
             }
         }
     }
-    listing
+    Ok(listing)
 }
 
 /// The filesystem seam. `lstat` never follows links.
@@ -119,6 +121,8 @@ pub enum Kind {
     OtherVolume,
     OutOfScope,
     CloudPlaceholder,
+    /// The same folder by another name: counted, under that name.
+    SameFolder,
     CloudFolder,
     CloudFile,
     Denied,
@@ -128,11 +132,12 @@ pub enum Kind {
     Limit,
 }
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Protected,
         Kind::OtherVolume,
         Kind::OutOfScope,
         Kind::CloudPlaceholder,
+        Kind::SameFolder,
         Kind::CloudFolder,
         Kind::CloudFile,
         Kind::Denied,
@@ -143,12 +148,15 @@ impl Kind {
     ];
     /// The one place completeness is decided. No kind that can hold bytes on
     /// this volume is an exclusion: exclusions are things that are not on
-    /// this volume, declared scope, and items with no local representation.
+    /// this volume, declared scope, items with no local representation, and a
+    /// folder already counted under another name.
     pub const fn affects_completeness(self) -> bool {
         match self {
-            Kind::Protected | Kind::OtherVolume | Kind::OutOfScope | Kind::CloudPlaceholder => {
-                false
-            }
+            Kind::Protected
+            | Kind::OtherVolume
+            | Kind::OutOfScope
+            | Kind::CloudPlaceholder
+            | Kind::SameFolder => false,
             Kind::CloudFolder
             | Kind::CloudFile
             | Kind::Denied
@@ -164,6 +172,7 @@ impl Kind {
             Kind::OtherVolume => "other-volume",
             Kind::OutOfScope => "out-of-scope",
             Kind::CloudPlaceholder => "cloud-placeholder",
+            Kind::SameFolder => "same-folder",
             Kind::CloudFolder => "cloud-folder",
             Kind::CloudFile => "cloud-file",
             Kind::Denied => "denied",
@@ -281,6 +290,8 @@ struct Frame {
     un: u64,
     /// Some of `un` is a file that has other hard links.
     shares: bool,
+    /// Some of what this folder holds is in another row, or left to the
+    /// inventory, so `un` is only the rest of it.
     qualified: bool,
     cloud_files: u64,
     dataless_files: u64,
@@ -737,6 +748,7 @@ impl HomeWalk {
             Owner::Managed(m) => self.managed[m].bytes += bytes,
             Owner::None if bytes >= self.cfg.limits.large_file => {
                 self.large_over += 1;
+                self.frames[top].qualified = true;
                 self.memory += path.as_os_str().len() as u64 + 80;
                 let cand = Candidate {
                     path: path.display().to_string(),
@@ -820,7 +832,7 @@ impl HomeWalk {
         if !self.seen_dirs.insert(stat.identity.clone()) {
             return self.note(
                 &path,
-                Kind::OutOfScope,
+                Kind::SameFolder,
                 "This folder has the same identity as one already measured, so it was taken as the same folder and not counted again.",
             );
         }
@@ -836,6 +848,7 @@ impl HomeWalk {
         }
         if self.cfg.prune.contains(&stat.identity) {
             self.pruned.push(path.display().to_string());
+            self.frames[top].qualified = true;
             return;
         }
         if self.frames.len() >= self.cfg.limits.depth {
@@ -951,6 +964,11 @@ impl HomeWalk {
             self.managed[m].open -= 1;
             self.managed[m].partial |= incomplete;
         }
+        let owned = match frame.owner {
+            Owner::None => 0,
+            Owner::Row(r) => self.rows[r].bytes,
+            Owner::Managed(m) => self.managed[m].bytes,
+        };
         let (mut un, mut qualified, mut shares) = (frame.un, frame.qualified, frame.shares);
         let is_root = self.frames.is_empty();
         // `un` never holds bytes that another row holds, so what is left beside
@@ -980,7 +998,7 @@ impl HomeWalk {
             Some(parent) => {
                 parent.un += un;
                 parent.shares |= shares;
-                parent.qualified |= qualified;
+                parent.qualified |= qualified || owned > 0;
                 parent.modified = newer(parent.modified, frame.modified);
                 // What is unmeasured below a folder is unmeasured in whatever
                 // row or Other-folders candidate that folder's bytes belong to.
@@ -1238,13 +1256,13 @@ impl Fs for RealFs {
         })
     }
     fn list_dir(&self, path: &Path) -> io::Result<Listing> {
-        Ok(collect_listing(std::fs::read_dir(path)?.map(|entry| {
+        collect_listing(std::fs::read_dir(path)?.map(|entry| {
             let entry = entry?;
             Ok(Entry {
                 name: entry.file_name(),
                 hint: hint_of(&entry)?,
             })
-        })))
+        }))
     }
 }
 #[cfg(windows)]

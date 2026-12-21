@@ -3,7 +3,7 @@
 use super::{
     identity::{protected_chain, Chain, IoPolicyGuard, LinkFs, RealLinks},
     model::*,
-    reconcile::{inventory_managed, reconcile},
+    reconcile::{inventory_managed, reconcile, RECONCILE_WINDOW},
     rules::{component_key, rules, Os, Roots, Rule, Rules, Safety, PROTECTED_FOLDERS},
     store::{Owner, SqliteStore, Store},
     walk::{
@@ -174,6 +174,7 @@ struct Scope {
     shown: Vec<String>,
     canonical: Vec<String>,
     unresolved: Vec<String>,
+    missing: Vec<String>,
     overlap: bool,
 }
 struct Run {
@@ -615,7 +616,11 @@ impl HomeController {
         }
         // The inventory also follows linked worktrees and Cargo targets out of
         // the configured folders. Without this they would be counted by both.
-        for path in self.measured_elsewhere(os, &scope, &volume.id, &configuration) {
+        // Best effort: when this cannot be read, reading the result refuses to
+        // combine totals that share a folder.
+        let observations = self.store.observations().unwrap_or_default();
+        let latest = newest_matching(&observations, &volume.id, &configuration);
+        for path in self.measured_elsewhere(os, &scope, latest) {
             self.prune_root(&mut scope, os, &home_key, &path, rails(&path));
         }
         let Scope {
@@ -623,6 +628,7 @@ impl HomeController {
             shown: pruned_roots,
             canonical: pruned_canonical,
             unresolved,
+            missing,
             mut overlap,
         } = scope;
         if (self.deps.identity)(&home).is_ok_and(|id| prune.contains(&id)) {
@@ -688,6 +694,8 @@ impl HomeController {
                 overlap,
                 home_canonical: canonical_home.display().to_string(),
                 pruned_canonical,
+                inventory_checked: latest.map(|o| o.id.clone()),
+                inventory_missing: missing,
             },
             used_at_start: volume.used.clone(),
             volume,
@@ -700,11 +708,16 @@ impl HomeController {
     fn prune_root(&self, scope: &mut Scope, os: Os, home: &[String], root: &Path, chain: Chain) {
         let path = match chain {
             Chain::Protected => return scope.unresolved.push(root.display().to_string()),
+            Chain::Missing => return scope.missing.push(root.display().to_string()),
             Chain::TooManyLinks | Chain::Error(_) => return,
             Chain::Clear(path) => path,
         };
-        let Ok(id) = (self.deps.identity)(&path) else {
-            return;
+        let id = match (self.deps.identity)(&path) {
+            Ok(id) => id,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return scope.missing.push(root.display().to_string())
+            }
+            Err(_) => return,
         };
         let canonical = (self.deps.canonicalize)(&path).unwrap_or_else(|_| path.clone());
         scope.overlap |= [&path, &canonical]
@@ -719,18 +732,17 @@ impl HomeController {
 
     /// The topmost folders the latest inventory measured in full outside the
     /// folders already pruned. One it could not measure is left to the walk, so
-    /// its size is not lost to both.
+    /// its size is not lost to both. So is every one when the inventory is too
+    /// old to combine with: its size may say little about the folder now.
     fn measured_elsewhere(
         &self,
         os: Os,
         scope: &Scope,
-        volume: &str,
-        configuration: &str,
+        latest: Option<&Observation>,
     ) -> Vec<PathBuf> {
-        // Best effort: when this cannot be read, reading the result refuses to
-        // combine totals that share a folder.
-        let observations = self.store.observations().unwrap_or_default();
-        let Some(latest) = newest_matching(&observations, volume, configuration) else {
+        let now = (self.clock)();
+        let Some(latest) = latest.filter(|o| (now - o.finished_at).abs() <= RECONCILE_WINDOW)
+        else {
             return vec![];
         };
         let key = |path: &str| component_key(os, Path::new(path));

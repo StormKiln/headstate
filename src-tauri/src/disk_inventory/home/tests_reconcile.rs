@@ -342,3 +342,48 @@ fn a_folder_both_scans_measured_never_combines() {
     let linked_home = |s: &mut HomeScan| s.configuration.home_canonical = "/vol/h".into();
     assert!(!combined("/vol/h/wt", "10", &linked_home));
 }
+
+#[test]
+fn a_folder_counted_under_another_name_is_still_counted_twice() {
+    for (kind, combined) in [("same-folder", false), ("out-of-scope", true)] {
+        let mut s = scan(100 * GIB, 100 * GIB, 30 * GIB);
+        s.findings.not_measured.push(NotMeasured {
+            path: "/h/mnt".into(),
+            kind: kind.into(),
+            reason: "r".into(),
+            affects_completeness: false,
+        });
+        let mut o = obs(Some(100 * GIB), 20 * GIB, 10_000, "cfg");
+        o.locations = vec![location("a", "/h/mnt/wt", "10", true)];
+        assert_eq!(
+            reconcile(&s, &[o]).unexplained.is_some(),
+            combined,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_folder_is_only_missing_from_the_inventory_the_scan_checked() {
+    let mut s = scan(100 * GIB, 100 * GIB, 30 * GIB);
+    s.configuration.inventory_missing = vec!["/h/wt".into()];
+    s.configuration.inventory_checked = Some("obs-1".into());
+    let mut o = obs(Some(100 * GIB), 20 * GIB, 10_000, "cfg");
+    o.locations = vec![location("a", "/h/wt/target", "10", true)];
+    assert!(reconcile(&s, &[o.clone()]).note.contains("no longer exist"));
+    o.locations.push(location("b", "/h/other", "10", true));
+    assert!(reconcile(&s, &[o.clone()]).note.contains("no longer exist"));
+    o.id = "obs-2".into();
+    assert!(
+        reconcile(&s, &[o]).note.contains("scan again"),
+        "a newer inventory found it, so another home scan leaves it out"
+    );
+}
+
+#[test]
+fn scans_too_far_apart_name_the_older_one() {
+    let s = scan(100 * GIB, 100 * GIB, 1);
+    let at = |finished| reconcile(&s, &[obs(Some(100 * GIB), 1, finished, "cfg")]).note;
+    assert!(at(10_000 - RECONCILE_WINDOW - 1).contains("rescan the disk usage inventory"));
+    assert!(at(10_000 + RECONCILE_WINDOW + 1).contains("scan the home folder again"));
+}

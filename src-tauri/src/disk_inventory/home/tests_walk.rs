@@ -41,7 +41,7 @@ pub(super) fn p(rel: &str) -> PathBuf {
 }
 /// How the walker shows `rel`, and the fake's default identity for it. The
 /// walker joins one name at a time, so the separator is the platform's own.
-fn shown(rel: &str) -> String {
+pub(super) fn shown(rel: &str) -> String {
     rel.split('/')
         .fold(PathBuf::from("/h"), |path, name| path.join(name))
         .display()
@@ -220,7 +220,7 @@ impl Fs for FakeFs {
         if let Some((after, error)) = cut {
             items.insert(after, error);
         }
-        Ok(collect_listing(items.into_iter()))
+        collect_listing(items.into_iter())
     }
 }
 
@@ -725,6 +725,7 @@ fn every_kind_has_a_declared_completeness() {
         (OtherVolume, false),
         (OutOfScope, false),
         (CloudPlaceholder, false),
+        (SameFolder, false),
         (CloudFolder, true),
         (CloudFile, true),
         (Denied, true),
@@ -736,8 +737,8 @@ fn every_kind_has_a_declared_completeness() {
     for (kind, expected) in table {
         assert_eq!(kind.affects_completeness(), expected, "{kind:?}");
         let exhaustive = match kind {
-            Protected | OtherVolume | OutOfScope | CloudPlaceholder | CloudFolder | CloudFile
-            | Denied | Permission | Unreadable | NotReached | Limit => true,
+            Protected | OtherVolume | OutOfScope | CloudPlaceholder | SameFolder | CloudFolder
+            | CloudFile | Denied | Permission | Unreadable | NotReached | Limit => true,
         };
         assert!(exhaustive);
     }
@@ -757,7 +758,8 @@ fn no_local_bytes_kind_is_an_exclusion() {
             "protected",
             "other-volume",
             "out-of-scope",
-            "cloud-placeholder"
+            "cloud-placeholder",
+            "same-folder"
         ])
     );
 }
@@ -1341,6 +1343,7 @@ fn a_folder_skipped_for_a_repeated_identity_is_noted() {
     assert_eq!(f.not_measured.len(), 1, "{:?}", f.not_measured);
     assert_eq!(f.not_measured[0].path, shown("b"));
     assert!(f.not_measured[0].reason.contains("same identity"));
+    assert_eq!(f.not_measured[0].kind, "same-folder", "it was counted");
 }
 
 #[test]
@@ -1397,5 +1400,52 @@ fn the_not_measured_counts_go_past_the_listed_cap() {
     assert_eq!(
         (f.not_measured_total, f.not_measured_incomplete),
         (Some(1501), Some(1500))
+    );
+}
+
+#[test]
+fn a_listing_that_fails_before_its_first_entry_is_a_folder_that_could_not_be_listed() {
+    let fs = FakeFs::new()
+        .file("Library/Mail/x", 5)
+        .list_cut_short("Library/Mail", 0, io::ErrorKind::PermissionDenied)
+        .file("gone/x", 5)
+        .list_cut_short("gone", 0, io::ErrorKind::NotFound);
+    let (_, f) = run(&fs, config(Os::Macos));
+    assert_eq!(notes(&f, "protected").len(), 1, "{:?}", f.not_measured);
+    assert_eq!(f.not_measured.len(), 1);
+    assert_eq!(f.vanished, 1);
+    assert!(f.measured_complete);
+}
+
+#[test]
+fn a_row_is_the_rest_of_its_folder_whatever_was_taken_out_of_it() {
+    let fs = FakeFs::new()
+        .file("v/film", 50_000)
+        .file("v/a", 700)
+        .file("v/b", 700)
+        .file("p/node_modules/x", 40_000)
+        .file("p/a", 700)
+        .file("p/b", 700)
+        .file("top/in/film", 50_000)
+        .file("top/a", 700)
+        .file("top/b", 700)
+        .file("code/repo/x", 9_000)
+        .file("code/a", 700)
+        .file("code/b", 700)
+        .file("whole/a", 700)
+        .dir("whole/node_modules")
+        .file("whole/b", 700);
+    let mut c = config(Os::Linux);
+    any_node_modules(&mut c);
+    c.prune.insert(shown("code/repo"));
+    let (_, f) = run(&fs, c);
+    for rel in ["v", "p", "top", "code"] {
+        let row = other_row(&f, rel).unwrap();
+        assert_eq!(row.allocated.as_deref(), Some("1400"), "{rel}");
+        assert!(row.rest_of_folder, "{rel}");
+    }
+    assert!(
+        !other_row(&f, "whole").unwrap().rest_of_folder,
+        "an empty build folder took nothing out"
     );
 }

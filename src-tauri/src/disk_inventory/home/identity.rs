@@ -31,6 +31,8 @@ pub enum Chain {
     /// Safe to resolve; the path has its links followed lexically.
     Clear(PathBuf),
     TooManyLinks,
+    /// Nothing is there.
+    Missing,
     Error(String),
 }
 
@@ -79,6 +81,7 @@ pub fn protected_chain(
             return Chain::Protected;
         }
         match fs.link_target(&resolved) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Chain::Missing,
             Err(e) => return Chain::Error(e.to_string()),
             Ok(None) => {}
             Ok(Some(target)) => {

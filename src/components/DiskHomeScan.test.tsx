@@ -34,7 +34,7 @@ function scan(over: Partial<HomeScan> = {}): HomeScan {
         schema_version: 1, id: "s1", platform: "macos", home: "/home/u",
         volume: { id: "vol", identity_stable: true, mount: "/", label: "Disk", scope: "volume", capacity: b(500), used: b(200), available: b(300), method: "m", limitation: null },
         used_at_start: b(200), method: "home-allocated-v3",
-        configuration: { inventory_configuration: "c", pruned: [], unresolved_protected: [], protected_opted_in: false, overlap: false, home_canonical: "/home/u", pruned_canonical: [] },
+        configuration: { inventory_configuration: "c", pruned: [], unresolved_protected: [], protected_opted_in: false, overlap: false, home_canonical: "/home/u", pruned_canonical: [], inventory_checked: null, inventory_missing: [] },
         started_at: 1700000000, finished_at: 1700000100, status: "complete", stop_reason: null, visited: 1000, vanished: 0,
         measured: b(60), measured_complete: true,
         categories: [

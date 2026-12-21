@@ -66,6 +66,8 @@ pub(super) fn sample_scan(id: &str) -> HomeScan {
             overlap: false,
             home_canonical: String::new(),
             pruned_canonical: vec![],
+            inventory_checked: None,
+            inventory_missing: vec![],
         },
         started_at: 1000,
         finished_at: 1010,

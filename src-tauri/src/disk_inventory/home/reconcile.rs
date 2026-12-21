@@ -76,12 +76,6 @@ pub fn reconcile(scan: &HomeScan, history: &[Observation]) -> Reconciliation {
             "The home scan did not finish, so totals are not combined.",
         );
     }
-    if counted_twice(scan, obs) {
-        return suppressed(
-            out,
-            "The disk usage inventory also measures folders that this scan counted; scan again to combine totals.",
-        );
-    }
     let (Some(used), Some(start), Some(inventory_used)) = (
         parse(scan.volume.used.as_deref()),
         parse(scan.used_at_start.as_deref()),
@@ -93,10 +87,26 @@ pub fn reconcile(scan: &HomeScan, history: &[Observation]) -> Reconciliation {
         );
     };
     if (scan.finished_at - obs.finished_at).abs() > RECONCILE_WINDOW {
+        let older = if obs.finished_at < scan.finished_at {
+            "rescan the disk usage inventory"
+        } else {
+            "scan the home folder again"
+        };
         return suppressed(
             out,
-            "The two scans are more than a day apart; rescan to combine totals.",
+            format!("The two scans are more than a day apart; {older} to combine totals."),
         );
+    }
+    match shared_folders(scan, obs) {
+        Shared::None => {}
+        Shared::Gone => return suppressed(
+            out,
+            "The inventory includes folders that no longer exist; rescan the disk usage inventory to combine totals.",
+        ),
+        Shared::Counted => return suppressed(
+            out,
+            "The disk usage inventory also measures folders that this scan counted; scan again to combine totals.",
+        ),
     }
     let drift = i128::from(used) - i128::from(inventory_used);
     out.drift = Some(drift.to_string());
@@ -135,12 +145,22 @@ fn pruned_roots(os: Os, configuration: &HomeConfiguration) -> Roots {
     }))
 }
 
-/// Whether the inventory measured a folder that the home walk measured too: a
-/// linked worktree or a Cargo target outside the configured folders. Their
-/// bytes are in both totals, so the totals must not be combined.
-fn counted_twice(scan: &HomeScan, observation: &Observation) -> bool {
+/// Why the inventory's folders outside the pruned ones keep the totals apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shared {
+    None,
+    /// Deleted since the inventory ran: only a new inventory drops them.
+    Gone,
+    /// Counted by both: another home scan leaves them to the inventory.
+    Counted,
+}
+
+/// Looks for folders the inventory measured that the home walk did not leave to
+/// it: linked worktrees and Cargo targets outside the configured folders. Their
+/// bytes are in both totals, or in the inventory's alone though they are gone.
+fn shared_folders(scan: &HomeScan, observation: &Observation) -> Shared {
     let Some(os) = Os::from_name(&scan.platform) else {
-        return true;
+        return Shared::Counted;
     };
     let key = |path: &str| component_key(os, Path::new(path));
     let configuration = &scan.configuration;
@@ -150,7 +170,8 @@ fn counted_twice(scan: &HomeScan, observation: &Observation) -> bool {
         &configuration.home_canonical
     });
     let pruned = pruned_roots(os, configuration);
-    // What the walk was not allowed to open, it did not count.
+    // What the walk was not allowed to open, it did not count. A folder skipped
+    // as one it already measured is not here: it was counted by its other name.
     let skipped = Roots::new(
         scan.findings
             .not_measured
@@ -164,14 +185,31 @@ fn counted_twice(scan: &HomeScan, observation: &Observation) -> bool {
             .chain(&configuration.unresolved_protected)
             .map(|path| key(path)),
     );
-    observation
-        .locations
-        .iter()
-        .filter(|l| l.allocated.as_deref() != Some("0"))
-        .map(|l| key(&l.path))
-        .any(|l| {
-            l.starts_with(&home) && pruned.holding(&l).is_none() && skipped.holding(&l).is_none()
-        })
+    let checked = configuration.inventory_checked.as_deref() == Some(observation.id.as_str());
+    let gone = Roots::new(
+        configuration
+            .inventory_missing
+            .iter()
+            .filter(|_| checked)
+            .map(|path| key(path)),
+    );
+    let mut shared = Shared::None;
+    for location in &observation.locations {
+        let at = key(&location.path);
+        if location.allocated.as_deref() == Some("0")
+            || !at.starts_with(&home)
+            || pruned.holding(&at).is_some()
+            || skipped.holding(&at).is_some()
+        {
+            continue;
+        }
+        // A new inventory comes first: it can also drop the other folders.
+        if gone.holding(&at).is_some() {
+            return Shared::Gone;
+        }
+        shared = Shared::Counted;
+    }
+    shared
 }
 
 /// The areas the home walk pruned because the inventory measures them, sized
