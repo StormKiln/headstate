@@ -630,6 +630,29 @@ fn macos_library_photos_is_never_opened_with_or_without_the_opt_in() {
 }
 
 #[test]
+fn macos_music_and_tv_library_folders_are_never_opened_with_or_without_the_opt_in() {
+    let fs = FakeFs::new()
+        .file("Music/Music/Media.localized/song", 900)
+        .file("Movies/TV/Media/show", 900)
+        .file("Library/Caches/com.apple.TV/cache", 900)
+        .file("Music/Other/x", 50)
+        .file("Movies/clip", 7);
+    for opt_in in [false, true] {
+        let mut c = config(Os::Macos);
+        c.opt_in = opt_in;
+        let (_, f) = run(&fs, c);
+        assert_eq!(notes(&f, "protected").len(), 3, "opt_in {opt_in}");
+        assert_eq!(f.measured, "57", "opt_in {opt_in}");
+        assert!(f.measured_complete, "a scope exclusion, opt_in {opt_in}");
+    }
+    for rel in ["Music/Music", "Movies/TV", "Library/Caches/com.apple.TV"] {
+        assert_eq!(fs.list_count(rel), 0, "{rel}");
+    }
+    let (_, linux) = run(&fs, config(Os::Linux));
+    assert_eq!(linux.measured, "2757", "ordinary folders off macOS");
+}
+
+#[test]
 fn a_package_named_like_a_photos_library_is_an_ordinary_folder_off_macos() {
     let fs = FakeFs::new().file("Pictures/Photos Library.photoslibrary/a", 900);
     let (_, f) = run(&fs, config(Os::Linux));

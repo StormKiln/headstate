@@ -468,14 +468,28 @@ describe("home scan: what is said while it runs", () => {
                 expect(waiting()).toBeNull();
             } finally { vi.useRealTimers(); }
         });
-        it("is not shown while the count keeps moving, or when the opt-in is off", async () => {
+        it("is not shown while the count keeps moving", async () => {
             vi.useFakeTimers();
             try {
                 await start(PROTECTED_CONSENT_VERSION);
                 await tick(8, (i) => 100 + i);
                 expect(waiting()).toBeNull();
-                cleanup();
+            } finally { vi.useRealTimers(); }
+        });
+        it("is shown on macOS with the opt-in off too, since any macOS prompt can pause the walk", async () => {
+            vi.useFakeTimers();
+            try {
                 await start(0);
+                await tick(8, () => 100);
+                expect(waiting()).not.toBeNull();
+            } finally { vi.useRealTimers(); }
+        });
+        it("is not shown on a platform with no macOS prompts", async () => {
+            vi.useFakeTimers();
+            try {
+                api.homeCapabilities.mockResolvedValue(caps({ platform: "linux", opt_in_available: false }));
+                api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r1", visited: 100 }));
+                await show();
                 await tick(8, () => 100);
                 expect(waiting()).toBeNull();
             } finally { vi.useRealTimers(); }
