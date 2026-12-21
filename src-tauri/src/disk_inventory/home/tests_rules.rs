@@ -286,33 +286,45 @@ fn matching_folds_case_on_macos_and_windows_only() {
 
 #[test]
 fn environment_bases_outside_home_are_ignored_and_inside_home_are_used() {
-    let env = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+    // An environment base counts only when it is absolute, and on Windows a path
+    // without a drive is not.
+    let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
+    let home = &root.join("h");
+    let env = |k: &str, v: &Path| BTreeMap::from([(k.to_string(), v.display().to_string())]);
     let outside = rules(
         Os::Linux,
-        home(),
-        &env("XDG_CACHE_HOME", "/elsewhere/cache"),
+        home,
+        &env("XDG_CACHE_HOME", &root.join("elsewhere/cache")),
         &[],
     );
-    assert!(outside.rules.iter().all(|r| r.path.starts_with(home())));
+    assert!(outside.rules.iter().all(|r| r.path.starts_with(home)));
     assert!(outside
-        .classify(Os::Linux, &home().join(".cache/pip"))
+        .classify(Os::Linux, &home.join(".cache/pip"))
         .is_some());
-    let inside = rules(Os::Linux, home(), &env("XDG_CACHE_HOME", "/h/xdg"), &[]);
-    assert!(inside
-        .classify(Os::Linux, &home().join("xdg/pip"))
-        .is_some());
-    let relative = rules(Os::Linux, home(), &env("XDG_CACHE_HOME", "relative"), &[]);
+    let inside = rules(
+        Os::Linux,
+        home,
+        &env("XDG_CACHE_HOME", &home.join("xdg")),
+        &[],
+    );
+    assert!(inside.classify(Os::Linux, &home.join("xdg/pip")).is_some());
+    let relative = rules(
+        Os::Linux,
+        home,
+        &env("XDG_CACHE_HOME", Path::new("relative")),
+        &[],
+    );
     assert!(relative
-        .classify(Os::Linux, &home().join(".cache/pip"))
+        .classify(Os::Linux, &home.join(".cache/pip"))
         .is_some());
     let win = rules(
         Os::Windows,
-        home(),
-        &env("LOCALAPPDATA", "/h/Custom/Local"),
+        home,
+        &env("LOCALAPPDATA", &home.join("Custom/Local")),
         &[],
     );
     assert!(win
-        .classify(Os::Windows, &home().join("Custom/Local/Temp"))
+        .classify(Os::Windows, &home.join("Custom/Local/Temp"))
         .is_some());
 }
 

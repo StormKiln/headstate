@@ -38,6 +38,14 @@ pub(super) struct FakeFs {
 pub(super) fn p(rel: &str) -> PathBuf {
     Path::new("/h").join(rel)
 }
+/// How the walker shows `rel`, and the fake's default identity for it. The
+/// walker joins one name at a time, so the separator is the platform's own.
+fn shown(rel: &str) -> String {
+    rel.split('/')
+        .fold(PathBuf::from("/h"), |path, name| path.join(name))
+        .display()
+        .to_string()
+}
 impl FakeFs {
     pub(super) fn new() -> Self {
         let mut f = Self::default();
@@ -312,11 +320,11 @@ fn categories_other_folders_and_large_files_ranked_without_double_counting() {
     assert_eq!(category(&f, "app-caches").allocated.as_deref(), Some("700"));
     // The deepest unattributed folder over the threshold, not its parent.
     assert_eq!(f.other_folders.rows.len(), 1);
-    assert_eq!(f.other_folders.rows[0].path, "/h/proj/deep/er");
+    assert_eq!(f.other_folders.rows[0].path, shown("proj/deep/er"));
     assert_eq!(f.other_folders.rows[0].allocated.as_deref(), Some("1200"));
     // A large file appears once, under Large files only.
     assert_eq!(f.large_files.rows.len(), 1);
-    assert_eq!(f.large_files.rows[0].path, "/h/proj/big.iso");
+    assert_eq!(f.large_files.rows[0].path, shown("proj/big.iso"));
     assert_eq!(f.below_threshold, "40");
     assert_eq!(f.measured, (3500 + 700 + 1200 + 5000 + 40).to_string());
     assert_eq!(sum_of_terms(&f), num(&f.measured));
@@ -332,14 +340,14 @@ fn categories_rank_biggest_first_and_ties_break_by_path() {
         .file("go/pkg/mod/x", 200);
     let (_, f) = run(&fs, config(Os::Linux));
     let rows = &category(&f, "developer-caches").paths;
-    let order: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
+    let order: Vec<_> = rows.iter().map(|r| r.path.clone()).collect();
     assert_eq!(
         order,
         [
-            "/h/.gradle/caches",
-            "/h/.nuget/packages",
-            "/h/go/pkg/mod",
-            "/h/.npm/_cacache"
+            shown(".gradle/caches"),
+            shown(".nuget/packages"),
+            shown("go/pkg/mod"),
+            shown(".npm/_cacache")
         ]
     );
 }
@@ -381,14 +389,17 @@ fn manifest_backed_build_folders_are_rebuildable_and_others_are_not() {
         (Some("2000"), "rebuildable")
     );
     assert_eq!(f.other_folders.rows.len(), 1);
-    assert_eq!(f.other_folders.rows[0].path, "/h/code/other/target/debug");
+    assert_eq!(
+        f.other_folders.rows[0].path,
+        shown("code/other/target/debug")
+    );
 }
 
 #[test]
 fn pruned_identity_is_not_descended_or_counted() {
     let fs = FakeFs::new().file("repos/a", 9000).file("keep/b", 10);
     let mut c = config(Os::Linux);
-    c.prune.insert("/h/repos".into());
+    c.prune.insert(shown("repos"));
     let (_, f) = run(&fs, c);
     assert_eq!(f.measured, "10");
     assert_eq!(fs.list_count("repos"), 0);
@@ -399,7 +410,7 @@ fn a_repeated_directory_identity_is_walked_once() {
     let fs = FakeFs::new()
         .file("a/x", 600)
         .file("b/x", 600)
-        .same_identity("b", "/h/a");
+        .same_identity("b", &shown("a"));
     let (_, f) = run(&fs, config(Os::Linux));
     assert_eq!(f.measured, "600");
 }
@@ -932,11 +943,11 @@ fn a_denied_folder_inside_a_row_makes_that_row_partial_not_measured_in_full() {
     let (_, f) = run(&fs, config(Os::Linux));
     let states = row_states(&f, "developer-caches");
     assert!(
-        states.contains(&("/h/.gradle/caches".into(), "partial".into())),
+        states.contains(&(shown(".gradle/caches"), "partial".into())),
         "{states:?}"
     );
     assert!(
-        states.contains(&("/h/.npm/_cacache".into(), "complete".into())),
+        states.contains(&(shown(".npm/_cacache"), "complete".into())),
         "a sibling row is not affected: {states:?}"
     );
     assert_eq!(category(&f, "developer-caches").state, "partial");
@@ -972,7 +983,7 @@ fn every_incompleteness_kind_and_another_volume_below_a_row_makes_it_partial() {
         let states = row_states(&f, "developer-caches");
         assert_eq!(
             states,
-            vec![("/h/.gradle/caches".to_string(), "partial".to_string())],
+            vec![(shown(".gradle/caches"), "partial".to_string())],
             "{name}"
         );
     }
@@ -988,15 +999,15 @@ fn partial_passes_up_through_nested_folders_to_an_other_folders_row() {
         .file("clean/x", 600)
         .file("clean/y", 600);
     let (_, f) = run(&fs, config(Os::Linux));
-    let state = |path: &str| {
+    let state = |rel: &str| {
         f.other_folders
             .rows
             .iter()
-            .find(|r| r.path == path)
+            .find(|r| r.path == shown(rel))
             .map(|r| r.state.clone())
     };
-    assert_eq!(state("/h/proj/a").as_deref(), Some("partial"));
-    assert_eq!(state("/h/clean").as_deref(), Some("complete"));
+    assert_eq!(state("proj/a").as_deref(), Some("partial"));
+    assert_eq!(state("clean").as_deref(), Some("complete"));
 }
 
 #[test]
@@ -1087,7 +1098,7 @@ fn a_denied_folder_deep_inside_a_row_makes_the_row_partial() {
     let (_, f) = run(&fs, config(Os::Linux));
     assert_eq!(
         row_states(&f, "developer-caches"),
-        vec![("/h/.gradle/caches".to_string(), "partial".to_string())]
+        vec![(shown(".gradle/caches"), "partial".to_string())]
     );
 }
 
@@ -1106,13 +1117,13 @@ fn a_partial_row_does_not_make_the_folder_around_it_partial() {
     let (_, f) = run(&fs, c);
     assert_eq!(
         row_states(&f, "build-output"),
-        vec![("/h/proj/target".to_string(), "partial".to_string())]
+        vec![(shown("proj/target"), "partial".to_string())]
     );
     let proj = f
         .other_folders
         .rows
         .iter()
-        .find(|r| r.path == "/h/proj")
+        .find(|r| r.path == shown("proj"))
         .expect("proj is an Other folders row");
     assert_eq!(proj.state, "complete");
 }
