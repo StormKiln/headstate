@@ -221,6 +221,9 @@ fn home_volume(volumes: &[Volume], device: Option<&str>) -> Volume {
             limitation: Some("The volume holding the home folder could not be identified.".into()),
         })
 }
+fn is_unverified(id: &str) -> bool {
+    id.starts_with("unverified:")
+}
 fn num(s: &str) -> u64 {
     s.parse().unwrap_or(0)
 }
@@ -807,6 +810,8 @@ impl HomeController {
     }
 
     async fn finalize(self: Arc<Self>, run_id: String, job: Job, outcome: Outcome) {
+        // The walker is done; a count that no longer moves is not a prompt.
+        self.set_phase("finishing");
         let (status, reason) = match outcome {
             Outcome::Done => ("complete", None),
             Outcome::Canceled => ("canceled", Some("canceled")),
@@ -927,9 +932,14 @@ impl HomeController {
                 .map(|s| inventory_managed(&s.configuration.pruned, matching))
                 .unwrap_or_default(),
             last_complete_at,
-            volume_changed: scan
-                .as_ref()
-                .is_some_and(|s| self.current_volume_id().is_some_and(|id| id != s.volume.id)),
+            // An unverified id means `diskutil` did not answer, which says
+            // nothing about which disk home is on: suppress, never guess.
+            volume_changed: scan.as_ref().is_some_and(|s| {
+                !is_unverified(&s.volume.id)
+                    && self
+                        .current_volume_id()
+                        .is_some_and(|id| !is_unverified(&id) && id != s.volume.id)
+            }),
             running_elsewhere: slots.running_elsewhere,
             unreadable: latest.unreadable + slots.unreadable,
             interrupted,

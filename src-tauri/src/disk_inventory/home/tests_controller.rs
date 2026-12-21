@@ -730,6 +730,59 @@ async fn a_recycle_bin_that_does_not_exist_yet_is_empty_not_incomplete() {
 }
 
 #[tokio::test]
+async fn an_unverified_volume_id_never_yields_a_different_disk_message() {
+    // `diskutil` failing turns an `apfs:` id into `unverified:<mount>`; that is
+    // not evidence of another disk, in either direction.
+    for (saved, current, flagged) in [
+        ("unverified:/System/Volumes/Data", "apfs:a", false),
+        ("apfs:a", "unverified:/System/Volumes/Data", false),
+        ("apfs:b", "apfs:a", true),
+    ] {
+        let data = Volume {
+            id: current.into(),
+            device: "v1".into(),
+            ..volume()
+        };
+        let env = make(Os::Linux, true, FakeFs::new().file("a", 5), move |d, _| {
+            let vols = vec![data.clone()];
+            d.volumes = Arc::new(move |_| vols.clone());
+        });
+        let mut other = super::tests_store::sample_scan("other");
+        other.volume.id = saved.into();
+        env.store.promote("other", "x", 1, &other).unwrap();
+        assert_eq!(
+            read(&env).volume_changed,
+            flagged,
+            "saved {saved}, current {current}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_phase_is_finishing_after_the_last_batch_not_walking() {
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let slot: Arc<Mutex<Option<Arc<HomeController>>>> = Arc::new(Mutex::new(None));
+    let (seen_in, slot_in) = (seen.clone(), slot.clone());
+    let env = make(Os::Linux, true, FakeFs::new().file("a", 5), move |d, _| {
+        // `volumes()` runs inside `finish`, once per call; record the phase then.
+        d.volumes = Arc::new(move |_| {
+            if let Some(ctl) = slot_in.lock().unwrap().as_ref() {
+                seen_in.lock().unwrap().push(ctl.status().unwrap().phase);
+            }
+            vec![volume()]
+        });
+    });
+    *slot.lock().unwrap() = Some(env.ctl.clone());
+    run(&env).await;
+    let phases = seen.lock().unwrap().clone();
+    assert!(
+        phases.contains(&Some("finishing".to_string())),
+        "{phases:?}"
+    );
+    assert!(!phases.contains(&Some("walking".to_string())), "{phases:?}");
+}
+
+#[tokio::test]
 async fn a_saved_scan_on_another_volume_is_flagged() {
     let env = make(Os::Linux, true, FakeFs::new().file("a", 5), |_, _| {});
     run(&env).await;
