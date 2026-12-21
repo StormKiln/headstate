@@ -425,9 +425,9 @@ describe("home scan: what is said while it runs", () => {
     });
     describe("a scan that stops moving while the macOS prompt is up", () => {
         const waiting = () => screen.queryByTestId("disk-scan-waiting");
-        const tick = async (times: number, visited: (i: number) => number) => {
+        const tick = async (times: number, visited: (i: number) => number, phase = "walking") => {
             for (let i = 1; i <= times; i++) {
-                api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r1", visited: visited(i) }));
+                api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r1", phase, visited: visited(i) }));
                 await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
             }
         };
@@ -444,6 +444,18 @@ describe("home scan: what is said while it runs", () => {
                 expect(waiting()).toBeNull();
                 await tick(4, () => 100);
                 expect(waiting()?.textContent).toContain("macOS is asking for permission");
+            } finally { vi.useRealTimers(); }
+        });
+        it("is not shown while the scan is queued behind other scans, because the walker is not what is stuck", async () => {
+            vi.useFakeTimers();
+            try {
+                await start(PROTECTED_CONSENT_VERSION);
+                await tick(8, () => 100, "queued");
+                expect(waiting()).toBeNull();
+                await tick(8, () => 100, "walking");
+                expect(waiting()).not.toBeNull();
+                await tick(1, () => 100, "queued");
+                expect(waiting()).toBeNull();
             } finally { vi.useRealTimers(); }
         });
         it("goes away when the count moves again", async () => {

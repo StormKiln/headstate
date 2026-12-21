@@ -893,9 +893,9 @@ async fn the_home_volume_is_the_one_whose_device_holds_the_home_folder() {
 }
 
 #[tokio::test]
-async fn two_volumes_sharing_the_home_device_resolve_to_the_one_with_a_used_figure() {
+async fn two_volumes_sharing_the_home_device_resolve_to_the_data_volume() {
     // Stock macOS: the sealed system volume and the Data volume report one
-    // device, and the sealed one sorts first and has no used figure.
+    // device, and the sealed one sorts first.
     let sealed = Volume {
         id: "unverified:/".into(),
         device: "b".into(),
@@ -918,6 +918,143 @@ async fn two_volumes_sharing_the_home_device_resolve_to_the_one_with_a_used_figu
     let scan = read(&env).scan.unwrap();
     assert_eq!(scan.volume.id, "data");
     assert!(scan.volume.used.is_some());
+}
+
+#[tokio::test]
+async fn the_home_result_joins_the_inventory_on_a_stock_mac_where_two_volumes_share_a_device() {
+    // The sealed volume sorts first and both report one device. The inventory
+    // names its volume with `volume_for_device`; the home scan must name the
+    // same one, or the read path finds no matching observation.
+    let sealed = Volume {
+        id: "unverified:/".into(),
+        device: "b".into(),
+        mount: "/".into(),
+        used: None,
+        ..volume()
+    };
+    let data = Volume {
+        id: "apfs:data".into(),
+        device: "b".into(),
+        mount: "/System/Volumes/Data".into(),
+        ..volume()
+    };
+    let vols = vec![sealed, data];
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db: db.clone() });
+    let fs = FakeFs::new()
+        .file("repos/a", 900)
+        .file("keep/b", 10)
+        .on_volume("", "b");
+    let list = vols.clone();
+    let env = make_with(Os::Linux, true, fs, store, dir, move |d, _| {
+        d.volumes = Arc::new(move |_| list.clone());
+    });
+    env.ctl
+        .clone()
+        .start(
+            vec![p("repos").display().to_string()],
+            Settings::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    finished(&env).await;
+    let scan = read(&env).scan.unwrap();
+
+    let inventory_volume = crate::disk_inventory::platform::volume_for_device(&vols, "b")
+        .unwrap()
+        .clone();
+    assert_eq!(scan.volume.id, inventory_volume.id);
+    let mut observation: crate::disk_inventory::model::Observation =
+        serde_json::from_value(serde_json::json!({
+            "id":"obs-1","volume":inventory_volume,"method":"m",
+            "configuration":scan.configuration.inventory_configuration,
+            "started_at":1,"finished_at":scan.finished_at - 10,"status":"complete","visited":1,
+            "locations":[{"id":"l","identity_stable":true,"path":p("repos").display().to_string(),
+                "aliases":[],"owners":[],"category":"c","evidence":[],"logical":"900","allocated":"900",
+                "reclaimable":null,"complete":true,"active":false,"review_only":false}],
+            "categories":[],"coverage":[],"measured":"900","remainder":null,"accounting_note":null,
+            "approximate":false,"comparison":{"baseline_at":null,"reason":null,"changes":[]},"history_error":null
+        }))
+        .unwrap();
+    observation.allocation_complete = true;
+    crate::store::disk_observations::save(&mut crate::store::open_db(&db).unwrap(), &observation)
+        .unwrap();
+
+    let result = read(&env);
+    let note = result.reconciliation.unwrap().note;
+    assert!(!note.contains("different folders"), "{note}");
+    let repo = &result.managed_inventory[0];
+    assert!(repo.complete, "{:?}", repo.reason);
+    assert_eq!(repo.allocated.as_deref(), Some("900"));
+}
+
+#[tokio::test]
+async fn the_phase_is_walking_only_while_the_walker_holds_a_permit() {
+    let mut fs = FakeFs::new();
+    for i in 0..12 {
+        fs = fs.file(&format!("d/f{i}"), 10);
+    }
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let (p, g) = (permits.clone(), gate.clone());
+    let env = make(Os::Linux, true, fs, move |d, h| {
+        d.timing.batch_steps = 4;
+        h.permits = Some(p);
+        h.pause_after_batches = Some(1);
+        h.before_batch = Some(Arc::new(move |index| {
+            if index == 0 {
+                let (open, cv) = &*g;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+        }));
+    });
+    env.ctl
+        .clone()
+        .start(vec![], Settings::default(), false)
+        .await
+        .unwrap();
+    // Inside the first batch, which holds the permit.
+    let walking = async {
+        loop {
+            if env.ctl.status().unwrap().phase.as_deref() == Some("walking") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), walking)
+        .await
+        .expect("walking while the batch runs");
+    {
+        let (open, cv) = &*gate;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(finished(&env).await.resumable);
+
+    // Resuming while every permit is taken elsewhere: the scan is queued, and
+    // nothing the walker does is the reason the count is not moving.
+    let held = permits.clone().acquire_owned().await.unwrap();
+    env.ctl.set_pause_after(None);
+    env.ctl
+        .clone()
+        .start(vec![], Settings::default(), false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        env.ctl.status().unwrap().phase.as_deref(),
+        Some("queued"),
+        "waiting for a permit is not walking"
+    );
+    drop(held);
+    finished(&env).await;
 }
 
 #[tokio::test]

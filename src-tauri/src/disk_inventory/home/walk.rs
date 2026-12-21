@@ -65,6 +65,8 @@ fn is_media_library(path: &Path) -> bool {
             .any(|m| e.eq_ignore_ascii_case(m))
     })
 }
+/// Relative to home.
+const PHOTOS_FOLDER: &str = "Library/Photos";
 const MEDIA_LIBRARY_EXTENSIONS: [&str; 3] = ["photoslibrary", "tvlibrary", "musiclibrary"];
 
 /// The filesystem seam. `lstat` never follows links.
@@ -255,6 +257,8 @@ pub struct HomeWalk {
     rule_by_key: HashMap<Vec<String>, usize>,
     protected: Vec<(Vec<String>, bool)>,
     privacy: Vec<Vec<String>>,
+    /// `~/Library/Photos`, guarded by the Photos permission, so never opened.
+    photos: Vec<String>,
     seen_dirs: HashSet<String>,
     hard: HashSet<String>,
     notes: Vec<NotMeasured>,
@@ -348,6 +352,7 @@ impl HomeWalk {
                 .map(|p| (key(p.rel), p.always_excluded))
                 .collect(),
             privacy: MAC_PRIVACY_FOLDERS.iter().map(|rel| key(rel)).collect(),
+            photos: key(PHOTOS_FOLDER),
             frames: vec![],
             rows: vec![],
             managed,
@@ -691,11 +696,13 @@ impl HomeWalk {
         true
     }
 
-    /// A Photos, TV or Music library package. Opening one asks for the
+    /// A Photos, TV or Music library package, or the Photos folder itself. Opening one asks for the
     /// separate Photos or Media permission, which the folder opt-in does not
     /// cover, so it is left alone whether or not the opt-in is on.
     fn media_library_check(&mut self, path: &Path) -> bool {
-        if self.cfg.os != Os::Macos || !is_media_library(path) {
+        if self.cfg.os != Os::Macos
+            || !(is_media_library(path) || component_key(self.cfg.os, path) == self.photos)
+        {
             return false;
         }
         self.note(

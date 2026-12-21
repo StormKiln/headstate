@@ -84,6 +84,29 @@ pub fn volumes(stop: &Arc<AtomicBool>) -> Vec<Volume> {
     out
 }
 
+/// The mount of the macOS Data volume, which holds every user folder. The
+/// sealed system volume mounted at `/` reports the same device number.
+const MACOS_DATA_MOUNT: &str = "/System/Volumes/Data";
+
+/// The one rule for naming the volume that holds a path, shared by the
+/// inventory and the home scan so both name the same volume. Volumes sharing a
+/// device (the sealed system volume and the Data volume on a stock Mac) are
+/// told apart by a stable fact, the Data mount, never by the order the list
+/// came in or by whether `diskutil` answered.
+pub fn volume_for_device<'a>(volumes: &'a [Volume], device: &str) -> Option<&'a Volume> {
+    if device.is_empty() {
+        return None;
+    }
+    let mut same = volumes.iter().filter(|v| v.device == device);
+    let first = same.next()?;
+    Some(
+        std::iter::once(first)
+            .chain(same)
+            .find(|v| v.mount == MACOS_DATA_MOUNT)
+            .unwrap_or(first),
+    )
+}
+
 fn identify_volumes(volumes: &mut [Volume]) {
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/dev/disk/by-uuid") {
@@ -427,5 +450,54 @@ pub fn is_link(metadata: &Metadata) -> bool {
     #[cfg(not(windows))]
     {
         metadata.is_symlink()
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    fn vol(id: &str, device: &str, mount: &str) -> Volume {
+        Volume {
+            id: id.into(),
+            device: device.into(),
+            identity_stable: false,
+            mount: mount.into(),
+            label: String::new(),
+            scope: String::new(),
+            capacity: None,
+            used: None,
+            available: None,
+            method: String::new(),
+            limitation: None,
+        }
+    }
+
+    #[test]
+    fn the_data_volume_wins_a_shared_device_whatever_the_order_or_the_ids() {
+        for order in [[0usize, 1], [1, 0]] {
+            let all = [
+                vol("unverified:/", "7", "/"),
+                vol("unverified:/System/Volumes/Data", "7", MACOS_DATA_MOUNT),
+            ];
+            let list: Vec<Volume> = order.iter().map(|&i| all[i].clone()).collect();
+            assert_eq!(
+                volume_for_device(&list, "7").unwrap().mount,
+                MACOS_DATA_MOUNT
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_data_volume_the_first_match_stays_and_nothing_matches_an_empty_or_unknown_device()
+    {
+        let list = [
+            vol("a", "1", "/"),
+            vol("b", "1", "/mnt/bind"),
+            vol("c", "2", "/data"),
+        ];
+        assert_eq!(volume_for_device(&list, "1").unwrap().id, "a");
+        assert!(volume_for_device(&list, "").is_none());
+        assert!(volume_for_device(&list, "9").is_none());
     }
 }

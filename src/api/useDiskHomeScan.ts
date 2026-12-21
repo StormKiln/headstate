@@ -97,7 +97,9 @@ export function useDiskHomeScan() {
         if (!alive) return;
         setStatus(next);
         setStatusError(null);
-        if (next.visited !== lastVisited) {
+        // Only a walk that holds its permit can be stuck on a prompt: a scan
+        // queued behind other scans is waiting for them, not for macOS.
+        if (next.visited !== lastVisited || next.phase !== "walking") {
           lastVisited = next.visited;
           lastMoved = Date.now();
           setStalled(false);

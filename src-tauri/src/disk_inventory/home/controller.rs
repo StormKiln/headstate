@@ -199,16 +199,13 @@ fn platform_name(os: Option<Os>) -> String {
         None => std::env::consts::OS.into(),
     }
 }
-/// The volume whose device holds the home folder, the way the inventory picks
-/// its volumes. A mount path is not evidence: on macOS `/` is the sealed system
-/// volume and the home folder lives on `/System/Volumes/Data`. Both report one
-/// device there, so among equal devices the one with a used figure wins (the
-/// sealed volume has none), then the first.
+/// The volume whose device holds the home folder, named by the same rule the
+/// inventory uses (`volume_for_device`), so the two join on one id. A mount path
+/// is not evidence: on macOS `/` is the sealed system volume and the home
+/// folder lives on `/System/Volumes/Data`.
 fn home_volume(volumes: &[Volume], device: Option<&str>) -> Volume {
-    volumes
-        .iter()
-        .filter(|v| device.is_some_and(|d| !d.is_empty() && v.device == d))
-        .min_by_key(|v| v.used.is_none())
+    device
+        .and_then(|d| platform::volume_for_device(volumes, d))
         .cloned()
         .unwrap_or(Volume {
             id: "unverified:home".into(),
@@ -479,7 +476,6 @@ impl HomeController {
                 }
             }
         };
-        self.set_phase("walking");
         let heartbeat = self.spawn_heartbeat(run_id.clone());
         let live = self.build_scan(&job, "partial", None, job.volume.clone(), true);
         let mut last_slot = self.write_slot(&run_id, &live, None).await;
@@ -490,6 +486,9 @@ impl HomeController {
             }
             let (controller, stop_for_batch, index) = (self.clone(), stop.clone(), batches);
             let work = move || controller.run_batch(job, &stop_for_batch, index);
+            // Held until the batch holds a permit; only then is the walker the
+            // thing that is or is not moving.
+            self.set_phase("queued");
             match self.under_permit(work).await.and_then(|r| r) {
                 Ok((next, outcome)) => {
                     job = next;
@@ -666,6 +665,7 @@ impl HomeController {
         stop: &Arc<AtomicBool>,
         index: usize,
     ) -> Result<(Job, Outcome), String> {
+        self.set_phase("walking");
         #[cfg(test)]
         if let Some(hook) = &self.hooks.before_batch {
             hook(index);

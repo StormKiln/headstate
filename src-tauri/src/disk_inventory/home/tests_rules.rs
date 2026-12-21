@@ -479,7 +479,7 @@ fn the_production_gate_is_open_by_user_decision_and_consent_starts_at_zero() {
     use super::model::{Gate, HomeSettings, PROTECTED_CONSENT_VERSION};
     assert!(Gate::production().protected_opt_in_verified);
     assert_eq!(HomeSettings::default().protected_consent, 0);
-    assert_eq!(PROTECTED_CONSENT_VERSION, 2);
+    assert_eq!(PROTECTED_CONSENT_VERSION, 3);
 }
 
 #[test]
@@ -492,5 +492,33 @@ fn build_output_guidance_is_text_only_because_a_clean_command_acts_on_the_curren
             build.guidance.text.contains("cargo clean"),
             "the example stays in the text"
         );
+    }
+}
+
+#[test]
+fn the_folder_usage_strings_make_no_claim_the_app_does_not_keep_app_wide() {
+    // These strings explain whichever feature first touches the folder, and
+    // Headstate reads file contents in repositories (instruction files, git).
+    let plist = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist"),
+    )
+    .unwrap();
+    for (key, folder) in [
+        ("NSDesktopFolderUsageDescription", "Desktop"),
+        ("NSDocumentsFolderUsageDescription", "Documents"),
+        ("NSDownloadsFolderUsageDescription", "Downloads"),
+    ] {
+        let text = plist
+            .split(key)
+            .nth(1)
+            .and_then(|rest| rest.split("<string>").nth(1))
+            .and_then(|rest| rest.split("</string>").next())
+            .unwrap_or_else(|| panic!("{key} is missing"));
+        assert!(text.contains(folder), "{key}: {text}");
+        assert!(text.contains("repositories"), "{key}: {text}");
+        assert!(text.contains("disk scan"), "{key}: {text}");
+        for claim in ["not contents", "not file contents", "never read"] {
+            assert!(!text.contains(claim), "{key} claims `{claim}`: {text}");
+        }
     }
 }

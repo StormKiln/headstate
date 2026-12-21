@@ -455,6 +455,54 @@ fn cooperative_cancel_keeps_measured_bytes_and_marks_remaining_unknown() {
 }
 
 #[test]
+fn the_observation_names_the_data_volume_when_two_volumes_share_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let found = discovery::discover(
+        &[],
+        &Settings {
+            external_roots: vec![dir.path().display().to_string()],
+            additional_locations: false,
+        },
+        &stop,
+        Instant::now(),
+    );
+    let device = platform::file_facts(dir.path(), &std::fs::symlink_metadata(dir.path()).unwrap())
+        .unwrap()
+        .volume;
+    let mut sealed = volume_fixture("unverified:/", "/");
+    sealed.device = device.clone();
+    let mut data = volume_fixture("apfs:data", "/System/Volumes/Data");
+    data.device = device;
+    let output = measure::measure(
+        found,
+        vec![sealed, data],
+        "same".into(),
+        "shared-device",
+        &stop,
+        Instant::now(),
+        |_, _| {},
+    );
+    assert_eq!(output[0].volume.id, "apfs:data");
+}
+
+fn volume_fixture(id: &str, mount: &str) -> Volume {
+    Volume {
+        id: id.into(),
+        device: String::new(),
+        identity_stable: false,
+        mount: mount.into(),
+        label: String::new(),
+        scope: String::new(),
+        capacity: None,
+        used: None,
+        available: None,
+        method: String::new(),
+        limitation: None,
+    }
+}
+
+#[test]
 fn replaced_location_during_walk_cannot_claim_comparable_identity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");

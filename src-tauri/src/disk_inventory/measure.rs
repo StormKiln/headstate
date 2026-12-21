@@ -455,9 +455,7 @@ impl Scan {
         grouped
             .into_iter()
             .map(|(scope, mut locations)| {
-                let volume = volumes
-                    .iter()
-                    .find(|v| v.device == scope)
+                let volume = super::platform::volume_for_device(volumes, &scope)
                     .cloned()
                     .unwrap_or_else(|| Volume {
                         id: scope.clone(),

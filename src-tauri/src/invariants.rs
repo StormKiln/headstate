@@ -4994,7 +4994,11 @@ mod tests {
         /// The sentence each consent version was given for, as an FNV-1a hash.
         /// Changing the sentence without a new version leaves older consent
         /// standing for words nobody saw: add a row here when bumping.
-        const SENTENCES: &[(u32, u64)] = &[(1, 0x441133a45e9a3f89), (2, 0xe095fc6ef5b9a315)];
+        const SENTENCES: &[(u32, u64)] = &[
+            (1, 0x441133a45e9a3f89),
+            (2, 0xe095fc6ef5b9a315),
+            (3, 0x99271b9ab36b73ff),
+        ];
         fn fnv(text: &str) -> u64 {
             text.bytes().fold(0xcbf29ce484222325u64, |h, b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
@@ -5055,12 +5059,12 @@ mod tests {
 
     #[test]
     fn the_consent_guard_fails_when_the_sentence_or_version_drifts() {
-        let good = "export const PROTECTED_CONSENT_VERSION = 2;\nexport const PROTECTED_CONSENT_SENTENCE =\n  \"macOS may ask for permission up to three times, once each for Desktop, Documents and Downloads; the scan pauses until you answer each one.\";\n";
+        let good = "export const PROTECTED_CONSENT_VERSION = 3;\nexport const PROTECTED_CONSENT_SENTENCE =\n  \"macOS may ask for permission for each of these folders; the scan pauses until you answer each one.\";\n";
         // Editing the sentence without bumping the version leaves older consent
         // standing for words the user never saw.
         let edited = good.replace("macOS may ask", "Note: macOS may ask");
         assert_eq!(
-            consent_problems(true, 2, &edited).len(),
+            consent_problems(true, 3, &edited).len(),
             1,
             "an edit that keeps the required phrase is caught by the pinned hash alone"
         );
@@ -5069,27 +5073,27 @@ mod tests {
             "the scan pauses",
         );
         assert!(
-            consent_problems(true, 2, &cut).len() >= 2,
+            consent_problems(true, 3, &cut).len() >= 2,
             "edited sentence, same version"
         );
         // A new version needs its own pinned sentence.
-        let bumped = edited.replace("= 2;", "= 3;");
+        let bumped = edited.replace("= 3;", "= 4;");
         assert!(
-            !consent_problems(true, 3, &bumped).is_empty(),
+            !consent_problems(true, 4, &bumped).is_empty(),
             "a version with no pinned sentence"
         );
-        assert!(consent_problems(true, 2, good).is_empty());
-        assert!(consent_problems(false, 2, good).is_empty());
+        assert!(consent_problems(true, 3, good).is_empty());
+        assert!(consent_problems(false, 3, good).is_empty());
         // The opt-in is open but the sentence is gone.
-        let no_sentence = "export const PROTECTED_CONSENT_VERSION = 2;\n";
-        assert!(!consent_problems(true, 2, no_sentence).is_empty());
+        let no_sentence = "export const PROTECTED_CONSENT_VERSION = 3;\n";
+        assert!(!consent_problems(true, 3, no_sentence).is_empty());
         // The gate is closed: the sentence is not yet required.
-        assert!(consent_problems(false, 2, no_sentence).is_empty());
+        assert!(consent_problems(false, 3, no_sentence).is_empty());
         // Only the TS version changed.
-        let drifted = good.replace("= 2;", "= 3;");
-        assert_eq!(consent_problems(true, 2, &drifted).len(), 1);
-        assert!(!consent_problems(true, 3, good).is_empty());
-        assert!(consent_problems(true, 2, "").len() >= 2);
+        let drifted = good.replace("= 3;", "= 4;");
+        assert_eq!(consent_problems(true, 3, &drifted).len(), 1);
+        assert!(!consent_problems(true, 4, good).is_empty());
+        assert!(consent_problems(true, 3, "").len() >= 2);
     }
 
     /// **"Cannot confirm" must never be added to "running" (#1218).**

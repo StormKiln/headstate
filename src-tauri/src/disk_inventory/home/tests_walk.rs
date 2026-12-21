@@ -612,6 +612,24 @@ fn macos_media_library_packages_are_never_opened_with_or_without_the_opt_in() {
 }
 
 #[test]
+fn macos_library_photos_is_never_opened_with_or_without_the_opt_in() {
+    let fs = FakeFs::new()
+        .file("Library/Photos/Libraries/x", 900)
+        .file("Library/Other/y", 50);
+    for opt_in in [false, true] {
+        let mut c = config(Os::Macos);
+        c.opt_in = opt_in;
+        let (_, f) = run(&fs, c);
+        assert_eq!(notes(&f, "protected").len(), 1, "opt_in {opt_in}");
+        assert_eq!(f.measured, "50", "opt_in {opt_in}");
+        assert!(f.measured_complete, "opt_in {opt_in}");
+    }
+    assert_eq!(fs.list_count("Library/Photos"), 0);
+    let (_, linux) = run(&fs, config(Os::Linux));
+    assert_eq!(linux.measured, "950", "an ordinary folder off macOS");
+}
+
+#[test]
 fn a_package_named_like_a_photos_library_is_an_ordinary_folder_off_macos() {
     let fs = FakeFs::new().file("Pictures/Photos Library.photoslibrary/a", 900);
     let (_, f) = run(&fs, config(Os::Linux));

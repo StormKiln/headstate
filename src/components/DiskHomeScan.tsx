@@ -139,7 +139,7 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
         </p>
       )}
       {running && optIn && consented && h.stalled && (
-        <p data-testid="disk-scan-waiting" className={`text-xs ${MUTED}`}>
+        <p role="status" data-testid="disk-scan-waiting" className={`text-xs ${MUTED}`}>
           No progress for a few seconds. If macOS is asking for permission, the scan continues when you answer.
         </p>
       )}
