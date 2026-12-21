@@ -110,6 +110,8 @@ export interface HomePathRow {
     items: number;
     modified: number | null;
     shares_hard_links: boolean;
+    /** Only the bytes no other row holds: a folder inside this one is a row of its own. */
+    rest_of_folder: boolean;
 }
 export interface HomeCategory {
     id: string;
@@ -158,6 +160,8 @@ export interface HomeScan {
         unresolved_protected: string[];
         protected_opted_in: boolean;
         overlap: boolean;
+        home_canonical: string;
+        pruned_canonical: string[];
     };
     started_at: number;
     finished_at: number;
@@ -172,7 +176,10 @@ export interface HomeScan {
     large_files: HomeRanked;
     below_threshold: string;
     managed: HomeManagedRow[];
+    /** Capped at 1,000; the two counts are not. `null` in a result saved before they were kept. */
     not_measured: HomeNotMeasured[];
+    not_measured_total: number | null;
+    not_measured_incomplete: number | null;
     links_skipped: number;
     thresholds: { large_file: string; other_folder: string; large_files_top: number; other_folders_top: number };
     save_error: string | null;

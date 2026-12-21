@@ -1,9 +1,11 @@
 //! Read-time reconciliation of a home scan with an inventory observation. It
 //! shows a combined "unexplained" figure only when it cannot be confidently
 //! wrong: every doubt suppresses it.
-use super::model::{HomeScan, ManagedRow, Reconciliation};
-use super::rules::{component_key, Os};
-use crate::disk_inventory::model::Observation;
+use super::model::{HomeConfiguration, HomeScan, ManagedRow, Reconciliation};
+use super::rules::{component_key, Os, Roots};
+use super::walk::Kind;
+use crate::disk_inventory::model::{Location, Observation};
+use std::{collections::BTreeMap, path::Path};
 
 /// Two scans further apart than this are never combined (an outer bound).
 pub const RECONCILE_WINDOW: i64 = 24 * 3600;
@@ -74,6 +76,12 @@ pub fn reconcile(scan: &HomeScan, history: &[Observation]) -> Reconciliation {
             "The home scan did not finish, so totals are not combined.",
         );
     }
+    if counted_twice(scan, obs) {
+        return suppressed(
+            out,
+            "The disk usage inventory also measures folders that this scan counted; scan again to combine totals.",
+        );
+    }
     let (Some(used), Some(start), Some(inventory_used)) = (
         parse(scan.volume.used.as_deref()),
         parse(scan.used_at_start.as_deref()),
@@ -119,30 +127,75 @@ pub fn reconcile(scan: &HomeScan, history: &[Observation]) -> Reconciliation {
     out
 }
 
+/// The pruned folders, in the canonical form when the scan saved it.
+fn pruned_roots(os: Os, configuration: &HomeConfiguration) -> Roots {
+    Roots::new(configuration.pruned.iter().enumerate().map(|(i, shown)| {
+        let path = configuration.pruned_canonical.get(i).unwrap_or(shown);
+        component_key(os, Path::new(path))
+    }))
+}
+
+/// Whether the inventory measured a folder that the home walk measured too: a
+/// linked worktree or a Cargo target outside the configured folders. Their
+/// bytes are in both totals, so the totals must not be combined.
+fn counted_twice(scan: &HomeScan, observation: &Observation) -> bool {
+    let Some(os) = Os::from_name(&scan.platform) else {
+        return true;
+    };
+    let key = |path: &str| component_key(os, Path::new(path));
+    let configuration = &scan.configuration;
+    let home = key(if configuration.home_canonical.is_empty() {
+        &scan.home
+    } else {
+        &configuration.home_canonical
+    });
+    let pruned = pruned_roots(os, configuration);
+    // What the walk was not allowed to open, it did not count.
+    let skipped = Roots::new(
+        scan.findings
+            .not_measured
+            .iter()
+            .filter(|n| {
+                [Kind::Protected, Kind::OutOfScope]
+                    .iter()
+                    .any(|k| n.kind == k.as_str())
+            })
+            .map(|n| &n.path)
+            .chain(&configuration.unresolved_protected)
+            .map(|path| key(path)),
+    );
+    observation
+        .locations
+        .iter()
+        .filter(|l| l.allocated.as_deref() != Some("0"))
+        .map(|l| key(&l.path))
+        .any(|l| {
+            l.starts_with(&home) && pruned.holding(&l).is_none() && skipped.holding(&l).is_none()
+        })
+}
+
 /// The areas the home walk pruned because the inventory measures them, sized
-/// from the inventory's locations under each pruned path. The inventory saves
-/// canonical paths and the roots are as the user gave them, so both sides are
-/// compared by key.
+/// from the inventory's locations inside each. The inventory saves canonical
+/// paths, so both sides are compared by the key of that form. A pruned folder
+/// inside another one has no row: its bytes are in the outer one's.
 pub fn inventory_managed(
     os: Os,
-    pruned: &[String],
+    configuration: &HomeConfiguration,
     observation: Option<&Observation>,
 ) -> Vec<ManagedRow> {
-    let key = |path: &str| component_key(os, std::path::Path::new(path));
-    let locations: Vec<_> = observation
-        .iter()
-        .flat_map(|o| &o.locations)
-        .map(|l| (key(&l.path), l))
-        .collect();
-    pruned
-        .iter()
-        .map(|root| {
-            let root_key = key(root);
-            let under: Vec<_> = locations
-                .iter()
-                .filter(|(path, _)| path.starts_with(&root_key))
-                .map(|(_, l)| l)
-                .collect();
+    let roots = pruned_roots(os, configuration);
+    let mut inside: BTreeMap<usize, Vec<&Location>> =
+        roots.positions().map(|at| (at, vec![])).collect();
+    for location in observation.iter().flat_map(|o| &o.locations) {
+        let holder = roots.holding(&component_key(os, Path::new(&location.path)));
+        if let Some(under) = holder.and_then(|at| inside.get_mut(&at)) {
+            under.push(location);
+        }
+    }
+    inside
+        .into_iter()
+        .map(|(at, under)| {
+            let root = &configuration.pruned[at];
             let sizes: Vec<Option<u64>> = under
                 .iter()
                 .map(|l| parse(l.allocated.as_deref()))

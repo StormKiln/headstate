@@ -38,6 +38,8 @@ pub(super) fn findings(measured: u64, complete: bool) -> Findings {
         below_threshold: measured.to_string(),
         managed: vec![],
         not_measured: vec![],
+        not_measured_total: Some(0),
+        not_measured_incomplete: Some(0),
         links_skipped: 0,
         thresholds: Thresholds {
             large_file: "1".into(),
@@ -62,6 +64,8 @@ pub(super) fn sample_scan(id: &str) -> HomeScan {
             unresolved_protected: vec![],
             protected_opted_in: false,
             overlap: false,
+            home_canonical: String::new(),
+            pruned_canonical: vec![],
         },
         started_at: 1000,
         finished_at: 1010,

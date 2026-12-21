@@ -152,10 +152,10 @@ fn a_symlink_root_resolves_to_its_targets_identity() {
         id,
         crate::disk_inventory::platform::followed_identity(&real).unwrap()
     );
-    let md = std::fs::symlink_metadata(&real).unwrap();
-    let facts = crate::disk_inventory::platform::file_facts(&real, &md).unwrap();
+    use super::walk::{Fs, RealFs};
     assert_eq!(
-        id, facts.identity,
+        id,
+        RealFs.lstat(&real).unwrap().identity,
         "must match the walker's directory identity"
     );
 }

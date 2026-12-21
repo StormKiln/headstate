@@ -11,6 +11,22 @@ pub enum Os {
     Windows,
 }
 
+impl Os {
+    /// The name a saved scan carries, and back.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Os::Macos => "macos",
+            Os::Linux => "linux",
+            Os::Windows => "windows",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Os::Macos, Os::Linux, Os::Windows]
+            .into_iter()
+            .find(|os| os.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Safety {
@@ -192,6 +208,34 @@ fn windows_key(text: &str) -> Vec<String> {
         .chain(rest.split('\\').filter(|c| !c.is_empty() && *c != "."))
         .map(str::to_string)
         .collect()
+}
+
+/// A set of folders by [`component_key`], keeping only the topmost: a folder
+/// inside another one is already covered by it.
+#[derive(Default)]
+pub struct Roots(BTreeMap<Vec<String>, usize>);
+impl Roots {
+    /// Each folder is known by its position in `keys`.
+    pub fn new(keys: impl IntoIterator<Item = Vec<String>>) -> Self {
+        let mut all: Vec<_> = keys.into_iter().zip(0..).collect();
+        // A folder sorts directly before everything inside it.
+        all.sort();
+        let mut roots = Self::default();
+        for (key, at) in all {
+            if roots.holding(&key).is_none() {
+                roots.0.insert(key, at);
+            }
+        }
+        roots
+    }
+    /// The root that is, or holds, `key`.
+    pub fn holding(&self, key: &[String]) -> Option<usize> {
+        let (root, at) = self.0.range(..=key.to_vec()).next_back()?;
+        key.starts_with(root).then_some(*at)
+    }
+    pub fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.values().copied()
+    }
 }
 
 impl Rules {
@@ -501,7 +545,7 @@ fn cat(id: &'static str, name: &'static str, guidance: Guidance) -> CategoryDef 
 }
 
 fn categories(os: Os) -> Vec<CategoryDef> {
-    let mut caches = vec![
+    let caches = vec![
         cmd(
             "npm cache clean --force",
             "npm's package cache",
@@ -545,14 +589,13 @@ fn categories(os: Os) -> Vec<CategoryDef> {
             "https://classic.yarnpkg.com/en/docs/cli/cache",
         ),
     ];
-    if os != Os::Windows {
-        caches.push(cmd(
-            "brew cleanup",
-            "Old versions and the download cache",
-            "Homebrew downloads bottles again on demand",
-            "https://docs.brew.sh/Manpage#cleanup-options-formulacask-",
-        ));
-    }
+    // Prose, not a command: old versions and uninstalled formulae do not come
+    // back on demand. Source: https://docs.brew.sh/Manpage (cleanup, autoremove).
+    let cache_text = if os == Os::Windows {
+        "Each tool's own command clears its cache."
+    } else {
+        "Each tool's own command clears its cache. For Homebrew, `brew cleanup` removes old versions of installed formulae, outdated downloads and downloads more than 120 days old. By default it also uninstalls formulae that were installed only as dependencies and that nothing needs now; `brew autoremove --dry-run` lists those first."
+    };
     let mut flatpak = plain("Flatpak apps and their data live here. Remove apps you no longer use with your software center.");
     flatpak.commands.push(cmd(
         "flatpak uninstall --unused",
@@ -566,7 +609,7 @@ fn categories(os: Os) -> Vec<CategoryDef> {
         Os::Linux => "Empty Trash from your file manager.",
     };
     vec![
-        cat("developer-caches", "Developer caches", Guidance { text: "Each tool's own command clears its cache.".into(), commands: caches, link_view: None }),
+        cat("developer-caches", "Developer caches", Guidance { text: cache_text.into(), commands: caches, link_view: None }),
         CategoryDef {
             id: "pnpm-store",
             name: "Shared package store",

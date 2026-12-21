@@ -26,6 +26,9 @@ export function hasRows(scan: HomeScan | null): boolean {
 /// and a failed read is `readError` -- two states that must not render alike,
 /// and neither is "no scan yet".
 const STALL_MS = 5000;
+const POLL_MS = 1000;
+/// After a failed read. The run goes on without us, so the reading must too.
+const RETRY_MS = 5000;
 
 export function useDiskHomeScan() {
   const [capabilities, setCapabilities] = useState<HomeCapabilities | null>(null);
@@ -110,12 +113,14 @@ export function useDiskHomeScan() {
         // The result is heavier than the status: refresh it every few
         // seconds, and once more when the run ends.
         if (!next.running || tick % 5 === 0) await reloadResult();
-        if (alive && next.running) timer = setTimeout(() => void poll(), 1000);
+        if (alive && next.running) timer = setTimeout(() => void poll(), POLL_MS);
       } catch (error) {
-        if (alive) setStatusError(message(error));
+        if (!alive) return;
+        setStatusError(message(error));
+        timer = setTimeout(() => void poll(), RETRY_MS);
       }
     }
-    timer = setTimeout(() => void poll(), 1000);
+    timer = setTimeout(() => void poll(), POLL_MS);
     return () => {
       alive = false;
       setStalled(false);

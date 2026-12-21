@@ -4,9 +4,11 @@ use super::{
     identity::{protected_chain, Chain, IoPolicyGuard, LinkFs, RealLinks},
     model::*,
     reconcile::{inventory_managed, reconcile},
-    rules::{component_key, rules, Os, Rule, Rules, Safety, PROTECTED_FOLDERS},
+    rules::{component_key, rules, Os, Roots, Rule, Rules, Safety, PROTECTED_FOLDERS},
     store::{Owner, SqliteStore, Store},
-    walk::{Fs, HomeWalk, Limits, Outcome, RealFs, StatKind, WalkConfig},
+    walk::{
+        notes_cut_marker, Fs, HomeWalk, Limits, Outcome, RealFs, StatKind, WalkConfig, MAX_NOTES,
+    },
 };
 use crate::disk_inventory::{
     commands::inventory_configuration,
@@ -165,6 +167,15 @@ struct Job {
     elapsed: Duration,
     extra_notes: Vec<NotMeasured>,
 }
+/// What the inventory measures, so the home walk must not.
+#[derive(Default)]
+struct Scope {
+    prune: HashSet<String>,
+    shown: Vec<String>,
+    canonical: Vec<String>,
+    unresolved: Vec<String>,
+    overlap: bool,
+}
 struct Run {
     status: HomeStatus,
     stop: Arc<AtomicBool>,
@@ -193,9 +204,7 @@ fn counter() -> u64 {
 }
 fn platform_name(os: Option<Os>) -> String {
     match os {
-        Some(Os::Macos) => "macos".into(),
-        Some(Os::Linux) => "linux".into(),
-        Some(Os::Windows) => "windows".into(),
+        Some(os) => os.name().into(),
         None => std::env::consts::OS.into(),
     }
 }
@@ -243,6 +252,23 @@ fn merge_ranked(mut a: Ranked, b: Ranked, cap: usize) -> Ranked {
     a.rest = rest.to_string();
     a
 }
+/// Keeps the list bounded, and says so where it was cut.
+fn cap_notes(notes: &mut Vec<NotMeasured>) {
+    if notes.len() > MAX_NOTES {
+        notes.truncate(MAX_NOTES - 1);
+        notes.push(notes_cut_marker());
+    }
+}
+fn newest_matching<'a>(
+    observations: &'a [Observation],
+    volume: &str,
+    configuration: &str,
+) -> Option<&'a Observation> {
+    observations
+        .iter()
+        .filter(|o| o.volume.id == volume && o.configuration == configuration)
+        .max_by_key(|o| o.finished_at)
+}
 /// Folds a second root's findings (the Recycle Bin) into the home findings,
 /// keeping every byte in exactly one term.
 fn merge_findings(mut a: Findings, b: Findings) -> Findings {
@@ -264,7 +290,10 @@ fn merge_findings(mut a: Findings, b: Findings) -> Findings {
     a.below_threshold = (num(&a.below_threshold) + num(&b.below_threshold)).to_string();
     a.managed.extend(b.managed);
     a.not_measured.extend(b.not_measured);
-    a.not_measured.truncate(1000);
+    cap_notes(&mut a.not_measured);
+    let add = |x: Option<u64>, y: Option<u64>| Some(x? + y?);
+    a.not_measured_total = add(a.not_measured_total, b.not_measured_total);
+    a.not_measured_incomplete = add(a.not_measured_incomplete, b.not_measured_incomplete);
     a.links_skipped += b.links_skipped;
     a
 }
@@ -576,23 +605,26 @@ impl HomeController {
             &(self.deps.volumes)(&Arc::new(AtomicBool::new(false))),
             home_device.as_deref(),
         );
-        let (mut prune, mut pruned_roots, mut unresolved) = (HashSet::new(), vec![], vec![]);
+        let mut scope = Scope::default();
         let home_key = component_key(os, &canonical_home);
-        let mut overlap = false;
+        let rails = |path: &Path| {
+            protected_chain(path, &home, &canonical_home, os, opt_in, &*self.deps.links)
+        };
         for root in discovery::scope_paths(&roots, &inventory) {
-            match protected_chain(&root, &home, &canonical_home, os, opt_in, &*self.deps.links) {
-                Chain::Protected => unresolved.push(root.display().to_string()),
-                Chain::TooManyLinks | Chain::Error(_) => {}
-                Chain::Clear(path) => {
-                    let Ok(id) = (self.deps.identity)(&path) else {
-                        continue;
-                    };
-                    overlap |= home_key.starts_with(&component_key(os, &path));
-                    prune.insert(id);
-                    pruned_roots.push(path.display().to_string());
-                }
-            }
+            self.prune_root(&mut scope, os, &home_key, &root, rails(&root));
         }
+        // The inventory also follows linked worktrees and Cargo targets out of
+        // the configured folders. Without this they would be counted by both.
+        for path in self.measured_elsewhere(os, &scope, &volume.id, &configuration) {
+            self.prune_root(&mut scope, os, &home_key, &path, rails(&path));
+        }
+        let Scope {
+            prune,
+            shown: pruned_roots,
+            canonical: pruned_canonical,
+            unresolved,
+            mut overlap,
+        } = scope;
         if (self.deps.identity)(&home).is_ok_and(|id| prune.contains(&id)) {
             overlap = true;
         }
@@ -654,6 +686,8 @@ impl HomeController {
                 unresolved_protected: unresolved,
                 protected_opted_in: opt_in,
                 overlap,
+                home_canonical: canonical_home.display().to_string(),
+                pruned_canonical,
             },
             used_at_start: volume.used.clone(),
             volume,
@@ -661,6 +695,57 @@ impl HomeController {
             elapsed: Duration::ZERO,
             extra_notes,
         })
+    }
+
+    fn prune_root(&self, scope: &mut Scope, os: Os, home: &[String], root: &Path, chain: Chain) {
+        let path = match chain {
+            Chain::Protected => return scope.unresolved.push(root.display().to_string()),
+            Chain::TooManyLinks | Chain::Error(_) => return,
+            Chain::Clear(path) => path,
+        };
+        let Ok(id) = (self.deps.identity)(&path) else {
+            return;
+        };
+        let canonical = (self.deps.canonicalize)(&path).unwrap_or_else(|_| path.clone());
+        scope.overlap |= [&path, &canonical]
+            .iter()
+            .any(|p| home.starts_with(&component_key(os, p)));
+        // The same folder by another name is one folder.
+        if scope.prune.insert(id) {
+            scope.shown.push(path.display().to_string());
+            scope.canonical.push(canonical.display().to_string());
+        }
+    }
+
+    /// The topmost folders the latest inventory measured in full outside the
+    /// folders already pruned. One it could not measure is left to the walk, so
+    /// its size is not lost to both.
+    fn measured_elsewhere(
+        &self,
+        os: Os,
+        scope: &Scope,
+        volume: &str,
+        configuration: &str,
+    ) -> Vec<PathBuf> {
+        // Best effort: when this cannot be read, reading the result refuses to
+        // combine totals that share a folder.
+        let observations = self.store.observations().unwrap_or_default();
+        let Some(latest) = newest_matching(&observations, volume, configuration) else {
+            return vec![];
+        };
+        let key = |path: &str| component_key(os, Path::new(path));
+        let pruned = Roots::new(scope.canonical.iter().map(|path| key(path)));
+        let outside: Vec<&str> = latest
+            .locations
+            .iter()
+            .filter(|l| l.complete && l.allocated.is_some())
+            .map(|l| l.path.as_str())
+            .filter(|path| pruned.holding(&key(path)).is_none())
+            .collect();
+        Roots::new(outside.iter().map(|path| key(path)))
+            .positions()
+            .map(|at| PathBuf::from(outside[at]))
+            .collect()
     }
 
     fn run_batch(
@@ -727,6 +812,13 @@ impl HomeController {
             findings
                 .not_measured
                 .extend(job.extra_notes.iter().cloned());
+            cap_notes(&mut findings.not_measured);
+            let extra = job.extra_notes.len() as u64;
+            let affecting = job.extra_notes.iter().filter(|n| n.affects_completeness);
+            let affecting = affecting.count() as u64;
+            findings.not_measured_total = findings.not_measured_total.map(|n| n + extra);
+            findings.not_measured_incomplete =
+                findings.not_measured_incomplete.map(|n| n + affecting);
         }
         HomeScan {
             schema_version: HOME_SCAN_SCHEMA,
@@ -909,14 +1001,12 @@ impl HomeController {
         let last_complete_at =
             last_complete_at.filter(|_| scan.as_ref().is_some_and(|s| s.status != "complete"));
         let observations = self.store.observations()?;
-        let matching: Option<&Observation> = scan.as_ref().and_then(|s| {
-            observations
-                .iter()
-                .filter(|o| {
-                    o.volume.id == s.volume.id
-                        && o.configuration == s.configuration.inventory_configuration
-                })
-                .max_by_key(|o| o.finished_at)
+        let matching = scan.as_ref().and_then(|s| {
+            newest_matching(
+                &observations,
+                &s.volume.id,
+                &s.configuration.inventory_configuration,
+            )
         });
         let interrupted = slots.interrupted.map(|mut s| {
             s.status = "interrupted".into();
@@ -931,7 +1021,7 @@ impl HomeController {
             managed_inventory: scan
                 .as_ref()
                 .zip(self.deps.os)
-                .map(|(s, os)| inventory_managed(os, &s.configuration.pruned, matching))
+                .map(|(s, os)| inventory_managed(os, &s.configuration, matching))
                 .unwrap_or_default(),
             last_complete_at,
             // An unverified id means `diskutil` did not answer, which says

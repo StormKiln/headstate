@@ -31,6 +31,10 @@ pub struct PathRow {
     pub items: u64,
     pub modified: Option<i64>,
     pub shares_hard_links: bool,
+    /// The bytes of this folder that no other row holds: a folder inside it is
+    /// a row of its own. False for a whole folder or a file.
+    #[serde(default)]
+    pub rest_of_folder: bool,
 }
 
 impl PathRow {
@@ -104,7 +108,14 @@ pub struct Findings {
     pub large_files: Ranked,
     pub below_threshold: String,
     pub managed: Vec<ManagedRow>,
+    /// Capped; the two counts below are not.
     pub not_measured: Vec<NotMeasured>,
+    /// How many there were, and how many of them affect completeness. `None`
+    /// in a result saved before they were counted.
+    #[serde(default)]
+    pub not_measured_total: Option<u64>,
+    #[serde(default)]
+    pub not_measured_incomplete: Option<u64>,
     pub links_skipped: u64,
     pub thresholds: Thresholds,
 }
@@ -176,6 +187,12 @@ pub struct HomeConfiguration {
     /// The home folder is, or sits inside, a root the inventory measures.
     #[serde(default)]
     pub overlap: bool,
+    /// The home folder and each entry of `pruned`, in the canonical form the
+    /// inventory saves. Empty in a result saved before they were kept.
+    #[serde(default)]
+    pub home_canonical: String,
+    #[serde(default)]
+    pub pruned_canonical: Vec<String>,
 }
 
 /// Persisted as is; it holds no read-time field.

@@ -507,7 +507,14 @@ async fn a_plain_root_above_a_verbatim_canonical_home_overlaps_on_windows() {
     ] {
         let fs = FakeFs::new().file("a", 5);
         let env = make(Os::Windows, true, fs, |d, _| {
-            d.canonicalize = Arc::new(|_| Ok(std::path::PathBuf::from(r"\\?\C:\Users\Sam")));
+            d.canonicalize = Arc::new(|path| {
+                let home = path == std::path::Path::new("/h");
+                Ok(if home {
+                    std::path::PathBuf::from(r"\\?\C:\Users\Sam")
+                } else {
+                    path.to_path_buf()
+                })
+            });
         });
         env.ctl
             .clone()
@@ -1252,4 +1259,139 @@ async fn a_complete_scan_has_no_earlier_complete_date() {
     let env = make(Os::Linux, true, FakeFs::new().file("a", 5), |_, _| {});
     run(&env).await;
     assert_eq!(read(&env).last_complete_at, None);
+}
+
+/// A finished inventory of the root `repos` whose linked worktree `wt/feature`
+/// lies outside it.
+fn inventory_with_a_worktree_outside(scan: &HomeScan, id: &str, at: i64) -> serde_json::Value {
+    let location = |rel: &str, bytes: &str| {
+        serde_json::json!({"id":rel,"identity_stable":true,"path":p(rel).display().to_string(),
+            "aliases":[],"owners":[],"category":"Repository files","evidence":[],"logical":bytes,"allocated":bytes,
+            "reclaimable":null,"complete":true,"active":false,"review_only":false})
+    };
+    serde_json::json!({
+        "id":id,"volume":scan.volume,"method":"m",
+        "configuration":scan.configuration.inventory_configuration,
+        "started_at":1,"finished_at":at,"status":"complete","visited":1,
+        "locations":[location("repos/a", "900"), location("wt/feature", "5000"), location("wt/feature/target", "70")],
+        "categories":[],"coverage":[],"measured":"5970","remainder":null,"accounting_note":null,
+        "approximate":false,"comparison":{"baseline_at":null,"reason":null,"changes":[]},"history_error":null,
+        "allocation_complete":true
+    })
+}
+
+#[tokio::test]
+async fn a_linked_worktree_outside_the_roots_is_not_counted_by_both_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    crate::store::open_db(&db).unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore { db: db.clone() });
+    let fs = FakeFs::new()
+        .file("repos/a/x", 900)
+        .file("wt/feature/src", 5000)
+        .file("wt/feature/target/o", 70)
+        .file("keep/b", 10);
+    let env = make_with(Os::Linux, true, fs, store, dir, |_, _| {});
+    let scan_once = || async {
+        env.ctl
+            .clone()
+            .start(
+                vec![p("repos").display().to_string()],
+                Settings::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        finished(&env).await;
+        read(&env)
+    };
+    let first = scan_once().await.scan.unwrap();
+    assert_eq!(
+        first.findings.measured, "5080",
+        "nothing says otherwise yet"
+    );
+    let saved = inventory_with_a_worktree_outside(&first, "obs-1", first.finished_at);
+    crate::store::disk_observations::save(
+        &mut crate::store::open_db(&db).unwrap(),
+        &serde_json::from_value(saved).unwrap(),
+    )
+    .unwrap();
+
+    let before = read(&env).reconciliation.unwrap();
+    assert!(before.unexplained.is_none(), "{before:?}");
+    assert!(before.note.contains("scan again"), "{}", before.note);
+
+    let again = scan_once().await;
+    let scan = again.scan.unwrap();
+    assert_eq!(scan.findings.measured, "10");
+    assert!(scan.findings.large_files.rows.is_empty(), "not a new win");
+    let handled: Vec<_> = again
+        .managed_inventory
+        .iter()
+        .map(|r| (r.label.clone(), r.allocated.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        handled,
+        [
+            (p("repos").display().to_string(), "900".to_string()),
+            (p("wt/feature").display().to_string(), "5070".to_string())
+        ]
+    );
+    let after = again.reconciliation.unwrap();
+    assert!(!after.note.contains("scan again"), "{}", after.note);
+}
+
+#[tokio::test]
+async fn one_folder_named_twice_is_one_handled_row_matched_by_its_real_path() {
+    let fs = FakeFs::new().file("real/a", 900).file("keep/b", 10);
+    let env = make(Os::Linux, true, fs, |d, _| {
+        let real = |path: &std::path::Path| {
+            if path == p("link") {
+                p("real")
+            } else {
+                path.to_path_buf()
+            }
+        };
+        d.identity = Arc::new(move |path| Ok(real(path).display().to_string()));
+        d.canonicalize = Arc::new(move |path| Ok(real(path)));
+    });
+    let roots = ["link", "real"].map(|r| p(r).display().to_string());
+    env.ctl
+        .clone()
+        .start(roots.to_vec(), Settings::default(), false)
+        .await
+        .unwrap();
+    finished(&env).await;
+    let scan = read(&env).scan.unwrap();
+    assert_eq!(scan.findings.measured, "10");
+    assert_eq!(scan.configuration.pruned, [roots[0].clone()]);
+    assert_eq!(scan.configuration.pruned_canonical, [roots[1].clone()]);
+    assert_eq!(
+        scan.configuration.home_canonical,
+        std::path::Path::new("/h").display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn the_recycle_bins_unmeasured_folders_are_counted_and_the_cut_is_marked() {
+    let mut fs = FakeFs::new().with_tree("/bin", &[("old", 40)]);
+    for i in 0..1200 {
+        let rel = format!("locked{i}");
+        fs = fs
+            .dir(&rel)
+            .list_fails(&rel, std::io::ErrorKind::PermissionDenied);
+    }
+    let env = make(
+        Os::Windows,
+        true,
+        fs.lstat_fails_abs("/bin/old", std::io::ErrorKind::PermissionDenied),
+        |d, _| d.recycle_bin = Some("/bin".into()),
+    );
+    run(&env).await;
+    let f = read(&env).scan.unwrap().findings;
+    assert_eq!(f.not_measured_total, Some(1201));
+    assert_eq!(f.not_measured_incomplete, Some(1201));
+    assert_eq!(f.not_measured.len(), 1000);
+    let last = f.not_measured.last().unwrap();
+    assert!(last.path.is_empty() && last.reason.contains("not listed"));
 }

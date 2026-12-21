@@ -1,4 +1,6 @@
-/** Byte formatting shared by the disk panel and the home scan results. */
+/** Formatting shared by the disk panel and the home scan results. */
+import type { HomeScan } from "../types/disk";
+
 export type DiskUnit = "GiB" | "GB";
 
 export function size(value: string | null, unit: DiskUnit): string {
@@ -17,6 +19,17 @@ export function percent(part: string | null, total: string | null) {
 }
 export function time(stamp: number) {
     return new Date(stamp * 1000).toLocaleString();
+}
+/// How many folders a scan did not measure. The list is capped, so its length
+/// is only a floor when it was cut and no count was saved with it.
+export function unmeasured(scan: HomeScan): { listed: number; total: number; incomplete: number; atLeast: boolean } {
+    const listed = scan.not_measured.filter((n) => n.path !== "" || n.kind !== "limit");
+    return {
+        listed: listed.length,
+        total: scan.not_measured_total ?? listed.length,
+        incomplete: scan.not_measured_incomplete ?? listed.filter((n) => n.affects_completeness).length,
+        atLeast: scan.not_measured_total === null && listed.length < scan.not_measured.length,
+    };
 }
 /// "1.0 GiB" reads "1 GiB" in a threshold.
 export const threshold = (value: string, unit: DiskUnit) => size(value, unit).replace(".0 ", " ");

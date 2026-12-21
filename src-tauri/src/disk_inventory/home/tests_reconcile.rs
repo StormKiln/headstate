@@ -193,6 +193,12 @@ fn exclusions_are_flagged_and_the_standing_limits_are_stated() {
     );
 }
 
+fn pruned(roots: &[&str]) -> HomeConfiguration {
+    HomeConfiguration {
+        pruned: roots.iter().map(|r| r.to_string()).collect(),
+        ..sample_scan("s").configuration
+    }
+}
 fn location(
     id: &str,
     path: &str,
@@ -225,7 +231,7 @@ fn inventory_managed_rows_sum_locations_under_a_pruned_root() {
         location("b", "/h/repos/b/target", "50", true),
         location("c", "/h/elsewhere", "9", true),
     ];
-    let rows = inventory_managed(Os::Linux, &["/h/repos".to_string()], Some(&o));
+    let rows = inventory_managed(Os::Linux, &pruned(&["/h/repos"]), Some(&o));
     assert_eq!(rows.len(), 1);
     assert_eq!(
         (
@@ -236,9 +242,9 @@ fn inventory_managed_rows_sum_locations_under_a_pruned_root() {
         ("inventory", Some("150"), true)
     );
     o.locations[1].complete = false;
-    assert!(!inventory_managed(Os::Linux, &["/h/repos".to_string()], Some(&o))[0].complete);
+    assert!(!inventory_managed(Os::Linux, &pruned(&["/h/repos"]), Some(&o))[0].complete);
     assert_eq!(
-        inventory_managed(Os::Linux, &["/h/repos".to_string()], None)[0].allocated,
+        inventory_managed(Os::Linux, &pruned(&["/h/repos"]), None)[0].allocated,
         None
     );
 }
@@ -252,9 +258,87 @@ fn a_plain_pruned_root_holds_the_verbatim_locations_the_inventory_saved_on_windo
         location("c", r"\\?\D:\Users\Sam\repos\target", "9", true),
     ];
     for root in [r"C:\Users\Sam\repos", r"\\?\C:\Users\Sam\repos"] {
-        let rows = inventory_managed(Os::Windows, &[root.to_string()], Some(&o));
+        let rows = inventory_managed(Os::Windows, &pruned(&[root]), Some(&o));
         assert_eq!(rows[0].allocated.as_deref(), Some("100"), "{root}");
         assert!(rows[0].complete && rows[0].reason.is_none(), "{root}");
         assert_eq!(rows[0].label, root, "shown as the user gave it");
     }
+}
+
+#[test]
+fn nested_pruned_roots_count_each_location_once() {
+    let mut o = obs(Some(100 * GIB), 1, 10_000, "cfg");
+    o.locations = vec![
+        location("a", "/h/code/a/target", "100", true),
+        location("b", "/h/code/b", "7", true),
+        location("c", "/h/code-old/x", "900", true),
+    ];
+    for roots in [["/h/code", "/h/code/a"], ["/h/code/a", "/h/code"]] {
+        let rows = inventory_managed(Os::Linux, &pruned(&roots), Some(&o));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "/h/code");
+        assert_eq!(rows[0].allocated.as_deref(), Some("107"));
+    }
+}
+
+#[test]
+fn a_linked_root_is_matched_by_its_canonical_path_and_shown_as_given() {
+    let mut o = obs(Some(100 * GIB), 1, 10_000, "cfg");
+    o.locations = vec![location("a", "/data/code/a", "100", true)];
+    let mut c = pruned(&["/h/code"]);
+    c.pruned_canonical = vec!["/data/code".into()];
+    let rows = inventory_managed(Os::Linux, &c, Some(&o));
+    assert_eq!(
+        (rows[0].label.as_str(), rows[0].allocated.as_deref()),
+        ("/h/code", Some("100"))
+    );
+    assert!(rows[0].reason.is_none());
+}
+
+#[test]
+fn a_folder_both_scans_measured_never_combines() {
+    let combined = |path: &str, bytes: &str, change: &dyn Fn(&mut HomeScan)| {
+        let mut s = scan(100 * GIB, 100 * GIB, 30 * GIB);
+        s.configuration.pruned = vec!["/h/code".into()];
+        change(&mut s);
+        let mut o = obs(Some(100 * GIB), 20 * GIB, 10_000, "cfg");
+        o.locations = vec![
+            location("in", "/h/code/repo", "10", true),
+            location("x", path, bytes, true),
+        ];
+        let r = reconcile(&s, &[o]);
+        if r.unexplained.is_none() {
+            assert!(r.note.contains("scan again"), "{}", r.note);
+        }
+        r.unexplained.is_some()
+    };
+    let same = |_: &mut HomeScan| {};
+    assert!(!combined("/h/wt/feature", "10", &same), "a linked worktree");
+    assert!(
+        combined("/h/wt/empty", "0", &same),
+        "nothing to count twice"
+    );
+    assert!(
+        combined("/elsewhere/wt", "10", &same),
+        "home never walked it"
+    );
+    assert!(combined("/h/code/b", "10", &same), "pruned");
+    assert!(combined("/h/wt/feature", "10", &|s| s
+        .configuration
+        .pruned
+        .push("/h/wt/feature".into())));
+    let protected = |s: &mut HomeScan| {
+        s.findings.not_measured.push(NotMeasured {
+            path: "/h/Documents".into(),
+            kind: "protected".into(),
+            reason: "r".into(),
+            affects_completeness: false,
+        });
+    };
+    assert!(
+        combined("/h/Documents/wt", "10", &protected),
+        "home did not open it, so it counted nothing there"
+    );
+    let linked_home = |s: &mut HomeScan| s.configuration.home_canonical = "/vol/h".into();
+    assert!(!combined("/vol/h/wt", "10", &linked_home));
 }

@@ -46,8 +46,8 @@ pub fn file_facts(_path: &Path, _metadata: &Metadata) -> Result<FileFacts, Strin
 }
 
 /// The identity of what `path` resolves to, following links (a junction or
-/// symlink root gives its target's identity). Matches the identity format of
-/// [`file_facts`], so it can be compared with the walker's directory identities.
+/// symlink root gives its target's identity). The same format as the walker's
+/// directory identities ([`walk_identity`]), so the two can be compared.
 pub fn followed_identity(path: &Path) -> std::io::Result<String> {
     #[cfg(windows)]
     {
@@ -56,7 +56,29 @@ pub fn followed_identity(path: &Path) -> std::io::Result<String> {
     #[cfg(not(windows))]
     {
         let metadata = std::fs::metadata(path)?;
-        file_facts_io(path, &metadata).map(|facts| facts.identity)
+        file_facts_io(path, &metadata).map(|facts| walk_identity(facts.identity, &metadata))
+    }
+}
+
+/// The identity a long walk compares. Linux filesystems hand a deleted
+/// folder's inode number to a new one, so the creation time is part of it
+/// there, as it already is on Windows. Left out on macOS, where APFS does not
+/// reuse the number and a tool that sets old dates also moves the creation time.
+pub fn walk_identity(identity: String, metadata: &Metadata) -> String {
+    let created = if cfg!(target_os = "linux") {
+        metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+    } else {
+        None
+    };
+    with_creation_time(identity, created)
+}
+fn with_creation_time(identity: String, created: Option<std::time::Duration>) -> String {
+    match created {
+        Some(at) => format!("{identity}:{}", at.as_nanos()),
+        None => identity,
     }
 }
 
@@ -471,6 +493,15 @@ mod volume_tests {
             method: String::new(),
             limitation: None,
         }
+    }
+
+    #[test]
+    fn a_reused_inode_with_another_creation_time_is_another_identity() {
+        let at = |n| Some(std::time::Duration::from_nanos(n));
+        let id = |created| with_creation_time("1:42".into(), created);
+        assert_ne!(id(at(5)), id(at(6)));
+        assert_eq!(id(at(5)), id(at(5)));
+        assert_eq!(id(None), "1:42", "no creation time is not a time of zero");
     }
 
     #[test]

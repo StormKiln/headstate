@@ -28,6 +28,7 @@ pub(super) struct FakeFs {
     children: BTreeMap<PathBuf, Vec<(OsString, Hint)>>,
     lstat_err: HashMap<PathBuf, io::ErrorKind>,
     list_err: HashMap<PathBuf, io::ErrorKind>,
+    cut_short: HashMap<PathBuf, (usize, io::ErrorKind)>,
     identity: HashMap<PathBuf, String>,
     volume: HashMap<PathBuf, String>,
     dataless: HashSet<PathBuf>,
@@ -122,6 +123,11 @@ impl FakeFs {
         self.list_err.insert(p(rel), kind);
         self
     }
+    /// The listing fails after `after` entries.
+    fn list_cut_short(mut self, rel: &str, after: usize, kind: io::ErrorKind) -> Self {
+        self.cut_short.insert(p(rel), (after, kind));
+        self
+    }
     pub(super) fn same_identity(mut self, rel: &str, id: &str) -> Self {
         self.identity.insert(p(rel), id.into());
         self
@@ -197,19 +203,24 @@ impl Fs for FakeFs {
             reparse: self.reparse.contains(path),
         })
     }
-    fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>> {
+    fn list_dir(&self, path: &Path) -> io::Result<Listing> {
         self.lists.lock().unwrap().push(path.to_path_buf());
         if let Some(kind) = self.list_err.get(path) {
             return Err(io::Error::from(*kind));
         }
-        Ok(self
-            .children
+        let entries = self.children.get(path).cloned().unwrap_or_default();
+        let cut = self
+            .cut_short
             .get(path)
-            .cloned()
-            .unwrap_or_default()
+            .map(|(after, kind)| (*after, Err(io::Error::from(*kind))));
+        let mut items: Vec<io::Result<Entry>> = entries
             .into_iter()
-            .map(|(name, hint)| Entry { name, hint })
-            .collect())
+            .map(|(name, hint)| Ok(Entry { name, hint }))
+            .collect();
+        if let Some((after, error)) = cut {
+            items.insert(after, error);
+        }
+        Ok(collect_listing(items.into_iter()))
     }
 }
 
@@ -1126,4 +1137,265 @@ fn a_partial_row_does_not_make_the_folder_around_it_partial() {
         .find(|r| r.path == shown("proj"))
         .expect("proj is an Other folders row");
     assert_eq!(proj.state, "complete");
+}
+
+fn any_node_modules(c: &mut WalkConfig) {
+    c.manifest = Box::new(|_, name| (name == "node_modules").then_some("Node dependencies"));
+}
+fn other_row<'a>(f: &'a Findings, rel: &str) -> Option<&'a PathRow> {
+    f.other_folders.rows.iter().find(|r| r.path == shown(rel))
+}
+
+#[test]
+fn a_build_folder_inside_an_owned_area_belongs_to_that_area() {
+    let layer = ".local/share/containers/storage/overlay/abc/diff/app/node_modules/x";
+    let fs = FakeFs::new()
+        .file(".local/share/containers/meta", 10)
+        .file(layer, 5000)
+        .file(".claude/worktrees/w/src", 7)
+        .file(".claude/worktrees/w/node_modules/x", 3000)
+        .file("Downloads/proj/node_modules/x", 400);
+    let mut c = config(Os::Linux);
+    any_node_modules(&mut c);
+    let (_, f) = run(&fs, c);
+    assert!(
+        f.categories.iter().all(|c| c.id != "build-output"),
+        "{:?}",
+        f.categories
+    );
+    let vm = category(&f, "vm-images");
+    assert_eq!(
+        (vm.allocated.as_deref(), vm.safety.as_str()),
+        (Some("5010"), "review-first")
+    );
+    assert_eq!(category(&f, "downloads").allocated.as_deref(), Some("400"));
+    let agents = f
+        .managed
+        .iter()
+        .find(|m| m.kind == "agent-worktrees")
+        .unwrap();
+    assert_eq!(agents.allocated.as_deref(), Some("3007"));
+    assert_eq!(sum_of_terms(&f), num(&f.measured));
+}
+
+#[test]
+fn application_folders_are_never_called_rebuildable() {
+    for (os, app) in [
+        (Os::Linux, ".vscode/extensions/ms/node_modules"),
+        (Os::Macos, ".nvm/versions/node_modules"),
+        (Os::Macos, "Library/Application Support/App/node_modules"),
+        (Os::Macos, "Applications/App.app/node_modules"),
+        (Os::Windows, "AppData/Roaming/App/node_modules"),
+    ] {
+        let fs = FakeFs::new()
+            .file(&format!("{app}/a"), 700)
+            .file(&format!("{app}/b"), 700)
+            .file("code/app/node_modules/x", 50)
+            .file("node_modules/x", 5);
+        let mut c = config(os);
+        any_node_modules(&mut c);
+        let (_, f) = run(&fs, c);
+        let build = category(&f, "build-output");
+        assert_eq!(
+            build.allocated.as_deref(),
+            Some("55"),
+            "{app}: a project's own folder, and one directly in home, still count"
+        );
+        assert_eq!(
+            other_row(&f, app).and_then(|r| r.allocated.as_deref()),
+            Some("1400"),
+            "{app} is still findable"
+        );
+    }
+}
+
+#[test]
+fn what_is_left_of_a_folder_beside_a_large_subfolder_is_its_own_row() {
+    let mut fs = FakeFs::new()
+        .file("Movies/show/a", 600)
+        .file("Movies/show/b", 600)
+        .file("small/deep/a", 600)
+        .file("small/deep/b", 600)
+        .file("small/loose", 30);
+    for i in 0..100 {
+        fs = fs.file(&format!("Movies/clip{i:03}"), 900);
+    }
+    let (_, f) = run(&fs, config(Os::Linux));
+    let bytes = |rel: &str| other_row(&f, rel).and_then(|r| r.allocated.as_deref());
+    assert_eq!(bytes("Movies"), Some("90000"), "exclusive of Movies/show");
+    assert_eq!(bytes("Movies/show"), Some("1200"));
+    assert_eq!(f.other_folders.rows[0].path, shown("Movies"), "ranked");
+    assert_eq!(bytes("small"), None, "a small remainder is not a row");
+    assert_eq!(f.below_threshold, "30");
+    assert_eq!(f.other_folders.over_threshold, 3);
+    assert_eq!(sum_of_terms(&f), num(&f.measured));
+}
+
+#[test]
+fn a_folder_that_holds_a_skipped_library_is_not_measured_in_full() {
+    let fs = FakeFs::new()
+        .file("Pictures/a", 600)
+        .file("Pictures/b", 600)
+        .file("Pictures/Photos Library.photoslibrary/x", 900_000)
+        .file("Library/Caches/Homebrew/x", 10)
+        .file("Library/Caches/com.apple.TV/x", 10)
+        .file("plain/a", 1000);
+    let (_, f) = run(&fs, config(Os::Macos));
+    assert_eq!(other_row(&f, "Pictures").unwrap().state, "partial");
+    assert_eq!(category(&f, "developer-caches").state, "complete");
+    assert!(
+        f.measured_complete,
+        "a declared exclusion does not make the scan incomplete"
+    );
+    let scoped = FakeFs::new()
+        .file("Library/a", 600)
+        .file("Library/b", 600)
+        .file("Library/Containers/x", 5);
+    let mut c = config(Os::Macos);
+    c.opt_in = true;
+    let (_, g) = run(&scoped, c);
+    assert_eq!(other_row(&g, "Library").unwrap().state, "partial");
+}
+
+#[test]
+fn macos_contacts_calendars_and_reminders_are_never_opened() {
+    let private = [
+        "Library/Application Support/AddressBook",
+        "Library/Calendars",
+        "Library/Reminders",
+    ];
+    let mut fs = FakeFs::new().file("Library/Application Support/Other/x", 50);
+    for rel in private {
+        fs = fs.file(&format!("{rel}/x"), 900);
+    }
+    for opt_in in [false, true] {
+        let mut c = config(Os::Macos);
+        c.opt_in = opt_in;
+        let (_, f) = run(&fs, c);
+        let n = notes(&f, "protected");
+        assert_eq!(n.len(), 3, "opt_in {opt_in}");
+        assert!(
+            n.iter().all(|n| !n.reason.contains("media")),
+            "not described as a media library: {n:?}"
+        );
+        assert_eq!(f.measured, "50", "opt_in {opt_in}");
+        assert!(f.measured_complete, "opt_in {opt_in}");
+    }
+    for rel in private {
+        assert_eq!(fs.list_count(rel), 0, "{rel}");
+    }
+    let (_, linux) = run(&fs, config(Os::Linux));
+    assert_eq!(linux.measured, "2750", "ordinary folders off macOS");
+}
+
+#[test]
+fn other_folders_and_large_files_say_when_they_share_hard_links() {
+    let fs = FakeFs::new()
+        .linked("shared/a", 900, "i1")
+        .linked("shared/b", 900, "i2")
+        .linked("shared/again", 900, "i1")
+        .linked("shared/big", 5000, "i3")
+        .linked("dups/a", 900, "i1")
+        .file("dups/own", 1100)
+        .file("alone/a", 1100)
+        .linked("up/in/a", 10, "i4")
+        .file("up/b", 995);
+    let (_, f) = run(&fs, config(Os::Linux));
+    let shares = |rel: &str| other_row(&f, rel).unwrap().shares_hard_links;
+    assert!(shares("shared"));
+    assert!(shares("up"), "a small subfolder's bytes and flag pass up");
+    assert!(f
+        .large_files
+        .rows
+        .iter()
+        .any(|r| r.path == shown("shared/big") && r.shares_hard_links));
+    assert!(f
+        .large_files
+        .rows
+        .iter()
+        .any(|r| r.path == shown("alone/a") && !r.shares_hard_links));
+}
+
+#[test]
+fn a_file_on_another_volume_is_noted_like_a_folder_is() {
+    let fs = FakeFs::new()
+        .file("d/a", 1)
+        .file("d/mounted", 900)
+        .on_volume("d/mounted", "v2");
+    let (_, f) = run(&fs, config(Os::Linux));
+    let n = notes(&f, "other-volume");
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0].path, shown("d/mounted"));
+    assert_eq!(f.measured, "1");
+    assert!(f.measured_complete);
+}
+
+#[test]
+fn a_folder_skipped_for_a_repeated_identity_is_noted() {
+    let fs = FakeFs::new()
+        .file("a/x", 600)
+        .file("b/x", 600)
+        .same_identity("b", &shown("a"));
+    let (_, f) = run(&fs, config(Os::Linux));
+    assert_eq!(f.measured, "600");
+    assert_eq!(f.not_measured.len(), 1, "{:?}", f.not_measured);
+    assert_eq!(f.not_measured[0].path, shown("b"));
+    assert!(f.not_measured[0].reason.contains("same identity"));
+}
+
+#[test]
+fn a_listing_that_fails_part_way_keeps_what_it_listed_and_says_so() {
+    let fs = FakeFs::new()
+        .file("d/a", 600)
+        .file("d/b", 600)
+        .file("d/never-listed", 9000)
+        .list_cut_short("d", 2, io::ErrorKind::Other);
+    let (_, f) = run(&fs, config(Os::Linux));
+    assert_eq!(f.measured, "1200");
+    let row = other_row(&f, "d").unwrap();
+    assert_eq!(
+        (row.allocated.as_deref(), row.state.as_str()),
+        (Some("1200"), "partial")
+    );
+    let n = notes(&f, "unreadable");
+    assert_eq!((n.len(), n[0].path.as_str()), (1, shown("d").as_str()));
+    assert!(n[0].reason.contains("Only part"));
+    assert!(!f.measured_complete);
+
+    let home = FakeFs::new()
+        .file("a", 5)
+        .file("b", 9)
+        .list_cut_short("", 1, io::ErrorKind::Other);
+    let (_, g) = run(&home, config(Os::Linux));
+    assert_eq!(g.measured, "5");
+    assert!(!g.measured_complete, "the home folder itself was cut short");
+}
+
+#[test]
+fn only_a_remainder_row_is_marked_as_the_rest_of_its_folder() {
+    let fs = FakeFs::new()
+        .file("m/show/a", 600)
+        .file("m/show/b", 600)
+        .file("m/c", 700)
+        .file("m/d", 700);
+    let (_, f) = run(&fs, config(Os::Linux));
+    assert!(other_row(&f, "m").unwrap().rest_of_folder);
+    assert!(!other_row(&f, "m/show").unwrap().rest_of_folder);
+}
+
+#[test]
+fn the_not_measured_counts_go_past_the_listed_cap() {
+    let mut fs = FakeFs::new().file("mnt/x", 1).on_volume("mnt", "v2");
+    for i in 0..1500 {
+        let rel = format!("locked{i}");
+        fs = fs
+            .dir(&rel)
+            .list_fails(&rel, io::ErrorKind::PermissionDenied);
+    }
+    let (_, f) = run(&fs, config(Os::Linux));
+    assert_eq!(f.not_measured.len(), 1000);
+    assert_eq!(
+        (f.not_measured_total, f.not_measured_incomplete),
+        (Some(1501), Some(1500))
+    );
 }

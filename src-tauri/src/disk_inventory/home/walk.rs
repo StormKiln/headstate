@@ -19,7 +19,7 @@ pub const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 pub const OFFLINE: u32 = 0x1000;
 pub const DIRECTORY: u32 = 0x10;
 pub const REPARSE_POINT: u32 = 0x400;
-const MAX_NOTES: usize = 1000;
+pub const MAX_NOTES: usize = 1000;
 /// Folders listed per category; the category's total is still counted in full.
 const PATHS_PER_CATEGORY: usize = 25;
 /// Categories whose direct children are rows of their own ("per-app" rows).
@@ -74,12 +74,43 @@ const MEDIA_FOLDERS: &[&str] = &[
     "Movies/TV",
     "Library/Caches/com.apple.TV",
 ];
+/// The stores behind the separate Contacts, Calendars and Reminders
+/// permissions. Small, so leaving them alone costs nothing worth a prompt.
+const PERSONAL_DATA_FOLDERS: &[&str] = &[
+    "Library/Application Support/AddressBook",
+    "Library/Calendars",
+    "Library/Reminders",
+];
 const MEDIA_LIBRARY_EXTENSIONS: [&str; 3] = ["photoslibrary", "tvlibrary", "musiclibrary"];
+
+/// A folder's entries, and the error that cut the listing short, if one did.
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub cut_short: Option<io::Error>,
+}
+/// Keeps what was listed before an error: partial is not nothing.
+pub fn collect_listing(entries: impl Iterator<Item = io::Result<Entry>>) -> Listing {
+    let mut listing = Listing {
+        entries: vec![],
+        cut_short: None,
+    };
+    for entry in entries {
+        match entry {
+            Ok(entry) => listing.entries.push(entry),
+            Err(e) => {
+                listing.cut_short = Some(e);
+                break;
+            }
+        }
+    }
+    listing
+}
 
 /// The filesystem seam. `lstat` never follows links.
 pub trait Fs: Send + Sync {
     fn lstat(&self, path: &Path) -> io::Result<Stat>;
-    fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>>;
+    /// An error here means nothing was listed.
+    fn list_dir(&self, path: &Path) -> io::Result<Listing>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -235,6 +266,9 @@ struct Candidate {
     bytes: u64,
     modified: Option<i64>,
     partial: bool,
+    shares: bool,
+    /// Only what is left of the folder once the rows inside it are taken out.
+    rest_of_folder: bool,
 }
 struct Frame {
     path: PathBuf,
@@ -245,6 +279,8 @@ struct Frame {
     managed: Option<usize>,
     child_rows: bool,
     un: u64,
+    /// Some of `un` is a file that has other hard links.
+    shares: bool,
     qualified: bool,
     cloud_files: u64,
     dataless_files: u64,
@@ -266,9 +302,13 @@ pub struct HomeWalk {
     privacy: Vec<Vec<String>>,
     /// Folders guarded by the Photos or Media permission, so never opened.
     media_folders: Vec<Vec<String>>,
+    personal_data_folders: Vec<Vec<String>>,
+    home_depth: usize,
     seen_dirs: HashSet<String>,
     hard: HashSet<String>,
     notes: Vec<NotMeasured>,
+    note_total: u64,
+    note_incomplete: u64,
     pruned: Vec<String>,
     large: Vec<Candidate>,
     large_over: u64,
@@ -310,6 +350,16 @@ fn offer(list: &mut Vec<Candidate>, cap: usize, cand: Candidate, rest: &mut u64)
     }
 }
 
+/// The last entry of a list that was cut at [`MAX_NOTES`].
+pub fn notes_cut_marker() -> NotMeasured {
+    NotMeasured {
+        path: String::new(),
+        kind: Kind::Limit.as_str().into(),
+        reason: "More than 999 folders were not measured; the rest are not listed.".into(),
+        affects_completeness: true,
+    }
+}
+
 impl HomeWalk {
     /// Reads the home root. An error here is an error, not "vanished".
     pub fn start(cfg: WalkConfig, fs: &dyn Fs) -> Result<Self, String> {
@@ -319,7 +369,7 @@ impl HomeWalk {
         if stat.kind != StatKind::Dir {
             return Err("The home folder is not a folder.".into());
         }
-        let entries = fs
+        let listing = fs
             .list_dir(&cfg.home)
             .map_err(|e| format!("The home folder could not be listed: {e}"))?;
         let os = cfg.os;
@@ -360,12 +410,16 @@ impl HomeWalk {
                 .collect(),
             privacy: MAC_PRIVACY_FOLDERS.iter().map(|rel| key(rel)).collect(),
             media_folders: MEDIA_FOLDERS.iter().map(|rel| key(rel)).collect(),
+            personal_data_folders: PERSONAL_DATA_FOLDERS.iter().map(|rel| key(rel)).collect(),
+            home_depth: component_key(os, &cfg.home).len(),
             frames: vec![],
             rows: vec![],
             managed,
             seen_dirs: HashSet::from([stat.identity]),
             hard: HashSet::new(),
             notes: vec![],
+            note_total: 0,
+            note_incomplete: 0,
             pruned: vec![],
             large: vec![],
             large_over: 0,
@@ -386,7 +440,7 @@ impl HomeWalk {
         };
         let home = walk.cfg.home.clone();
         let (owner, row, managed, child_rows) = walk.root_owner(&home);
-        walk.push_frame(home, entries, owner, row, managed, child_rows);
+        walk.push_listing(home, listing, owner, row, managed, child_rows);
         Ok(walk)
     }
 
@@ -442,11 +496,12 @@ impl HomeWalk {
     }
 
     /// Records a note and, when what it describes leaves bytes unmeasured under
-    /// the folder being read, marks that folder partial. Another volume is an
-    /// exclusion for the scan's totals, but a folder that holds a mount was not
-    /// measured in full either.
+    /// the folder being read, marks that folder partial. Another volume or a
+    /// protected folder is an exclusion for the scan's totals, but a folder that
+    /// holds one was not measured in full either. A cloud placeholder has no
+    /// bytes here, so nothing of the folder is missing.
     fn note(&mut self, path: &Path, kind: Kind, reason: impl Into<String>) {
-        if kind.affects_completeness() || kind == Kind::OtherVolume {
+        if kind != Kind::CloudPlaceholder {
             if let Some(frame) = self.frames.last_mut() {
                 frame.incomplete = true;
             }
@@ -456,6 +511,8 @@ impl HomeWalk {
 
     fn push_note(&mut self, path: &Path, kind: Kind, reason: impl Into<String>) {
         let reason = reason.into();
+        self.note_total += 1;
+        self.note_incomplete += u64::from(kind.affects_completeness());
         self.memory += (path.as_os_str().len() + reason.len() + 64) as u64;
         if self.notes.len() < MAX_NOTES - 1 {
             self.notes.push(NotMeasured {
@@ -465,12 +522,30 @@ impl HomeWalk {
                 affects_completeness: kind.affects_completeness(),
             });
         } else if self.notes.len() == MAX_NOTES - 1 {
-            self.notes.push(NotMeasured {
-                path: String::new(),
-                kind: Kind::Limit.as_str().into(),
-                reason: "More than 999 folders were not measured; the rest are not listed.".into(),
-                affects_completeness: true,
-            });
+            self.notes.push(notes_cut_marker());
+        }
+    }
+
+    /// Enters a listed folder. The note about a listing that was cut short goes
+    /// under the folder itself, so its row reads as partly measured.
+    fn push_listing(
+        &mut self,
+        path: PathBuf,
+        listing: Listing,
+        owner: Owner,
+        row: Option<usize>,
+        managed: Option<usize>,
+        child_rows: bool,
+    ) {
+        let cut = listing.cut_short.map(|e| (path.clone(), e));
+        if self.push_frame(path, listing.entries, owner, row, managed, child_rows) {
+            if let Some((path, e)) = cut {
+                self.note(
+                    &path,
+                    Kind::Unreadable,
+                    format!("Only part of this folder could be listed: {e}"),
+                );
+            }
         }
     }
 
@@ -515,6 +590,7 @@ impl HomeWalk {
             managed,
             child_rows,
             un: 0,
+            shares: false,
             qualified: false,
             cloud_files: 0,
             dataless_files: 0,
@@ -627,7 +703,11 @@ impl HomeWalk {
             return;
         }
         if stat.volume != self.root_volume {
-            return;
+            return self.note(
+                path,
+                Kind::OtherVolume,
+                "This file is on another filesystem; it is not measured.",
+            );
         }
         let Some(bytes) = stat.allocated else {
             return self.note(path, Kind::Unreadable, "The size on disk is not available.");
@@ -636,8 +716,10 @@ impl HomeWalk {
         if shares {
             self.memory += stat.identity.len() as u64 + 48;
             if !self.hard.insert(stat.identity.clone()) {
-                if let Owner::Row(r) = self.frames[top].owner {
-                    self.rows[r].shares = true;
+                match self.frames[top].owner {
+                    Owner::Row(r) => self.rows[r].shares = true,
+                    Owner::None => self.frames[top].shares = true,
+                    Owner::Managed(_) => {}
                 }
                 return;
             }
@@ -661,6 +743,8 @@ impl HomeWalk {
                     bytes,
                     modified: stat.modified,
                     partial: false,
+                    shares,
+                    rest_of_folder: false,
                 };
                 offer(
                     &mut self.large,
@@ -672,6 +756,7 @@ impl HomeWalk {
             Owner::None => {
                 let frame = &mut self.frames[top];
                 frame.un += bytes;
+                frame.shares |= shares;
                 frame.modified = newer(frame.modified, stat.modified);
             }
         }
@@ -703,23 +788,23 @@ impl HomeWalk {
         true
     }
 
-    /// A Photos, TV or Music library package, or one of the folders that holds
-    /// them. Opening one asks for the separate Photos or Media permission, which the folder opt-in does not
-    /// cover, so it is left alone whether or not the opt-in is on.
-    fn media_library_check(&mut self, path: &Path) -> bool {
-        if self.cfg.os != Os::Macos
-            || !(is_media_library(path)
-                || self
-                    .media_folders
-                    .contains(&component_key(self.cfg.os, path)))
-        {
+    /// A Photos, TV or Music library (a package, or a folder that holds one), or
+    /// the Contacts, Calendars and Reminders stores. Opening one asks for its own
+    /// permission, which the folder opt-in does not cover, so it is left alone
+    /// whether or not the opt-in is on.
+    fn own_permission_check(&mut self, path: &Path) -> bool {
+        if self.cfg.os != Os::Macos {
             return false;
         }
-        self.note(
-            path,
-            Kind::Protected,
-            "macOS protects this media library; Headstate does not open it.",
-        );
+        let key = component_key(self.cfg.os, path);
+        let reason = if is_media_library(path) || self.media_folders.contains(&key) {
+            "macOS protects this media library; Headstate does not open it."
+        } else if self.personal_data_folders.contains(&key) {
+            "macOS protects this folder; Headstate does not open it."
+        } else {
+            return false;
+        };
+        self.note(path, Kind::Protected, reason);
         true
     }
 
@@ -733,7 +818,11 @@ impl HomeWalk {
         }
         self.memory += stat.identity.len() as u64 + 48;
         if !self.seen_dirs.insert(stat.identity.clone()) {
-            return;
+            return self.note(
+                &path,
+                Kind::OutOfScope,
+                "This folder has the same identity as one already measured, so it was taken as the same folder and not counted again.",
+            );
         }
         if stat.dataless && self.cfg.os == Os::Macos {
             return self.note(
@@ -742,7 +831,7 @@ impl HomeWalk {
                 "Not downloaded from the cloud; not opened.",
             );
         }
-        if self.protected_check(&path) || self.media_library_check(&path) {
+        if self.protected_check(&path) || self.own_permission_check(&path) {
             return;
         }
         if self.cfg.prune.contains(&stat.identity) {
@@ -752,12 +841,12 @@ impl HomeWalk {
         if self.frames.len() >= self.cfg.limits.depth {
             return self.note(&path, Kind::Limit, "Too deeply nested to measure.");
         }
-        let entries = match fs.list_dir(&path) {
-            Ok(entries) => entries,
+        let listing = match fs.list_dir(&path) {
+            Ok(listing) => listing,
             Err(e) => return self.entry_error(&path, &e, "could not be listed"),
         };
         let (owner, row, managed, child_rows) = self.owner_for(&path, top);
-        self.push_frame(path, entries, owner, row, managed, child_rows);
+        self.push_listing(path, listing, owner, row, managed, child_rows);
     }
 
     /// (owner, row created here, managed slot, children get their own rows)
@@ -781,11 +870,12 @@ impl HomeWalk {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let inside_build_output = matches!(
-            self.frames[top].owner,
-            Owner::Row(r) if self.rows[r].category == "build-output"
-        );
-        if let Some(parent) = path.parent().filter(|_| !inside_build_output) {
+        // A manifest proves a build folder only in a project. Inside an area
+        // that already has an owner (a container image, an agent worktree) or an
+        // app's own folder, no build brings it back.
+        let may_be_project =
+            self.frames[top].owner == Owner::None && !self.in_application_folder(&key);
+        if let Some(parent) = path.parent().filter(|_| may_be_project) {
             if (self.cfg.manifest)(parent, &name).is_some() {
                 let r = self.new_row("build-output".into(), Safety::Rebuildable, path);
                 return (Owner::Row(r), Some(r), None, false);
@@ -800,6 +890,21 @@ impl HomeWalk {
             }
         }
         (parent.owner, None, None, false)
+    }
+
+    /// Whether the folder that holds `key` is where installed apps keep their
+    /// files, judged by the first name under home. A build folder directly in
+    /// home has no such name.
+    fn in_application_folder(&self, key: &[String]) -> bool {
+        let Some([first, _, ..]) = key.get(self.home_depth..) else {
+            return false;
+        };
+        first.starts_with('.')
+            || match self.cfg.os {
+                Os::Macos => first == "library" || first == "applications",
+                Os::Windows => first == "appdata",
+                Os::Linux => false,
+            }
     }
 
     fn new_row(&mut self, category: String, safety: Safety, path: &Path) -> usize {
@@ -846,13 +951,11 @@ impl HomeWalk {
             self.managed[m].open -= 1;
             self.managed[m].partial |= incomplete;
         }
-        let (mut un, mut qualified) = (frame.un, frame.qualified);
+        let (mut un, mut qualified, mut shares) = (frame.un, frame.qualified, frame.shares);
         let is_root = self.frames.is_empty();
-        if frame.owner == Owner::None
-            && !is_root
-            && !qualified
-            && un >= self.cfg.limits.other_folder
-        {
+        // `un` never holds bytes that another row holds, so what is left beside
+        // a listed subfolder is a row too, not something to lose sight of.
+        if frame.owner == Owner::None && !is_root && un >= self.cfg.limits.other_folder {
             self.other_over += 1;
             self.memory += frame.path.as_os_str().len() as u64 + 80;
             let cand = Candidate {
@@ -860,6 +963,8 @@ impl HomeWalk {
                 bytes: un,
                 modified: frame.modified,
                 partial: incomplete,
+                shares,
+                rest_of_folder: qualified,
             };
             offer(
                 &mut self.other,
@@ -868,11 +973,13 @@ impl HomeWalk {
                 &mut self.other_rest,
             );
             un = 0;
+            shares = false;
             qualified = true;
         }
         match self.frames.last_mut() {
             Some(parent) => {
                 parent.un += un;
+                parent.shares |= shares;
                 parent.qualified |= qualified;
                 parent.modified = newer(parent.modified, frame.modified);
                 // What is unmeasured below a folder is unmeasured in whatever
@@ -891,6 +998,7 @@ impl HomeWalk {
         let open_state = if running { "measuring" } else { "partial" };
         let mut notes = self.notes.clone();
         let mut below = self.below;
+        let (mut total, mut incomplete) = (self.note_total, self.note_incomplete);
         for frame in &self.frames {
             below += frame.un;
             if !running {
@@ -900,6 +1008,8 @@ impl HomeWalk {
                     reason: "Not reached before the scan stopped.".into(),
                     affects_completeness: true,
                 });
+                total += 1;
+                incomplete += 1;
             }
             for (count, kind, text) in [
                 (
@@ -920,6 +1030,8 @@ impl HomeWalk {
                         reason: format!("{} {text}", plural(count)),
                         affects_completeness: kind.affects_completeness(),
                     });
+                    total += 1;
+                    incomplete += u64::from(kind.affects_completeness());
                 }
             }
         }
@@ -936,6 +1048,8 @@ impl HomeWalk {
             below_threshold: below.to_string(),
             managed: self.managed_rows(),
             not_measured: notes,
+            not_measured_total: Some(total),
+            not_measured_incomplete: Some(incomplete),
             links_skipped: self.links,
             thresholds: Thresholds {
                 large_file: self.cfg.limits.large_file.to_string(),
@@ -962,7 +1076,8 @@ impl HomeWalk {
                     .into(),
                     items: 0,
                     modified: c.modified,
-                    shares_hard_links: false,
+                    shares_hard_links: c.shares,
+                    rest_of_folder: c.rest_of_folder,
                 })
                 .collect(),
             over_threshold: over,
@@ -1033,6 +1148,7 @@ impl HomeWalk {
                         items: r.items,
                         modified: r.modified,
                         shares_hard_links: r.shares,
+                        rest_of_folder: false,
                     })
                     .collect(),
                 facts: def.facts.clone(),
@@ -1112,7 +1228,7 @@ impl Fs for RealFs {
             .and_then(|d| i64::try_from(d.as_secs()).ok());
         Ok(Stat {
             kind,
-            identity: facts.identity,
+            identity: super::super::platform::walk_identity(facts.identity, &md),
             volume: facts.volume,
             allocated: facts.allocated,
             links: facts.links,
@@ -1121,16 +1237,14 @@ impl Fs for RealFs {
             reparse: reparse(&md),
         })
     }
-    fn list_dir(&self, path: &Path) -> io::Result<Vec<Entry>> {
-        let mut out = vec![];
-        for entry in std::fs::read_dir(path)? {
+    fn list_dir(&self, path: &Path) -> io::Result<Listing> {
+        Ok(collect_listing(std::fs::read_dir(path)?.map(|entry| {
             let entry = entry?;
-            out.push(Entry {
+            Ok(Entry {
                 name: entry.file_name(),
                 hint: hint_of(&entry)?,
-            });
-        }
-        Ok(out)
+            })
+        })))
     }
 }
 #[cfg(windows)]

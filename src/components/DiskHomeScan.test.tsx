@@ -25,7 +25,7 @@ const gib = 1073741824n;
 const b = (n: number) => (BigInt(n) * gib).toString();
 function category(over: Partial<HomeCategory> & { id: string; name: string }): HomeCategory {
     return {
-        safety: "review-first", allocated: b(10), state: "complete", paths: [{ path: `/home/u/${over.id}`, allocated: b(10), state: "complete", items: 3, modified: 1700000000, shares_hard_links: false }],
+        safety: "review-first", allocated: b(10), state: "complete", paths: [{ path: `/home/u/${over.id}`, allocated: b(10), state: "complete", items: 3, modified: 1700000000, shares_hard_links: false, rest_of_folder: false }],
         paths_total: 1, facts: [], guidance: { text: "Clean it.", commands: [], link_view: null }, ...over,
     };
 }
@@ -34,16 +34,16 @@ function scan(over: Partial<HomeScan> = {}): HomeScan {
         schema_version: 1, id: "s1", platform: "macos", home: "/home/u",
         volume: { id: "vol", identity_stable: true, mount: "/", label: "Disk", scope: "volume", capacity: b(500), used: b(200), available: b(300), method: "m", limitation: null },
         used_at_start: b(200), method: "home-allocated-v3",
-        configuration: { inventory_configuration: "c", pruned: [], unresolved_protected: [], protected_opted_in: false, overlap: false },
+        configuration: { inventory_configuration: "c", pruned: [], unresolved_protected: [], protected_opted_in: false, overlap: false, home_canonical: "/home/u", pruned_canonical: [] },
         started_at: 1700000000, finished_at: 1700000100, status: "complete", stop_reason: null, visited: 1000, vanished: 0,
         measured: b(60), measured_complete: true,
         categories: [
             category({ id: "simulators", name: "Simulators and device support", allocated: b(41), guidance: { text: "Remove simulators in Xcode. `xcrun simctl delete unavailable` deletes every simulator whose runtime is no longer installed, with the apps and data inside it.", commands: [], link_view: null } }),
             category({ id: "developer-caches", name: "Developer caches", safety: "rebuildable", allocated: b(12), paths_total: 2, guidance: { text: "Each tool's own command clears its cache.", commands: [{ text: "brew cleanup", removes: "Old versions", recreated_by: "Homebrew", source: "https://docs.brew.sh" }], link_view: null } }),
         ],
-        other_folders: { rows: [{ path: "/home/u/proj/deep", allocated: b(3), state: "complete", items: 0, modified: null, shares_hard_links: false }], over_threshold: 1, over_threshold_exact: true, rest: "0" },
-        large_files: { rows: [{ path: "/home/u/big.iso", allocated: b(4), state: "complete", items: 0, modified: null, shares_hard_links: false }], over_threshold: 1, over_threshold_exact: true, rest: "0" },
-        below_threshold: "0", managed: [], not_measured: [], links_skipped: 0,
+        other_folders: { rows: [{ path: "/home/u/proj/deep", allocated: b(3), state: "complete", items: 0, modified: null, shares_hard_links: false, rest_of_folder: false }], over_threshold: 1, over_threshold_exact: true, rest: "0" },
+        large_files: { rows: [{ path: "/home/u/big.iso", allocated: b(4), state: "complete", items: 0, modified: null, shares_hard_links: false, rest_of_folder: false }], over_threshold: 1, over_threshold_exact: true, rest: "0" },
+        below_threshold: "0", managed: [], not_measured: [], not_measured_total: null, not_measured_incomplete: null, links_skipped: 0,
         thresholds: { large_file: b(1), other_folder: b(1), large_files_top: 50, other_folders_top: 25 }, save_error: null, ...over,
     };
 }
@@ -219,7 +219,7 @@ describe("home scan: results", () => {
         expect(screen.getByText("Scan finished. 60.0 GiB measured.")).toBeTruthy();
     });
     it("a category or row with no decided size reads 'Not measured', never a number", async () => {
-        api.homeResult.mockResolvedValue(read({ scan: scan({ status: "partial", measured_complete: false, categories: [category({ id: "logs", name: "Logs", allocated: null, state: "partial", paths: [{ path: "/home/u/Library/Logs", allocated: null, state: "partial", items: 0, modified: null, shares_hard_links: false }] })] }) }));
+        api.homeResult.mockResolvedValue(read({ scan: scan({ status: "partial", measured_complete: false, categories: [category({ id: "logs", name: "Logs", allocated: null, state: "partial", paths: [{ path: "/home/u/Library/Logs", allocated: null, state: "partial", items: 0, modified: null, shares_hard_links: false, rest_of_folder: false }] })] }) }));
         await show();
         const row = screen.getByTestId("disk-scan-category");
         expect(within(row).getAllByText("Not measured").length).toBeGreaterThan(0);
@@ -232,7 +232,7 @@ describe("home scan: results", () => {
         expect(within(screen.getByTestId("disk-scan-category")).getByText(/Measuring/)).toBeTruthy();
     });
     it("lists other folders and large files with their qualified counts", async () => {
-        api.homeResult.mockResolvedValue(read({ scan: scan({ other_folders: { rows: [{ path: "/home/u/x", allocated: b(3), state: "complete", items: 0, modified: null, shares_hard_links: false }], over_threshold: 61, over_threshold_exact: true, rest: b(2) }, large_files: { rows: [{ path: "/home/u/big.iso", allocated: b(4), state: "complete", items: 0, modified: 1700000000, shares_hard_links: false }], over_threshold: 63, over_threshold_exact: false, rest: "0" } }) }));
+        api.homeResult.mockResolvedValue(read({ scan: scan({ other_folders: { rows: [{ path: "/home/u/x", allocated: b(3), state: "complete", items: 0, modified: null, shares_hard_links: false, rest_of_folder: false }], over_threshold: 61, over_threshold_exact: true, rest: b(2) }, large_files: { rows: [{ path: "/home/u/big.iso", allocated: b(4), state: "complete", items: 0, modified: 1700000000, shares_hard_links: false, rest_of_folder: false }], over_threshold: 63, over_threshold_exact: false, rest: "0" } }) }));
         await show();
         expect(screen.getByText(/Other folders — 1 of 61 over 1 GiB/)).toBeTruthy();
         expect(screen.getByText(/Large files — at least 63 over 1 GiB, largest 1 shown/)).toBeTruthy();
@@ -554,7 +554,7 @@ describe("home scan: each failure says what failed", () => {
 
 describe("home scan: counts are qualified", () => {
     it("shows item counts and says when a category lists only some of its folders", async () => {
-        const many = category({ id: "developer-caches", name: "Developer caches", safety: "rebuildable", paths_total: 30, paths: Array.from({ length: 25 }, (_, i) => ({ path: `/home/u/c${i}`, allocated: b(1), state: "complete" as const, items: 7, modified: null, shares_hard_links: false })) });
+        const many = category({ id: "developer-caches", name: "Developer caches", safety: "rebuildable", paths_total: 30, paths: Array.from({ length: 25 }, (_, i) => ({ path: `/home/u/c${i}`, allocated: b(1), state: "complete" as const, items: 7, modified: null, shares_hard_links: false, rest_of_folder: false })) });
         api.homeResult.mockResolvedValue(read({ scan: scan({ categories: [many] }) }));
         await show();
         expect(screen.getByText("Show folders (25 of 30)")).toBeTruthy();
@@ -618,6 +618,104 @@ describe("home scan: Try again and stale errors", () => {
             api.homeStatus.mockResolvedValue(status({ running: true, run_id: "r2" }));
             await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Scan again" })); });
             expect(screen.queryByText(/Could not cancel the scan/)).toBeNull();
+        } finally { vi.useRealTimers(); }
+    });
+});
+
+describe("home scan: nothing measured goes missing", () => {
+    const line = () => screen.getByTestId("disk-scan-not-listed").textContent;
+    const ranked = (rest: string) => ({ ...scan().other_folders, rest });
+    it("always shows the space no list holds, including rows that fell off a capped list", async () => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: b(270) }) }));
+        await show();
+        expect(line()).toBe("270.0 GiB in folders and files not listed above.");
+        cleanup();
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: b(2), other_folders: ranked(b(3)), large_files: { ...scan().large_files, rest: b(4) } }) }));
+        await show();
+        expect(line()).toBe("9.0 GiB in folders and files not listed above.");
+        cleanup();
+        api.homeResult.mockResolvedValue(read());
+        await show();
+        expect(line()).toBe("0.0 GiB in folders and files not listed above.");
+    });
+    it("does not round a small amount down to nothing, and says 'at least' when the scan is incomplete", async () => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: "40" }) }));
+        await show();
+        expect(line()).toBe("Less than 0.1 GiB in folders and files not listed above.");
+        cleanup();
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: b(2), measured_complete: false }) }));
+        await show();
+        expect(line()).toBe("At least 2.0 GiB in folders and files not listed above.");
+        cleanup();
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: "40", measured_complete: false }) }));
+        await show();
+        expect(line()).toBe("At least 40 bytes in folders and files not listed above.");
+    });
+    it("is not shown while the filter hides the lists it refers to", async () => {
+        await show();
+        fireEvent.click(screen.getByTestId("disk-scan-filter-rebuildable"));
+        expect(screen.queryByTestId("disk-scan-not-listed")).toBeNull();
+    });
+    it("shows on the phone too", async () => {
+        target.mobile = true;
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: b(270) }) }));
+        await show();
+        expect(line()).toContain("270.0 GiB");
+    });
+    it("names a remainder row as the rest of its folder and still copies the plain path", async () => {
+        const row = { path: "/home/u/Movies", allocated: b(88), state: "complete" as const, items: 0, modified: null, shares_hard_links: false, rest_of_folder: true };
+        api.homeResult.mockResolvedValue(read({ scan: scan({ other_folders: { rows: [row], over_threshold: 1, over_threshold_exact: true, rest: "0" } }) }));
+        await show();
+        const group = within(screen.getByTestId("disk-scan-other-folders"));
+        expect(group.getByText("/home/u/Movies (rest of this folder)")).toBeTruthy();
+        await act(async () => { fireEvent.click(group.getByRole("button", { name: "Copy path /home/u/Movies" })); });
+        expect(clip.copyText).toHaveBeenCalledWith("/home/u/Movies");
+    });
+});
+
+describe("home scan: how many folders were not measured", () => {
+    const denied = (i: number) => ({ path: `/home/u/l${i}`, kind: "denied", reason: "Permission denied.", affects_completeness: true });
+    it("uses the true count, not the length of the capped list", async () => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ measured_complete: false, not_measured: [denied(1), denied(2)], not_measured_total: 5003, not_measured_incomplete: 5000 }) }));
+        await show();
+        expect(card().textContent).toContain("5000 folders not measured");
+        expect(screen.getByTestId("disk-scan-not-measured").textContent).toContain("Not measured (2 of 5003 listed)");
+    });
+    it("counts the list for a result saved before the count was kept", async () => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ measured_complete: false, not_measured: [denied(1), denied(2)] }) }));
+        await show();
+        expect(card().textContent).toContain("2 folders not measured");
+        expect(screen.getByTestId("disk-scan-not-measured").textContent).toContain("Not measured (2)");
+    });
+    it("says 'at least' when that older list was cut at its limit", async () => {
+        const list = [...Array.from({ length: 999 }, (_, i) => denied(i)), { path: "", kind: "limit", reason: "More than 999 folders were not measured; the rest are not listed.", affects_completeness: true }];
+        api.homeResult.mockResolvedValue(read({ scan: scan({ measured_complete: false, not_measured: list }) }));
+        await show();
+        expect(card().textContent).toContain("at least 999 folders not measured");
+        expect(screen.getByTestId("disk-scan-not-measured").textContent).toContain("Not measured (at least 999)");
+    });
+});
+
+describe("home scan: a status read that fails while it runs", () => {
+    it("is tried again, so the result still arrives", async () => {
+        vi.useFakeTimers();
+        try {
+            api.homeStatus
+                .mockResolvedValueOnce(status({ running: true, run_id: "r1" }))
+                .mockRejectedValueOnce(new Error("relay dropped"))
+                .mockResolvedValue(status());
+            await show();
+            const loads = api.homeResult.mock.calls.length;
+            await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+            expect(card().textContent).toContain("relay dropped");
+            expect(api.homeStatus).toHaveBeenCalledTimes(2);
+            await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+            expect(api.homeStatus).toHaveBeenCalledTimes(2);
+            await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+            expect(api.homeStatus).toHaveBeenCalledTimes(3);
+            expect(screen.queryByTestId("disk-scan-progress")).toBeNull();
+            expect(card().textContent).not.toContain("relay dropped");
+            expect(api.homeResult.mock.calls.length).toBeGreaterThan(loads);
         } finally { vi.useRealTimers(); }
     });
 });

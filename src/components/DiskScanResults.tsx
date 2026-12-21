@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { claudeRevealPath } from "../api/tauri";
 import { copyText } from "@/lib/clipboard";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { percent, size, threshold, time, type DiskUnit } from "../lib/diskFormat";
+import { percent, size, threshold, time, unmeasured, type DiskUnit } from "../lib/diskFormat";
 import { RECLAIM_TARGETS, useReclaimTargets } from "./reclaimTargets";
 import type { HomeCategory, HomeManagedRow, HomePathRow, HomeRanked, HomeScan } from "../types/disk";
 
@@ -81,7 +81,7 @@ function PathLine({ row, unit, used, onError }: { row: HomePathRow; unit: DiskUn
   return (
     <div className="flex flex-col gap-1 py-1">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <span className="break-all text-sm">{row.path}</span>
+        <span className="break-all text-sm">{row.rest_of_folder ? `${row.path} (rest of this folder)` : row.path}</span>
         <Size value={row.allocated} unit={unit} atLeast={row.state !== "complete"} />
       </div>
       <div className={`text-xs ${MUTED}`}>
@@ -181,6 +181,18 @@ function RankedGroup({ title, testid, ranked, thresholdValue, unit, used, onErro
   );
 }
 
+/// What was measured but is in no row above: small folders and files, and the
+/// rows that fell off a capped list. Without it that space has no trace.
+function NotListed({ scan, unit }: { scan: HomeScan; unit: DiskUnit }) {
+  const bytes = [scan.below_threshold, scan.other_folders.rest, scan.large_files.rest].reduce((sum, n) => sum + BigInt(n), 0n);
+  const shown = size(bytes.toString(), unit);
+  const tiny = bytes > 0n && shown.startsWith("0.0 ");
+  const amount = scan.measured_complete
+    ? tiny ? `Less than 0.1 ${unit}` : shown
+    : `At least ${tiny ? `${bytes.toLocaleString()} bytes` : shown}`;
+  return <p data-testid="disk-scan-not-listed" className={MUTED}>{amount} in folders and files not listed above.</p>;
+}
+
 function ManagedGroup({ rows, unit }: { rows: HomeManagedRow[]; unit: DiskUnit }) {
   const { setView, isHidden } = useReclaimTargets();
   if (rows.length === 0) return null;
@@ -220,10 +232,11 @@ function ManagedGroup({ rows, unit }: { rows: HomeManagedRow[]; unit: DiskUnit }
 
 function NotMeasuredGroup({ scan, optInHint }: { scan: HomeScan; optInHint: boolean }) {
   if (scan.not_measured.length === 0) return null;
+  const { listed, total, atLeast } = unmeasured(scan);
   const affects = scan.not_measured.some((n) => n.affects_completeness);
   return (
     <details open={affects} data-testid="disk-scan-not-measured">
-      <summary className="tap-target cursor-pointer text-sm font-semibold text-[#e6edf3]">Not measured ({scan.not_measured.length})</summary>
+      <summary className="tap-target cursor-pointer text-sm font-semibold text-[#e6edf3]">Not measured ({atLeast ? "at least " : ""}{listed < total ? `${listed} of ${total} listed` : total})</summary>
       <ul className="mt-1 space-y-1 text-sm">
         {scan.not_measured.map((n, i) => (
           <li key={`${n.path}:${i}`} className="break-all">
@@ -280,6 +293,7 @@ export function DiskScanResults({ scan, unit, managedInventory, optInHint }: { s
         <>
           <RankedGroup title="Other folders" testid="disk-scan-other-folders" ranked={scan.other_folders} thresholdValue={scan.thresholds.other_folder} unit={unit} used={used} onError={setRevealError} />
           <RankedGroup title="Large files" testid="disk-scan-large-files" ranked={scan.large_files} thresholdValue={scan.thresholds.large_file} unit={unit} used={used} onError={setRevealError} />
+          <NotListed scan={scan} unit={unit} />
         </>
       )}
       {rebuildableOnly && <p className={`text-xs ${MUTED}`}>Other folders and Large files are not rebuildable by name.</p>}

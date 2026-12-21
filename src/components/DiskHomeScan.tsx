@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useDiskHomeScan, hasRows } from "../api/useDiskHomeScan";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { size, threshold, time, type DiskUnit } from "../lib/diskFormat";
+import { size, threshold, time, unmeasured, type DiskUnit } from "../lib/diskFormat";
 import { DiskScanResults } from "./DiskScanResults";
 import { PROTECTED_CONSENT_SENTENCE, PROTECTED_CONSENT_VERSION } from "./homeScanConsent";
 import type { HomeReconciliation, HomeScan } from "../types/disk";
@@ -10,12 +10,12 @@ const VANISHED_SHOWN = 100;
 const MUTED = "text-[#8b949e]";
 const PRIMARY = "tap-target rounded border border-[#30363d] px-3 py-1 text-sm text-[#58a6ff] hover:bg-[#21262d] disabled:opacity-60";
 
-function statusLine(scan: HomeScan, unit: DiskUnit, incomplete: number): string {
+function statusLine(scan: HomeScan, unit: DiskUnit, missing: string | null): string {
   const measured = size(scan.measured, unit);
   if (scan.status === "complete") {
     return scan.measured_complete
       ? `Scan finished. ${measured} measured.`
-      : `Scan finished. At least ${measured} measured${incomplete > 0 ? `; ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured` : ""}.`;
+      : `Scan finished. At least ${measured} measured${missing ? `; ${missing} not measured` : ""}.`;
   }
   switch (scan.status) {
     case "canceled":
@@ -67,7 +67,8 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
   const live = running && !hasRows(shown) && h.previous !== null;
   const scan = live ? h.previous : shown;
   const supported = IS_MOBILE_BUILD || capabilities?.supported !== false;
-  const incomplete = scan ? scan.not_measured.filter((n) => n.affects_completeness).length : 0;
+  const { incomplete, atLeast } = scan ? unmeasured(scan) : { incomplete: 0, atLeast: false };
+  const missing = incomplete > 0 ? `${atLeast ? "at least " : ""}${incomplete} ${incomplete === 1 ? "folder" : "folders"}` : null;
   const optIn = !IS_MOBILE_BUILD && capabilities?.opt_in_available === true;
   const consented = capabilities?.settings.protected_consent === PROTECTED_CONSENT_VERSION;
   // What failed, in its own words: a run that failed, a start that was refused,
@@ -192,10 +193,10 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
           ) : (
             <>
               {/* While it runs, the progress line above is the one state line. */}
-              {!live && !running && <p role="status">{statusLine(scan, unit, incomplete)}</p>}
+              {!live && !running && <p role="status">{statusLine(scan, unit, missing)}</p>}
               {!live && read?.last_complete_at != null && <p className={MUTED}>Last complete scan: {time(read.last_complete_at)}.</p>}
               {!live && !running && scan.status !== "complete" && (
-                <p>At least {size(scan.measured, unit)} measured.{incomplete > 0 ? ` ${incomplete} ${incomplete === 1 ? "folder" : "folders"} not measured.` : ""}</p>
+                <p>At least {size(scan.measured, unit)} measured.{missing ? ` Not measured: ${missing}.` : ""}</p>
               )}
               <p className={`text-xs ${MUTED}`}>
                 Sizes are the space each folder occupies, not the space you will get back. Cloned files and hard links shared elsewhere can free less. Headstate does not remove files or run these commands.
@@ -203,7 +204,7 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
               {scan.categories.length === 0 && scan.other_folders.rows.length === 0 && scan.large_files.rows.length === 0 && (
                 <p>
                   No folder or file over {threshold(scan.thresholds.large_file, unit)} found in the measured part of your home folder.
-                  {scan.measured_complete || incomplete === 0 ? "" : ` At least this much is true; ${incomplete} ${incomplete === 1 ? "folder was" : "folders were"} not measured.`}
+                  {scan.measured_complete || incomplete === 0 ? "" : ` At least this much is true; ${missing} ${incomplete === 1 ? "was" : "were"} not measured.`}
                 </p>
               )}
               {scan.vanished >= VANISHED_SHOWN && <p className={MUTED}>{scan.vanished} items were removed while the scan ran.</p>}

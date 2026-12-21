@@ -475,6 +475,42 @@ fn the_stable_apple_paths_seen_on_a_stock_mac_are_privacy_folders_and_third_part
 }
 
 #[test]
+fn homebrew_cleanup_is_described_in_full_and_never_offered_as_a_command() {
+    for os in [Os::Macos, Os::Linux, Os::Windows] {
+        let table = table(os);
+        let commands = table.categories.iter().flat_map(|c| &c.guidance.commands);
+        assert!(commands.clone().count() > 0);
+        assert!(commands.clone().all(|c| !c.text.contains("brew")), "{os:?}");
+        let caches = table
+            .categories
+            .iter()
+            .find(|c| c.id == "developer-caches")
+            .unwrap();
+        let text = &caches.guidance.text;
+        if os == Os::Windows {
+            assert!(!text.contains("brew"));
+            continue;
+        }
+        for fact in ["old versions", "120 days", "uninstalls formulae"] {
+            assert!(text.contains(fact), "{os:?}: {fact}");
+        }
+    }
+}
+
+#[test]
+fn roots_keep_the_topmost_folder_and_find_what_it_holds() {
+    let key = |path: &str| component_key(Os::Linux, Path::new(path));
+    let roots = Roots::new(["/h/b/c", "/h/a", "/h/b", "/h/b"].map(key));
+    let mut kept: Vec<_> = roots.positions().collect();
+    kept.sort();
+    assert_eq!(kept, [1, 2]);
+    assert_eq!(roots.holding(&key("/h/b/c/d")), Some(2));
+    assert_eq!(roots.holding(&key("/h/a")), Some(1));
+    assert_eq!(roots.holding(&key("/h/a-b/x")), None);
+    assert_eq!(roots.holding(&key("/h")), None);
+}
+
+#[test]
 fn component_keys_fold_case_per_os() {
     assert_eq!(
         component_key(Os::Macos, Path::new("/H/Code")),
