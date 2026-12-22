@@ -17,6 +17,23 @@ export function percent(part: string | null, total: string | null) {
     const tenth = BigInt(part) * 1000n / BigInt(total);
     return `${tenth / 10n}.${tenth % 10n}%`;
 }
+/// Whether a size above zero reads "0.0" once it is rounded.
+const roundsToZero = (value: string, unit: DiskUnit) => BigInt(value) > 0n && size(value, unit).startsWith("0.0 ");
+/// A size in the home scan, which never shows bytes that are there as "0.0".
+/// `partial` gives them exactly: "at least < 0.1 GiB" would say nothing.
+export function scanSize(value: string, unit: DiskUnit, partial: boolean): string {
+    if (!roundsToZero(value, unit))
+        return size(value, unit);
+    return partial ? `${BigInt(value).toLocaleString()} bytes` : `< 0.1 ${unit}`;
+}
+/// The same for its share of the used space. A partly measured folder has no
+/// known upper limit, so there "< 0.1%" could be false: `null`, no share.
+export function scanShare(value: string | null, used: string | null, partial: boolean): string | null {
+    const share = percent(value, used);
+    if (share !== "0.0%" || value === null || BigInt(value) === 0n)
+        return share;
+    return partial ? null : "< 0.1%";
+}
 export function time(stamp: number) {
     return new Date(stamp * 1000).toLocaleString();
 }

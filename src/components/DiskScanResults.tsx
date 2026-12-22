@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { claudeRevealPath } from "../api/tauri";
 import { copyText } from "@/lib/clipboard";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { percent, size, threshold, time, unlisted, unmeasured, type DiskUnit } from "../lib/diskFormat";
+import { scanShare, scanSize, threshold, time, unlisted, unmeasured, type DiskUnit } from "../lib/diskFormat";
 import { fileName, parentOf, rankedRows, shortPath, type RankedRow } from "../lib/diskRanking";
 import { RECLAIM_TARGETS, useReclaimTargets } from "./reclaimTargets";
 import type { HomeCategory, HomeManagedRow, HomePathRow, HomeRanked, HomeScan } from "../types/disk";
@@ -21,6 +21,8 @@ const BOX = "overflow-hidden rounded-md border border-[#30363d]";
 /// Inside a box that clips, so the focus ring is drawn inside the row.
 const HEADER = "tap-target w-full hover:bg-[#21262d] focus-visible:-outline-offset-2";
 const LINK = "tap-target text-xs text-[#58a6ff] underline";
+/// Breaks a path at a space or a slash when it can, inside a word when it must.
+const WRAP = "[overflow-wrap:anywhere]";
 const FIRST_ROWS = 20;
 
 function Chevron({ open }: { open: boolean }) {
@@ -36,10 +38,12 @@ function Chevron({ open }: { open: boolean }) {
 function Disclosure({ open, onToggle, header, children, testid, buttonRef }: { open: boolean; onToggle: () => void; header: ReactNode; children: ReactNode; testid: string; buttonRef?: Ref<HTMLButtonElement> }) {
   return (
     <div className={BOX} data-testid={testid}>
-      <button ref={buttonRef} type="button" aria-expanded={open} onClick={onToggle} className={`${HEADER} flex items-center gap-2 px-3 py-2 text-left text-sm font-semibold text-[#e6edf3]`}>
-        <Chevron open={open} />
-        <span className="min-w-0 break-words">{header}</span>
-      </button>
+      <h4>
+        <button ref={buttonRef} type="button" aria-expanded={open} onClick={onToggle} className={`${HEADER} flex items-center gap-2 px-3 py-2 text-left text-sm font-semibold text-[#e6edf3]`}>
+          <Chevron open={open} />
+          <span className="min-w-0 break-words">{header}</span>
+        </button>
+      </h4>
       {open ? <div className="border-t border-[#30363d]">{children}</div> : null}
     </div>
   );
@@ -57,7 +61,7 @@ function NotMeasured({ children }: { children?: React.ReactNode }) {
 /// A size that is undecided renders "Not measured", never a number.
 function Size({ value, unit, atLeast }: { value: string | null; unit: DiskUnit; atLeast?: boolean }) {
   if (value === null) return <NotMeasured />;
-  return <span className="tabular-nums">{atLeast ? "At least " : ""}{size(value, unit)}</span>;
+  return <span className="tabular-nums">{atLeast ? "At least " : ""}{scanSize(value, unit, atLeast === true)}</span>;
 }
 
 function CopyTextButton({ text, label, name, done }: { text: string; label: string; name: string; done: string }) {
@@ -124,12 +128,12 @@ function Metadata({ row, share }: { row: HomePathRow; share?: string | null }) {
 
 /// One folder of a category. `alone` leaves out the size the category shows.
 function PathLine({ row, scan, unit, alone, onError }: { row: HomePathRow; scan: HomeScan; unit: DiskUnit; alone: boolean; onError: (m: string | null) => void }) {
-  const share = row.allocated === null ? null : percent(row.allocated, scan.volume.used);
+  const share = scanShare(row.allocated, scan.volume.used, row.state !== "complete");
   const path = shortPath(row.path, scan);
   return (
     <div className="flex flex-col gap-1 py-2">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="min-w-0 break-all text-sm" title={row.path}>{row.rest_of_folder ? `${path} (rest of this folder)` : path}</span>
+        <span className={`min-w-0 text-sm ${WRAP}`} title={row.path}>{row.rest_of_folder ? `${path} (rest of this folder)` : path}</span>
         {alone ? null : <span className="shrink-0"><Size value={row.allocated} unit={unit} atLeast={row.state !== "complete"} /></span>}
       </div>
       <Metadata row={row} share={alone ? null : share} />
@@ -142,7 +146,7 @@ function Guidance({ category }: { category: HomeCategory }) {
   const { guidance } = category;
   return (
     <div className="space-y-2 text-sm leading-relaxed text-[#c9d1d9]">
-      <h4 className="text-xs font-semibold text-[#e6edf3]">How to clean up</h4>
+      <h5 className="text-xs font-semibold text-[#e6edf3]">How to clean up</h5>
       {category.facts.map((fact) => (
         <p key={fact}>{fact}</p>
       ))}
@@ -151,7 +155,7 @@ function Guidance({ category }: { category: HomeCategory }) {
         <div key={command.text} className="flex flex-wrap items-center gap-2">
           <code className="select-all break-all rounded bg-[#30363d] px-1.5 py-0.5 text-xs">{command.text}</code>
           <CopyTextButton text={command.text} label="Copy command" name={`Copy command ${command.text}`} done="Command copied" />
-          <span className={`text-xs ${MUTED}`}>Removes: {command.removes}. Recreated by: {command.recreated_by}.</span>
+          <span className={`basis-full text-xs ${MUTED}`}>Removes: {command.removes}. Recreated by: {command.recreated_by}.</span>
         </div>
       ))}
     </div>
@@ -162,9 +166,10 @@ function Guidance({ category }: { category: HomeCategory }) {
 function RowBody({ row, scan, unit }: { row: RankedRow; scan: HomeScan; unit: DiskUnit }) {
   const [revealError, setRevealError] = useState<string | null>(null);
   return (
-    <div className="space-y-3 bg-[#0d1117] px-3 pb-3 pt-2 sm:pl-11">
+    <div className="space-y-3 bg-[#0d1117] px-2 pb-3 pt-2 sm:pl-11 sm:pr-3">
       {row.kind === "category" ? (
         <>
+          <Guidance category={row.category} />
           <div className="divide-y divide-[#30363d]">
             {row.category.paths.map((path) => (
               <PathLine key={path.path} row={path} scan={scan} unit={unit} alone={row.category.paths_total === 1} onError={setRevealError} />
@@ -173,11 +178,10 @@ function RowBody({ row, scan, unit }: { row: RankedRow; scan: HomeScan; unit: Di
           {row.category.paths.length < row.category.paths_total && (
             <p className="text-xs text-[#c9d1d9]">{row.category.paths.length} of {row.category.paths_total} folders shown</p>
           )}
-          <Guidance category={row.category} />
         </>
       ) : (
         <>
-          <p className="break-all text-xs">{row.path.path}</p>
+          <p className={`text-xs ${WRAP}`}>{row.path.path}</p>
           <Metadata row={row.path} />
           <PathActions path={row.path.path} onError={setRevealError} />
         </>
@@ -196,22 +200,24 @@ function describe(row: RankedRow, scan: HomeScan): { name: string; kind: string 
 function ListRow({ row, rank, scan, unit, open, onToggle }: { row: RankedRow; rank: number; scan: HomeScan; unit: DiskUnit; open: boolean; onToggle: () => void }) {
   const { allocated, state } = row.kind === "category" ? row.category : row.path;
   const { name, kind } = describe(row, scan);
-  const share = allocated === null ? null : percent(allocated, scan.volume.used);
+  const share = scanShare(allocated, scan.volume.used, state !== "complete");
   const facts = [kind, share ? `${share} of reported used space` : null, state === "complete" ? null : stateText(state)];
   const safety = row.kind === "category" ? row.category.safety : null;
   return (
     <li data-testid={`disk-scan-${row.kind}`} data-category={row.kind === "category" ? row.category.id : undefined} data-safety={safety ?? undefined}>
-      <button type="button" aria-expanded={open} onClick={onToggle} className={`${HEADER} flex items-start gap-2 px-3 py-2.5 text-left`}>
+      <button type="button" aria-expanded={open} onClick={onToggle} className={`${HEADER} flex items-start gap-2 px-2 py-2.5 text-left sm:px-3`}>
         <span className="flex h-5 items-center"><Chevron open={open} /></span>
-        <span aria-hidden="true" className={`w-6 shrink-0 text-xs leading-5 ${MUTED}`}>{rank}</span>
-        <span className="min-w-0 flex-1">
+        <span aria-hidden="true" className={`hidden w-6 shrink-0 text-xs leading-5 sm:block ${MUTED}`}>{rank}</span>
+        {/* One column on a phone, name over size over facts, so the name has the
+            width. From `sm` the size is at the right. */}
+        <span className="flex min-w-0 flex-1 flex-col sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-x-2">
           <span className="flex flex-wrap items-baseline gap-x-2">
-            <span className="min-w-0 break-all text-sm font-medium">{name}</span>
+            <span className={`min-w-0 text-sm font-medium ${WRAP}`}>{name}</span>
             {safety && <span className={CHIP}>{SAFETY[safety]}</span>}
           </span>{" "}
-          <span className={`block break-all text-xs ${MUTED}`}>{facts.filter(Boolean).join(" · ")}</span>
-        </span>{" "}
-        <span className="shrink-0 text-sm font-semibold"><Size value={allocated} unit={unit} atLeast={state !== "complete"} /></span>
+          <span className={`order-last text-xs sm:order-none sm:col-start-1 sm:row-start-2 ${WRAP} ${MUTED}`}>{facts.filter(Boolean).join(" · ")}</span>{" "}
+          <span className="text-sm font-semibold sm:col-start-2 sm:row-start-1"><Size value={allocated} unit={unit} atLeast={state !== "complete"} /></span>
+        </span>
       </button>
       {open ? <RowBody row={row} scan={scan} unit={unit} /> : null}
     </li>
@@ -291,7 +297,7 @@ function RankedList({ scan, unit }: { scan: HomeScan; unit: DiskUnit }) {
       {/* Beside the chips, not under the list: the filter outlives a new scan. */}
       {filter === "rebuildable" && (
         <p data-testid="disk-scan-filter-note" className="text-[#c9d1d9]">
-          Other folders ({scan.other_folders.rows.length}) and Large files ({scan.large_files.rows.length}) are hidden: they are not rebuildable by name.
+          Folders ({scan.other_folders.rows.length}) and Files ({scan.large_files.rows.length}) are hidden: they are not rebuildable by name.
         </p>
       )}
       <div className={`${BOX} divide-y divide-[#30363d]`}>
@@ -342,7 +348,7 @@ function ManagedGroup({ rows, unit, ...toggled }: { rows: HomeManagedRow[]; unit
   const known = rows.filter((r) => r.allocated !== null);
   const total = known.reduce((sum, r) => sum + BigInt(r.allocated ?? "0"), 0n).toString();
   const complete = known.length === rows.length && rows.every((r) => r.complete);
-  const header = `Already handled by Headstate — ${known.length === 0 ? "not measured" : `${complete ? "" : "at least "}${size(total, unit)}`}, not ranked`;
+  const header = `Already handled by Headstate — ${known.length === 0 ? "not measured" : `${complete ? "" : "at least "}${scanSize(total, unit, !complete)}`}, not ranked`;
   return (
     <Disclosure {...toggled} testid="disk-scan-managed" header={header}>
       <ul className="divide-y divide-[#30363d]">
@@ -371,21 +377,48 @@ function ManagedGroup({ rows, unit, ...toggled }: { rows: HomeManagedRow[]; unit
   );
 }
 
+function Unmeasured({ items, scan }: { items: HomeScan["not_measured"]; scan: HomeScan }) {
+  return (
+    <ul className="divide-y divide-[#30363d]">
+      {items.map((n, i) => (
+        <li key={`${n.path}:${i}`} className="px-3 py-2">
+          {n.path ? <p className={`text-sm ${WRAP}`} title={n.path}>{shortPath(n.path, scan)}</p> : null}
+          <p className="break-words text-xs text-[#c9d1d9]">{n.reason}</p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function NotMeasuredGroup({ scan, optInHint, ...toggled }: { scan: HomeScan; optInHint: boolean } & Toggled) {
+  const [restOpen, setRestOpen] = useState(false);
   if (scan.not_measured.length === 0) return null;
-  const { listed, total, atLeast } = unmeasured(scan);
+  const { listed, total, incomplete, atLeast } = unmeasured(scan);
+  // What makes a total partial comes first: the rest was skipped on purpose.
+  const matters = scan.not_measured.filter((n) => n.affects_completeness);
+  const rest = scan.not_measured.filter((n) => !n.affects_completeness);
+  const cut = atLeast || listed < total;
   const header = `Not measured (${atLeast ? "at least " : ""}${listed < total ? `${listed} of ${total} listed` : total})`;
   return (
     <Disclosure {...toggled} testid="disk-scan-not-measured" header={header}>
-      <ul className="divide-y divide-[#30363d]">
-        {scan.not_measured.map((n, i) => (
-          <li key={`${n.path}:${i}`} className="px-3 py-2">
-            {n.path ? <p className="break-all text-sm">{n.path}</p> : null}
-            <p className="break-words text-xs text-[#c9d1d9]">{n.reason}</p>
-          </li>
-        ))}
-        {optInHint ? <li className="px-3 py-2 text-sm">Turn on &apos;Include Desktop, Documents, Downloads and iCloud Drive&apos; and scan again.</li> : null}
-      </ul>
+      <div className="divide-y divide-[#30363d]">
+        {incomplete > 0 && incomplete < total && (
+          <p className="px-3 py-2 text-xs text-[#c9d1d9]">
+            {atLeast ? "At least " : ""}{incomplete} {incomplete === 1 ? "leaves" : "leave"} totals partial.
+          </p>
+        )}
+        <Unmeasured items={matters.length > 0 ? matters : rest} scan={scan} />
+        {matters.length > 0 && rest.length > 0 && (
+          <div>
+            <button type="button" aria-expanded={restOpen} onClick={() => setRestOpen((v) => !v)} data-testid="disk-scan-not-measured-more" className={`${HEADER} flex items-center gap-2 px-3 py-2 text-left text-sm`}>
+              <Chevron open={restOpen} />
+              <span className="min-w-0">{rest.length} more {cut ? "listed " : ""}that {rest.length === 1 ? "does" : "do"} not change the totals</span>
+            </button>
+            {restOpen ? <div className="border-t border-[#30363d]"><Unmeasured items={rest} scan={scan} /></div> : null}
+          </div>
+        )}
+        {optInHint ? <p className="px-3 py-2 text-sm">Turn on &apos;Include Desktop, Documents, Downloads and iCloud Drive&apos; and scan again.</p> : null}
+      </div>
     </Disclosure>
   );
 }
@@ -429,7 +462,7 @@ export function DiskScanResults({ scan, unit, managedInventory, optInHint, note 
   return (
     <div className="space-y-4">
       {(scan.not_measured.length > 0 || managed.length > 0) && (
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap gap-x-3">
           {scan.not_measured.length > 0 && (
             <button type="button" className={LINK} onClick={() => { setUnmeasuredChoice(true); unmeasuredRef.current?.focus(); }}>
               Show what was not measured

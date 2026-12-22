@@ -152,7 +152,7 @@ describe("home scan: stopped, partial and failed", () => {
         await show();
         expect(screen.getByText("Scan cancelled. Showing what was measured.")).toBeTruthy();
         expect(screen.getByText(/At least 60\.0 GiB measured/)).toBeTruthy();
-        expect(within(screen.getByTestId("disk-scan-not-measured")).getByText(/\/home\/u\/later/)).toBeTruthy();
+        expect(within(screen.getByTestId("disk-scan-not-measured")).getByText("~/later")).toBeTruthy();
         expect(screen.getByRole("button", { name: "Scan again" })).toBeTruthy();
     });
     it("time limit: not an error, and Continue is offered when a continuation is held", async () => {
@@ -312,8 +312,11 @@ describe("home scan: not measured, managed, reconciliation", () => {
         await show();
         const group = screen.getByTestId("disk-scan-not-measured");
         expect(header(group).getAttribute("aria-expanded")).toBe("true");
-        expect(within(group).getByText(/\/home\/u\/Desktop/)).toBeTruthy();
+        expect(within(group).getByText("~/locked")).toBeTruthy();
         expect(within(group).getByText(/Permission denied\./)).toBeTruthy();
+        fireEvent.click(within(group).getByRole("button", { name: "1 more that does not change the totals" }));
+        expect(within(group).getByText("~/Desktop")).toBeTruthy();
+        expect(within(group).getByText(/macOS protects this folder/)).toBeTruthy();
         expect(group.textContent).not.toMatch(/\d+\.\d GiB/);
     });
     it("names the opt-in as the next step for protected folders when it is off", async () => {
@@ -732,7 +735,7 @@ describe("home scan: nothing measured goes missing", () => {
             await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
             expect(summary()).toContain("3.0 GiB not listed in any row");
             const note = screen.getByTestId("disk-scan-filter-note");
-            expect(note.textContent).toBe("Other folders (1) and Large files (1) are hidden: they are not rebuildable by name.");
+            expect(note.textContent).toBe("Folders (1) and Files (1) are hidden: they are not rebuildable by name.");
             const list = screen.getByRole("list", { name: "Disk space, largest first" });
             expect(note.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
             fireEvent.click(screen.getByTestId("disk-scan-filter-all"));
@@ -817,7 +820,7 @@ describe("home scan: one ranked list", () => {
     const list = (...rows: ReturnType<typeof row>[]) => ({ rows, over_threshold: rows.length, over_threshold_exact: true, rest: "0" });
     const items = () => [...screen.getByTestId("disk-scan-list").children] as HTMLElement[];
     const names = () => items().map(li => li.querySelector(".font-medium")?.textContent);
-    const sizes = () => items().map(li => header(li).lastElementChild?.textContent);
+    const sizes = () => items().map(li => header(li).querySelector(".font-semibold")?.textContent);
     const chip = (id: string) => screen.getByTestId(`disk-scan-filter-${id}`);
     const show30 = async (over: Partial<HomeScan> = {}) => {
         const folders = Array.from({ length: 30 }, (_, i) => row(`/home/u/d${String(i).padStart(2, "0")}`, b(60 - i)));
@@ -994,5 +997,92 @@ describe("home scan: one ranked list", () => {
             if (meaning.startsWith("Can be")) about();
             expect(screen.getByText(meaning)).toBeTruthy();
         }
+    });
+});
+
+describe("home scan: what was not measured, in order of what it changes", () => {
+    const skip = (i: number) => ({ path: `/home/u/skip${i}`, kind: "protected", reason: "macOS protects this folder.", affects_completeness: false });
+    const denied = (i: number) => ({ path: `/home/u/denied${i}`, kind: "denied", reason: "Permission denied.", affects_completeness: true });
+    const group = () => screen.getByTestId("disk-scan-not-measured");
+    const more = () => within(group()).queryByTestId("disk-scan-not-measured-more");
+    const paths = () => [...group().querySelectorAll("li [title]")].map(e => e.textContent);
+    const showWith = async (over: Partial<HomeScan>) => {
+        api.homeResult.mockResolvedValue(read({ scan: scan({ measured_complete: false, ...over }) }));
+        await show();
+    };
+    it("lists first, and alone, what makes the totals partial, and says how many that is", async () => {
+        await showWith({ not_measured: [skip(1), skip(2), denied(1), skip(3)], not_measured_total: 4, not_measured_incomplete: 1 });
+        expect(header(group()).textContent).toBe("Not measured (4)");
+        expect(group().textContent).toContain("1 leaves totals partial.");
+        expect(paths()).toEqual(["~/denied1"]);
+        expect(more()?.textContent).toBe("3 more that do not change the totals");
+        expect(more()?.getAttribute("aria-expanded")).toBe("false");
+        // The hint is about the hidden ones, so it must not be hidden with them.
+        expect(within(group()).getByText(/^Turn on 'Include Desktop/)).toBeTruthy();
+        fireEvent.click(more() as HTMLElement);
+        expect(more()?.getAttribute("aria-expanded")).toBe("true");
+        expect(paths()).toEqual(["~/denied1", "~/skip1", "~/skip2", "~/skip3"]);
+        expect(group().querySelector("[title='/home/u/skip2']")).toBeTruthy();
+    });
+    it("lists all of them when they are all of one sort", async () => {
+        await showWith({ measured_complete: true, not_measured: [skip(1), skip(2)] });
+        open(group());
+        expect(paths()).toEqual(["~/skip1", "~/skip2"]);
+        expect(more()).toBeNull();
+        expect(group().textContent).not.toContain("partial");
+        cleanup();
+        await showWith({ not_measured: [denied(1), denied(2)] });
+        expect(paths()).toEqual(["~/denied1", "~/denied2"]);
+        expect(more()).toBeNull();
+        expect(group().textContent).not.toContain("partial");
+    });
+    it("does not pass a cut list off as all of them", async () => {
+        await showWith({ not_measured: [denied(1), denied(2), skip(1)], not_measured_total: 900, not_measured_incomplete: 500 });
+        expect(group().textContent).toContain("500 leave totals partial.");
+        expect(more()?.textContent).toBe("1 more listed that does not change the totals");
+        cleanup();
+        // Saved before the counts were kept, and cut at its limit.
+        await showWith({ not_measured: [denied(1), skip(1), { path: "", kind: "limit", reason: "The rest are not listed.", affects_completeness: true }] });
+        expect(group().textContent).toContain("At least 1 leaves totals partial.");
+        expect(group().textContent).toContain("The rest are not listed.");
+        expect(more()?.textContent).toBe("1 more listed that does not change the totals");
+    });
+});
+
+describe("home scan: a small size is not a zero", () => {
+    const row = (path: string, allocated: string, state: "complete" | "partial" = "complete") => ({ path, allocated, state, items: 706, modified: null, shares_hard_links: false, rest_of_folder: false });
+    it("in rows, category folders and what Headstate handles", async () => {
+        const managed = { kind: "k", label: "Docker", paths: [], source: "home" as const, allocated: "5000", complete: true, view: null, reason: null };
+        api.homeResult.mockResolvedValue(read({ scan: scan({
+            categories: [category({ id: "caches", name: "Caches", paths_total: 4, paths: [row("/home/u/tiny", "4096"), row("/home/u/part", "4096", "partial"), row("/home/u/empty", "0"), row("/home/u/edge", (gib / 10n + 1n).toString())] })],
+            other_folders: { rows: [row("/home/u/small", "7000")], over_threshold: 1, over_threshold_exact: true, rest: "0" },
+            large_files: { rows: [], over_threshold: 0, over_threshold_exact: true, rest: "0" }, managed: [managed],
+        }) }));
+        await show();
+        const small = screen.getByTestId("disk-scan-folder");
+        expect(header(small).textContent).toContain("Folder · < 0.1% of reported used space");
+        expect(header(small).textContent).toContain("< 0.1 GiB");
+        const lines = within(open(screen.getByTestId("disk-scan-category")));
+        const line = (path: string) => lines.getByTitle(path).parentElement?.parentElement?.textContent ?? "";
+        expect(line("/home/u/tiny")).toMatch(/^~\/tiny< 0\.1 GiBMeasured in full · < 0\.1% of/);
+        // How much more there is was not measured, so neither figure has an upper limit.
+        expect(line("/home/u/part")).toMatch(/^~\/partAt least 4,096 bytesPartly measured · 706 items/);
+        expect(line("/home/u/empty")).toMatch(/^~\/empty0\.0 GiBMeasured in full · 0\.0% of/);
+        expect(line("/home/u/edge")).toMatch(/^~\/edge0\.1 GiB/);
+        const handled = open(screen.getByTestId("disk-scan-managed"));
+        expect(header(handled).textContent).toBe("Already handled by Headstate — < 0.1 GiB, not ranked");
+        expect(handled.querySelector("li")?.textContent).toContain("< 0.1 GiB");
+    });
+});
+
+describe("home scan: headings and guidance", () => {
+    it("puts how to clean up before the folders, each section header under a heading", async () => {
+        await show();
+        const caches = open(screen.getAllByTestId("disk-scan-category")[1]);
+        const guidance = within(caches).getByRole("heading", { level: 5, name: "How to clean up" });
+        expect(guidance.compareDocumentPosition(within(caches).getByTitle("/home/u/developer-caches")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(within(caches).getByText(/^Removes: Old versions\. Recreated by: Homebrew\.$/)).toBeTruthy();
+        const heading = screen.getByRole("heading", { level: 4, name: "About these numbers" });
+        expect(heading.querySelector("button[aria-expanded]")).toBeTruthy();
     });
 });

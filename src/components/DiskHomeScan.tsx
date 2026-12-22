@@ -87,7 +87,7 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
   const coarse = Math.floor((status?.visited ?? 0) / 100_000) * 100_000;
 
   return (
-    <section data-testid="disk-scan-card" className="space-y-4 rounded-md border border-[#30363d] bg-[#161b22] p-4 text-sm text-[#e6edf3]">
+    <section data-testid="disk-scan-card" className="space-y-4 rounded-md border border-[#30363d] bg-[#161b22] p-3 text-sm sm:p-4 text-[#e6edf3]">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="text-base font-semibold">Where your disk space goes</h3>
