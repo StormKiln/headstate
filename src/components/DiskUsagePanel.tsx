@@ -1,5 +1,6 @@
 import { useWorktreeDirs } from "../api/hooks";
 import { useEffect, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import { useDiskInventory } from "../api/useDiskInventory";
 import { claudeRevealPath } from "../api/tauri";
 import { IS_MOBILE_BUILD } from "../lib/target";
@@ -60,7 +61,7 @@ export function DiskUsagePanel({ defaultOpen = false }: { defaultOpen?: boolean 
     const [revealError, setRevealError] = useState<string | null>(null);
     const observations = status?.observations ?? [];
     const observation = observations.find(o => o.volume.id === selected) ?? observations[0];
-    return <section className="m-4 rounded border border-border p-3"><button type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}>Disk usage</button>{open && <div className="mt-3 space-y-3">
+    return <section className="m-4 rounded border border-border p-3"><button type="button" aria-expanded={open} onClick={() => setOpen(v => !v)} className="tap-target flex w-full items-center gap-2 text-left text-sm font-semibold text-[#e6edf3]"><ChevronRight className={`h-3.5 w-3.5 shrink-0 text-[#8b949e] transition-transform motion-reduce:transition-none ${open ? "rotate-90" : ""}`} aria-hidden="true" />Disk usage</button>{open && <div className="mt-3 space-y-3">
   <p>Measure selected locations and see what remains unexplained. Scans do not remove files.</p>
   <DiskHomeScan unit={unit} />
   <div className="break-all"><h3>Scan scope</h3><p>Repository folders: {dirsError ? "Unavailable" : dirs === undefined ? "Loading…" : dirs.length ? dirs.join(", ") : "None configured"}. Change these in Settings.</p>{dirsError ? <p role="alert">The saved repository folders could not be read{dirsReason ? `: ${dirsReason}` : ""}. <button type="button" onClick={() => void retryDirs()}>Retry reading folders</button></p> : null}<p>External folders are included only when saved in Settings → Cleanup. Additional locations include developer caches, toolchains, archives and temporary build folders when available; ownership may be unknown.</p><p>This inventory covers all selected folders, regardless of the sidebar filter. Worktree and artifact lists show logical sizes and overlap; do not add their totals to this inventory.</p></div>
