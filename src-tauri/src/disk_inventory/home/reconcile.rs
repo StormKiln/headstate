@@ -53,6 +53,9 @@ pub fn reconcile(scan: &HomeScan, history: &[Observation]) -> Reconciliation {
             "The inventory and the home scan overlap; totals are not combined.",
         );
     }
+    if history.is_empty() {
+        return suppressed(out, "There is no disk usage inventory to combine with yet; measure disk usage to combine totals.");
+    }
     let Some(obs) = history
         .iter()
         .filter(|o| {

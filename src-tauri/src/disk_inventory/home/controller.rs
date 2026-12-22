@@ -714,7 +714,7 @@ impl HomeController {
         };
         let id = match (self.deps.identity)(&path) {
             Ok(id) => id,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if super::identity::is_gone(&e) => {
                 return scope.missing.push(root.display().to_string())
             }
             Err(_) => return,

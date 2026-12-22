@@ -271,3 +271,22 @@ mod windows_real {
         );
     }
 }
+
+#[test]
+fn a_folder_whose_parent_became_a_file_is_gone_on_a_real_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("wt");
+    std::fs::write(&parent, "now a file").unwrap();
+    for path in [parent.join("feature"), dir.path().join("never")] {
+        let error = crate::disk_inventory::platform::followed_identity(&path).unwrap_err();
+        assert!(super::identity::is_gone(&error), "{path:?}: {error:?}");
+        assert_eq!(
+            protected_chain(&path, dir.path(), dir.path(), Os::Macos, false, &RealLinks),
+            Chain::Missing,
+            "{path:?}"
+        );
+    }
+    assert!(!super::identity::is_gone(
+        &io::ErrorKind::PermissionDenied.into()
+    ));
+}

@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { claudeRevealPath } from "../api/tauri";
 import { copyText } from "@/lib/clipboard";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { percent, size, threshold, time, unmeasured, type DiskUnit } from "../lib/diskFormat";
+import { percent, size, threshold, time, unlisted, unmeasured, type DiskUnit } from "../lib/diskFormat";
 import { RECLAIM_TARGETS, useReclaimTargets } from "./reclaimTargets";
 import type { HomeCategory, HomeManagedRow, HomePathRow, HomeRanked, HomeScan } from "../types/disk";
 
@@ -181,15 +181,11 @@ function RankedGroup({ title, testid, ranked, thresholdValue, unit, used, onErro
   );
 }
 
-/// What was measured but is in no row above: small folders and files, and the
-/// rows that fell off a capped list. Without it that space has no trace.
+/// The same figure as the summary line, where the lists it completes end.
 function NotListed({ scan, unit }: { scan: HomeScan; unit: DiskUnit }) {
-  const bytes = [scan.below_threshold, scan.other_folders.rest, scan.large_files.rest].reduce((sum, n) => sum + BigInt(n), 0n);
-  const shown = size(bytes.toString(), unit);
-  const tiny = bytes > 0n && shown.startsWith("0.0 ");
-  const amount = scan.measured_complete
-    ? tiny ? `Less than 0.1 ${unit}` : shown
-    : `At least ${tiny ? `${bytes.toLocaleString()} bytes` : shown}`;
+  const rest = unlisted(scan, unit);
+  if (rest === null) return null;
+  const amount = rest.amount.charAt(0).toUpperCase() + rest.amount.slice(1);
   return <p data-testid="disk-scan-not-listed" className={MUTED}>{amount} in folders and files not listed above.</p>;
 }
 
@@ -270,6 +266,12 @@ export function DiskScanResults({ scan, unit, managedInventory, optInHint }: { s
           Rebuildable only ({rebuildable.length} of {scan.categories.length})
         </button>
       )}
+      {/* Beside the button, not under the list: the filter outlives a new scan. */}
+      {rebuildableOnly && (
+        <p data-testid="disk-scan-filter-note">
+          Other folders ({scan.other_folders.rows.length}) and Large files ({scan.large_files.rows.length}) are hidden: they are not rebuildable by name.
+        </p>
+      )}
       {revealError && <p role="alert">{revealError}</p>}
       <details>
         <summary className="tap-target cursor-pointer text-xs text-[#58a6ff]">What the labels mean</summary>
@@ -296,7 +298,6 @@ export function DiskScanResults({ scan, unit, managedInventory, optInHint }: { s
           <NotListed scan={scan} unit={unit} />
         </>
       )}
-      {rebuildableOnly && <p className={`text-xs ${MUTED}`}>Other folders and Large files are not rebuildable by name.</p>}
       <ManagedGroup rows={[...scan.managed.filter((m) => m.source === "home"), ...managedInventory]} unit={unit} />
       <NotMeasuredGroup scan={scan} optInHint={optInHint} />
     </div>

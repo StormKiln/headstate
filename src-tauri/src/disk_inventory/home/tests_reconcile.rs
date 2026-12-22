@@ -387,3 +387,17 @@ fn scans_too_far_apart_name_the_older_one() {
     assert!(at(10_000 - RECONCILE_WINDOW - 1).contains("rescan the disk usage inventory"));
     assert!(at(10_000 + RECONCILE_WINDOW + 1).contains("scan the home folder again"));
 }
+
+#[test]
+fn with_no_inventory_it_does_not_speak_of_one_that_was_taken() {
+    let s = scan(100 * GIB, 100 * GIB, 1);
+    let none = reconcile(&s, &[]);
+    assert!(none.unexplained.is_none());
+    assert!(
+        none.note.contains("no disk usage inventory") && none.note.contains("measure disk usage"),
+        "{}",
+        none.note
+    );
+    let other = reconcile(&s, &[obs(Some(100 * GIB), 1, 10_000, "other folders")]);
+    assert!(other.note.contains("different folders"), "{}", other.note);
+}

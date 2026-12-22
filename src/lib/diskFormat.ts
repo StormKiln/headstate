@@ -31,5 +31,24 @@ export function unmeasured(scan: HomeScan): { listed: number; total: number; inc
         atLeast: scan.not_measured_total === null && listed.length < scan.not_measured.length,
     };
 }
+/// What was measured but is in no row: small folders and files, and the rows
+/// that fell off a capped list. Both places that show it use this, so they
+/// cannot disagree. `null` when the result does not carry a part of it: a
+/// missing figure is not zero.
+export function unlisted(scan: HomeScan, unit: DiskUnit): { zero: boolean; amount: string } | null {
+    const parts: (string | null | undefined)[] = [scan.below_threshold, scan.other_folders.rest, scan.large_files.rest];
+    let bytes = 0n;
+    for (const part of parts) {
+        if (part == null)
+            return null;
+        bytes += BigInt(part);
+    }
+    const shown = size(bytes.toString(), unit);
+    const tiny = bytes > 0n && shown.startsWith("0.0 ");
+    const amount = scan.measured_complete
+        ? tiny ? `less than 0.1 ${unit}` : shown
+        : `at least ${tiny ? `${bytes.toLocaleString()} bytes` : shown}`;
+    return { zero: bytes === 0n, amount };
+}
 /// "1.0 GiB" reads "1 GiB" in a threshold.
 export const threshold = (value: string, unit: DiskUnit) => size(value, unit).replace(".0 ", " ");

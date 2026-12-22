@@ -81,7 +81,7 @@ pub fn protected_chain(
             return Chain::Protected;
         }
         match fs.link_target(&resolved) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Chain::Missing,
+            Err(e) if is_gone(&e) => return Chain::Missing,
             Err(e) => return Chain::Error(e.to_string()),
             Ok(None) => {}
             Ok(Some(target)) => {
@@ -180,4 +180,13 @@ impl IoPolicyGuard {
     pub fn enter() -> io::Result<Self> {
         Ok(Self)
     }
+}
+
+/// Whether an error means nothing is there: the folder is gone, or one above it
+/// was replaced by a file.
+pub fn is_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useDiskHomeScan, hasRows } from "../api/useDiskHomeScan";
 import { IS_MOBILE_BUILD } from "@/lib/target";
-import { size, threshold, time, unmeasured, type DiskUnit } from "../lib/diskFormat";
+import { size, threshold, time, unlisted, unmeasured, type DiskUnit } from "../lib/diskFormat";
 import { DiskScanResults } from "./DiskScanResults";
 import { PROTECTED_CONSENT_SENTENCE, PROTECTED_CONSENT_VERSION } from "./homeScanConsent";
 import type { HomeReconciliation, HomeScan } from "../types/disk";
@@ -10,12 +10,17 @@ const VANISHED_SHOWN = 100;
 const MUTED = "text-[#8b949e]";
 const PRIMARY = "tap-target rounded border border-[#30363d] px-3 py-1 text-sm text-[#58a6ff] hover:bg-[#21262d] disabled:opacity-60";
 
+/// "60.0 GiB measured", and how much of it no row shows. Nothing is said about
+/// the second part when it is zero or not known.
+function measuredText(scan: HomeScan, unit: DiskUnit): string {
+  const rest = unlisted(scan, unit);
+  const measured = `${scan.measured_complete ? "" : "At least "}${size(scan.measured, unit)} measured`;
+  return rest === null || rest.zero ? measured : `${measured}; ${rest.amount} not listed in any row`;
+}
+
 function statusLine(scan: HomeScan, unit: DiskUnit, missing: string | null): string {
-  const measured = size(scan.measured, unit);
   if (scan.status === "complete") {
-    return scan.measured_complete
-      ? `Scan finished. ${measured} measured.`
-      : `Scan finished. At least ${measured} measured${missing ? `; ${missing} not measured` : ""}.`;
+    return `Scan finished. ${measuredText(scan, unit)}${!scan.measured_complete && missing ? `; ${missing} not measured` : ""}.`;
   }
   switch (scan.status) {
     case "canceled":
@@ -193,10 +198,10 @@ export function DiskHomeScan({ unit }: { unit: DiskUnit }) {
           ) : (
             <>
               {/* While it runs, the progress line above is the one state line. */}
-              {!live && !running && <p role="status">{statusLine(scan, unit, missing)}</p>}
+              {!live && !running && <p role="status" data-testid={scan.status === "complete" ? "disk-scan-summary" : undefined}>{statusLine(scan, unit, missing)}</p>}
               {!live && read?.last_complete_at != null && <p className={MUTED}>Last complete scan: {time(read.last_complete_at)}.</p>}
               {!live && !running && scan.status !== "complete" && (
-                <p>At least {size(scan.measured, unit)} measured.{missing ? ` Not measured: ${missing}.` : ""}</p>
+                <p><span data-testid="disk-scan-summary">{measuredText({ ...scan, measured_complete: false }, unit)}.</span>{missing ? ` Not measured: ${missing}.` : ""}</p>
               )}
               <p className={`text-xs ${MUTED}`}>
                 Sizes are the space each folder occupies, not the space you will get back. Cloned files and hard links shared elsewhere can free less. Headstate does not remove files or run these commands.

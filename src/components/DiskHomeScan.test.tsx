@@ -651,6 +651,58 @@ describe("home scan: nothing measured goes missing", () => {
         await show();
         expect(line()).toBe("At least 40 bytes in folders and files not listed above.");
     });
+    const summary = () => screen.getByTestId("disk-scan-summary").textContent;
+    it("says beside the summary how much is in no row, and agrees with the line under the lists", async () => {
+        for (const [over, top, bottom] of [
+            [{ below_threshold: b(2), large_files: { ...scan().large_files, rest: b(1) } }, "Scan finished. 60.0 GiB measured; 3.0 GiB not listed in any row.", "3.0 GiB in"],
+            [{ below_threshold: b(2), measured_complete: false }, "Scan finished. At least 60.0 GiB measured; at least 2.0 GiB not listed in any row.", "At least 2.0 GiB in"],
+            [{ below_threshold: "40" }, "Scan finished. 60.0 GiB measured; less than 0.1 GiB not listed in any row.", "Less than 0.1 GiB in"],
+            [{ below_threshold: "0" }, "Scan finished. 60.0 GiB measured.", "0.0 GiB in"],
+            [{ below_threshold: b(2), status: "canceled" as const, measured_complete: false }, "At least 60.0 GiB measured; at least 2.0 GiB not listed in any row.", "At least 2.0 GiB in"],
+        ] as const) {
+            api.homeResult.mockResolvedValue(read({ scan: scan(over) }));
+            await show();
+            expect(summary()).toBe(top);
+            expect(line()).toContain(bottom);
+            cleanup();
+        }
+    });
+    it("keeps the count of folders not measured after it", async () => {
+        const denied = { path: "/home/u/l", kind: "denied", reason: "Permission denied.", affects_completeness: true };
+        api.homeResult.mockResolvedValue(read({ scan: scan({ below_threshold: b(2), measured_complete: false, not_measured: [denied] }) }));
+        await show();
+        expect(summary()).toBe("Scan finished. At least 60.0 GiB measured; at least 2.0 GiB not listed in any row; 1 folder not measured.");
+    });
+    it("says nothing about it when the result does not carry the figure", async () => {
+        for (const over of [{ below_threshold: undefined }, { other_folders: { ...scan().other_folders, rest: undefined } }]) {
+            api.homeResult.mockResolvedValue(read({ scan: { ...scan(), ...over } as unknown as HomeScan }));
+            await show();
+            expect(summary()).toBe("Scan finished. 60.0 GiB measured.");
+            expect(screen.queryByTestId("disk-scan-not-listed")).toBeNull();
+            cleanup();
+        }
+    });
+    it("a filter left on across a scan still shows the total, and says at the top what it hides", async () => {
+        vi.useFakeTimers();
+        try {
+            const rest = { path: "/home/u/Movies", allocated: b(88), state: "complete" as const, items: 0, modified: null, shares_hard_links: false, rest_of_folder: true };
+            const result = read({ scan: scan({ below_threshold: b(3), other_folders: { rows: [rest], over_threshold: 1, over_threshold_exact: true, rest: "0" } }) });
+            api.homeResult.mockResolvedValue(result);
+            await show();
+            fireEvent.click(screen.getByTestId("disk-scan-filter-rebuildable"));
+            api.startHomeScan.mockResolvedValue(status({ running: true, run_id: "r1" }));
+            await act(async () => { fireEvent.click(screen.getByTestId("disk-scan-start")); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+            expect(summary()).toContain("3.0 GiB not listed in any row");
+            const note = screen.getByTestId("disk-scan-filter-note");
+            expect(note.textContent).toBe("Other folders (1) and Large files (1) are hidden: they are not rebuildable by name.");
+            const list = screen.getByRole("list", { name: /Disk space by category/ });
+            expect(note.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+            fireEvent.click(screen.getByTestId("disk-scan-filter-rebuildable"));
+            expect(screen.getByText("/home/u/Movies (rest of this folder)")).toBeTruthy();
+            expect(screen.queryByTestId("disk-scan-filter-note")).toBeNull();
+        } finally { vi.useRealTimers(); }
+    });
     it("is not shown while the filter hides the lists it refers to", async () => {
         await show();
         fireEvent.click(screen.getByTestId("disk-scan-filter-rebuildable"));

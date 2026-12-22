@@ -833,7 +833,9 @@ async fn read_reconciles_at_read_time_with_the_matching_inventory() {
         reconciliation.unexplained.is_none(),
         "no inventory observation yet"
     );
-    assert!(reconciliation.note.contains("different folders"));
+    assert!(reconciliation
+        .note
+        .contains("no disk usage inventory to combine with"));
 }
 
 #[tokio::test]
@@ -1412,11 +1414,11 @@ async fn the_recycle_bins_unmeasured_folders_are_counted_and_the_cut_is_marked()
     assert!(last.path.is_empty() && last.reason.contains("not listed"));
 }
 
-struct GoneLinks(std::path::PathBuf);
+struct GoneLinks(std::path::PathBuf, std::io::ErrorKind);
 impl super::identity::LinkFs for GoneLinks {
     fn link_target(&self, path: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
         if path == self.0 {
-            return Err(std::io::ErrorKind::NotFound.into());
+            return Err(self.1.into());
         }
         Ok(None)
     }
@@ -1459,16 +1461,21 @@ fn save_inventory(db: &std::path::Path, observation: serde_json::Value) {
 
 #[tokio::test]
 async fn a_deleted_worktree_asks_for_the_inventory_and_not_for_another_home_scan() {
-    for os in [Os::Linux, Os::Macos] {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    // The second kind: a folder above it was replaced by a file.
+    for (os, gone) in [Os::Linux, Os::Macos]
+        .into_iter()
+        .flat_map(|os| [(os, NotFound), (os, NotADirectory)])
+    {
         let fs = FakeFs::new().file("repos/a/x", 900).file("keep/b", 10);
         let (env, db, first) = scanned(os, fs, |d, _| {
-            d.identity = Arc::new(|path| {
+            d.identity = Arc::new(move |path| {
                 if path.starts_with(p("wt")) {
-                    return Err(std::io::ErrorKind::NotFound.into());
+                    return Err(gone.into());
                 }
                 Ok(path.display().to_string())
             });
-            d.links = Arc::new(GoneLinks(p("wt/feature")));
+            d.links = Arc::new(GoneLinks(p("wt/feature"), gone));
         })
         .await;
         save_inventory(
@@ -1478,12 +1485,12 @@ async fn a_deleted_worktree_asks_for_the_inventory_and_not_for_another_home_scan
         for run in 1..=2 {
             let again = scan_repos(&env).await;
             let note = again.reconciliation.unwrap();
-            assert!(note.unexplained.is_none(), "{os:?} run {run}");
+            assert!(note.unexplained.is_none(), "{os:?} {gone:?} run {run}");
             assert!(
                 note.note.contains("no longer exist")
                     && note.note.contains("rescan the disk usage inventory")
                     && !note.note.contains("scan again"),
-                "{os:?} run {run}: {}",
+                "{os:?} {gone:?} run {run}: {}",
                 note.note
             );
         }
