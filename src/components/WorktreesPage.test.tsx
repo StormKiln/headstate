@@ -3106,6 +3106,55 @@ describe("WorktreesPage", () => {
         expect(forceFn).not.toHaveBeenCalled();
       });
 
+      it("says git-ignored files in the worktree are deleted too", () => {
+        state.classified = [mergedDirty()];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        expect(screen.getByRole("dialog").textContent).toMatch(
+          /files git ignores in this worktree.*deleted too/i,
+        );
+      });
+
+      it("says the branch stays in git only when there is a branch", () => {
+        state.classified = [mergedDirty()];
+        const { unmount } = render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        expect(screen.getByRole("dialog").textContent).toMatch(/branch itself is merged/i);
+        unmount();
+
+        // A detached row has no branch to keep.
+        state.classified = [
+          mergedDirty({
+            branch: "",
+            dirty_underlying: { kind: "detached_merged", detail: "detached at v1.0.0" },
+          }),
+        ];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        const text = screen.getByRole("dialog").textContent ?? "";
+        expect(text).toMatch(/no branch/i);
+        expect(text).not.toMatch(/branch itself is merged/i);
+      });
+
+      it("offers no discard over a submodule or a nested repository", () => {
+        state.classified = [
+          mergedDirty({ submodules: { total: 1, dirty: 0, out_of_sync: 0 } }),
+        ];
+        const { unmount } = render(<WorktreesPage />);
+        openKebab();
+        expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+        unmount();
+        state.classified = [
+          mergedDirty({ safety: { kind: "dirty", detail: 1 }, dirty_paths: ["clone/"] }),
+        ];
+        render(<WorktreesPage />);
+        openKebab();
+        expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+      });
+
       it("sends nothing when cancelled", () => {
         discardFn.mockClear();
         state.classified = [mergedDirty()];

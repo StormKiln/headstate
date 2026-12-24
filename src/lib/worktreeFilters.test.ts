@@ -3,6 +3,7 @@ import {
   canDiscard,
   DIRTY_MERGED_FACET,
   dirtyPathsTruncated,
+  hasDirectoryEntry,
   isMergedUnderEdits,
   isSafe,
   matchesWorktreeFilters,
@@ -222,6 +223,32 @@ describe("a dirty worktree over a merged branch", () => {
     } as const;
     expect(isMergedUnderEdits(merged({ dirty_underlying: locked }))).toBe(false);
     expect(canDiscard(merged({ dirty_underlying: locked }))).toBe(false);
+  });
+
+  it("is not offered over a submodule, a nested repository or an unreadable name", () => {
+    const sub = { total: 1, dirty: 1, out_of_sync: 0 };
+    expect(canDiscard(merged({ submodules: sub }))).toBe(false);
+    expect(canDiscard(merged({ submodules: null }))).toBe(true);
+    // A directory entry is a nested repository once untracked directories
+    // are expanded: not a file, and not something a list of files covers.
+    const nested = merged({ dirty_paths: ["scratch-clone/"] });
+    expect(hasDirectoryEntry(nested)).toBe(true);
+    expect(canDiscard(nested)).toBe(false);
+    expect(canDiscard(merged({ dirty_paths: ["caf\uFFFD.md"] }))).toBe(false);
+  });
+
+  it("never words a directory entry as a file", () => {
+    const nested = merged({ dirty_paths: ["scratch-clone/"] });
+    expect(worktreeReason(nested)).toBe(
+      "merged as #1375 on GitHub · 1 uncommitted item (scratch-clone/)",
+    );
+    expect(
+      worktreeReason(
+        merged({ safety: { kind: "dirty", detail: 2 }, dirty_paths: ["a.md", "scratch-clone/"] }),
+      ),
+    ).toBe("merged as #1375 on GitHub · 2 uncommitted items");
+    // And a plain file entry still says file.
+    expect(worktreeReason(merged())).toMatch(/1 uncommitted file \(/);
   });
 
   it("offers a discard only when every path is visible", () => {

@@ -3320,9 +3320,19 @@ export function WorktreesPage() {
                 </li>
               ))}
             </ul>
+            {/* Ignored files are not in the list above, because git does not
+                report them, and they go too: `.env`, local config, build
+                output. The list is of what git calls changes; the
+                directory is all of it. */}
+            <p className="mt-3 text-sm text-[#e6edf3]">
+              Files git ignores in this worktree, such as local configuration, are deleted too.
+            </p>
             <p className="mt-3 text-sm text-[#f85149]">
-              This cannot be undone. The branch itself is merged and stays in git; these files
-              are not in git.
+              This cannot be undone.{" "}
+              {discarding.branch
+                ? "The branch itself is merged and stays in git; "
+                : "This checkout has no branch, and its commits are already merged; "}
+              the changes above are not in git.
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <button

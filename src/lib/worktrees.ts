@@ -364,8 +364,33 @@ export function dirtyPathsTruncated(w: Worktree): boolean {
 /// would be confirming a loss the dialog did not show, and the backend
 /// compares the list it is sent with the whole of what `git status` says,
 /// so it would refuse anyway.
+///
+/// Also refused here, on the same facts the backend refuses on, so the menu
+/// does not offer what the command will turn away (#2114 review):
+/// - a worktree with submodules: removing it deletes their git directories
+///   and any commit in them that was never pushed;
+/// - a directory entry (`dir/`): with every untracked directory expanded to
+///   its files, the only entry still ending in a slash is a nested git
+///   repository, whose commits are kept nowhere else;
+/// - a path containing U+FFFD: its name was decoded lossily, and a name
+///   that cannot be shown faithfully cannot be confirmed.
 export function canDiscard(w: Worktree): boolean {
-  return isMergedUnderEdits(w) && !dirtyPathsTruncated(w);
+  return (
+    isMergedUnderEdits(w) &&
+    !dirtyPathsTruncated(w) &&
+    w.submodules == null &&
+    !hasDirectoryEntry(w) &&
+    !(w.dirty_paths ?? []).some((p) => p.includes("\uFFFD"))
+  );
+}
+
+/// Whether any listed path is a directory rather than a file (#2114).
+///
+/// With untracked directories expanded, git still reports a nested
+/// repository as one `dir/` entry. It is not "a file", and the row must
+/// not say it is.
+export function hasDirectoryEntry(w: Worktree): boolean {
+  return (w.dirty_paths ?? []).some((p) => p.endsWith("/"));
 }
 
 /// Every facet a row answers to, for the filter bar and its predicate.
@@ -397,7 +422,12 @@ export function worktreeReason(w: Worktree): string {
     return safetyReason(w.safety);
   }
   const only = w.safety.detail === 1 && w.dirty_paths?.length === 1 ? w.dirty_paths[0] : null;
-  const edits = safetyReason(w.safety) + (only === null ? "" : ` (${only})`);
+  // "item", not "file", when an entry is a directory: `safetyReason` counts
+  // files, and a nested repository is not one.
+  const count = hasDirectoryEntry(w)
+    ? `${w.safety.detail} uncommitted item${w.safety.detail === 1 ? "" : "s"}`
+    : safetyReason(w.safety);
+  const edits = count + (only === null ? "" : ` (${only})`);
   return `${mergedBeneath(w.dirty_underlying)} · ${edits}`;
 }
 

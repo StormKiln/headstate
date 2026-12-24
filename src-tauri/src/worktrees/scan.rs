@@ -683,6 +683,9 @@ pub(crate) struct Beneath {
     /// it to a webview caps it ([`DIRTY_PATHS_CAP`]); the caller that
     /// compares it to what a user confirmed must see all of it.
     pub paths: Vec<String>,
+    /// The subset of `paths` that are untracked, for the discard gate's
+    /// nested-repository check (#2114).
+    pub untracked: Vec<String>,
 }
 
 /// [`worktree_safety`], and for a dirty tree also what is beneath it
@@ -730,6 +733,7 @@ fn verdict(
             let beneath = with_beneath.then(|| Beneath {
                 underlying: settled_safety(wt, default_branch, has_upstream, ahead),
                 paths: d.paths,
+                untracked: d.untracked,
             });
             Verdict {
                 safety: Safety::Dirty(d.count),
@@ -743,11 +747,14 @@ fn verdict(
 
 /// What `git status --porcelain` found (#2114).
 struct Dirt {
-    /// One per status line, exactly as the count always was: this is
-    /// `Dirty(n)`'s `n`, and it stays authoritative.
+    /// One per status line: this is `Dirty(n)`'s `n`, and it stays
+    /// authoritative. Always `paths.len()`.
     count: u64,
-    /// One path per status line, in git's order.
+    /// One path per status line, in git's order, with every untracked
+    /// directory EXPANDED to the files in it.
     paths: Vec<String>,
+    /// The entries of `paths` git reported as untracked (`??`).
+    untracked: Vec<String>,
 }
 
 /// Read a worktree's uncommitted state.
@@ -756,18 +763,47 @@ struct Dirt {
 /// rather than C-quoted, and a rename is two plain tokens instead of
 /// `old -> new` text to split. In that form an entry is `XY <path>` and a
 /// rename or copy is followed by one more token, its origin, which belongs
-/// to the same entry and is consumed with it: the count is therefore the
-/// number of lines the non-`-z` form printed, which is what `Dirty(n)`
-/// has always counted. A rename is listed by its NEW path.
+/// to the same entry and is consumed with it. A rename is listed by its
+/// NEW path.
+///
+/// Three flags, each there because a default hides something a discard
+/// would delete (#2114):
+///
+/// - `--untracked-files=all`. By default git collapses an untracked
+///   directory to one `docs/` entry, so a file added to it after the user
+///   confirmed still matched the confirmed list and went with it, a nested
+///   repository with commits of its own read as one anonymous entry, and
+///   the row said "1 uncommitted file (docs/)". It also overrides
+///   `status.showUntrackedFiles=no`, which would otherwise hide every
+///   untracked file from the very list the user is confirming. The cost is
+///   that `Dirty(n)` now counts those files individually: "5 uncommitted
+///   files" for a directory of five, which is what the sentence always
+///   claimed to say.
+/// - `--ignore-submodules=none`. `submodule.<name>.ignore=all` in
+///   `.gitmodules` hides a submodule's changes from plain status, and a
+///   hidden change is one the list cannot show.
 fn dirt(dir: &Path) -> Result<Dirt, String> {
-    let out = git(dir, &["status", "--porcelain", "-z"])?;
+    let out = git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
     let mut tokens = out.split('\0');
     let mut paths = Vec::new();
+    let mut untracked = Vec::new();
     while let Some(entry) = tokens.next() {
         let Some(path) = entry.get(3..).filter(|p| !p.is_empty()) else {
             continue;
         };
         paths.push(path.to_string());
+        if entry.starts_with("??") {
+            untracked.push(path.to_string());
+        }
         if matches!(entry.as_bytes()[0], b'R' | b'C') || matches!(entry.as_bytes()[1], b'R' | b'C')
         {
             tokens.next();
@@ -776,6 +812,7 @@ fn dirt(dir: &Path) -> Result<Dirt, String> {
     Ok(Dirt {
         count: paths.len() as u64,
         paths,
+        untracked,
     })
 }
 
@@ -3534,10 +3571,16 @@ fn classify(w: &mut Worktree, repo: &Path, default_branch: &str) {
     // nothing to report, and 17 of the 18 repositories here have no
     // submodules at all (#1138).
     //
-    // NOT a safety input. `git status --porcelain` already reports a
-    // dirty submodule as a ` M <path>` line, so `Safety::Dirty` below
-    // already wins and plain Remove already declines. This says WHICH
-    // kind of dirt, because the remedies differ.
+    // NOT a safety input for the verdict. `git status --porcelain` already
+    // reports a dirty submodule as a ` M <path>` line, so `Safety::Dirty`
+    // below already wins and plain Remove already declines. This says
+    // WHICH kind of dirt, because the remedies differ.
+    //
+    // It IS read by the discard gate's `submodule_blocker` (#2114), on the
+    // same fact: `git worktree remove --force` deletes a submodule's git
+    // directory and any commit in it that was never pushed, which a status
+    // line cannot show. Plain Remove declines a dirty row; Discard has to
+    // decline a submodule one for itself.
     w.submodules = crate::worktrees::submodule::read(dir);
 
     // Upstream FIRST, so its answers feed the safety check rather than
@@ -7691,9 +7734,9 @@ prunable gitdir file points to non-existent location
             "{:?}",
             w.dirty_underlying
         );
-        // git collapses an untracked directory to one entry, and so does
-        // the count: `Dirty(1)` above is this one line.
-        assert_eq!(w.dirty_paths, Some(vec!["docs/".to_string()]));
+        // The untracked directory is expanded to its file: `docs/` would
+        // hide what else is in it, and say "file" of a directory.
+        assert_eq!(w.dirty_paths, Some(vec!["docs/log.md".to_string()]));
     }
 
     /// An unmerged dirty worktree carries its own underlying verdict, so
@@ -7935,6 +7978,267 @@ prunable gitdir file points to non-existent location
         let err =
             remove_worktree_discarding(repo_s, other_wt.to_str().unwrap(), &[], None).unwrap_err();
         assert!(err.contains("not a worktree of this repository"), "{err}");
+    }
+
+    // ---- review findings on #2114 ---------------------------------------
+
+    /// A merged worktree that owns a submodule with a commit nobody
+    /// pushed: the pointer bump is merged, so the row reads merged beneath
+    /// its edits, and the status list shows the submodule as one ordinary
+    /// modified path. Returns the worktree and the submodule's local-only
+    /// commit.
+    fn merged_worktree_with_unpushed_submodule_work() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+    ) {
+        let (t, repo, wt) = squash_merged_fixture(false);
+        let sub = t.path().join("sub-origin");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_ok(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("lib.txt"), "lib\n").unwrap();
+        git_ok(&sub, &["add", "-A"]);
+        git_ok(&sub, &["commit", "-q", "-m", "lib"]);
+        git_ok(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "libs/sub",
+            ],
+        );
+        git_ok(&wt, &["commit", "-q", "-m", "add the submodule"]);
+        git_ok(&wt, &["push", "-q", "origin", "feature"]);
+        // The pointer bump is merged by ancestry.
+        git_ok(&repo, &["merge", "-q", "--no-edit", "feature"]);
+        git_ok(&repo, &["push", "-q", "origin", "main"]);
+
+        // Work inside the submodule that exists nowhere else.
+        git_ok(
+            &wt.join("libs/sub"),
+            &["commit", "-q", "--allow-empty", "-m", "local only"],
+        );
+        let local = git(&wt.join("libs/sub"), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(wt.join("notes.md"), "after the merge\n").unwrap();
+        (t, repo, wt, local)
+    }
+
+    /// F1: `git worktree remove --force` deletes the submodule git
+    /// directories, and the commit with them. The status list cannot show
+    /// that, so the gate refuses, and the commit is still there.
+    #[test]
+    fn discarding_refuses_a_worktree_with_submodule_work_and_the_commit_survives() {
+        let (_t, repo, wt, local) = merged_worktree_with_unpushed_submodule_work();
+        let row = feature_row(&repo);
+        // The premise: by status and verdict alone this row LOOKS
+        // discardable -- merged beneath, and every path listed.
+        assert!(
+            row.dirty_underlying.as_ref().is_some_and(Safety::is_safe),
+            "{:?}",
+            row.dirty_underlying
+        );
+        let listed = row.dirty_paths.clone().unwrap();
+        assert!(listed.contains(&"libs/sub".to_string()), "{listed:?}");
+
+        let err =
+            remove_worktree_discarding(repo.to_str().unwrap(), wt.to_str().unwrap(), &listed, None)
+                .unwrap_err();
+        assert!(err.contains("submodule"), "{err}");
+        assert!(wt.is_dir());
+        assert_eq!(
+            git(&wt.join("libs/sub"), &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim(),
+            local,
+            "the submodule's local-only commit must survive"
+        );
+    }
+
+    /// F1: the admin directory's `modules` is where the loss is, and it
+    /// does not need a `.gitmodules` in the tree to be there.
+    #[test]
+    fn the_submodule_check_also_reads_the_admin_modules_directory() {
+        let (_t, _repo, wt, _) = merged_worktree_with_unpushed_submodule_work();
+        assert!(submodule_blocker(&wt).is_err(), "with .gitmodules");
+        std::fs::remove_file(wt.join(".gitmodules")).unwrap();
+        let err = submodule_blocker(&wt).unwrap_err();
+        assert!(err.contains("submodule"), "without it: {err}");
+
+        // And a worktree with neither is not blocked.
+        let (_t2, _r2, clean) = squash_merged_fixture(true);
+        assert_eq!(submodule_blocker(&clean), Ok(()));
+        // Nor is an unreadable `.git` waved through.
+        let nowhere = tempfile::tempdir().unwrap();
+        assert!(submodule_blocker(nowhere.path()).is_err());
+    }
+
+    /// F1: `submodule.<name>.ignore=all` hides a submodule's changes from
+    /// plain status; the list must not be hidden by it.
+    #[test]
+    fn status_is_read_past_a_submodule_ignore_setting() {
+        let (_t, _repo, wt, _) = merged_worktree_with_unpushed_submodule_work();
+        git_ok(&wt, &["config", "submodule.libs/sub.ignore", "all"]);
+        let plain = git(&wt, &["status", "--porcelain"]).unwrap();
+        assert!(
+            !plain.contains("libs/sub"),
+            "premise: plain status hides it: {plain}"
+        );
+        assert!(dirt(&wt).unwrap().paths.contains(&"libs/sub".to_string()));
+    }
+
+    /// F2a: an untracked directory is listed file by file, so a file added
+    /// to it after the confirmation is not covered by it.
+    #[test]
+    fn a_file_added_inside_a_confirmed_untracked_directory_is_refused() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs/a.md"), "one\n").unwrap();
+        let confirmed = feature_row(&repo).dirty_paths.unwrap();
+        assert_eq!(confirmed, paths(&["docs/a.md"]));
+
+        std::fs::write(wt.join("docs/b.md"), "added after the dialog opened\n").unwrap();
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &confirmed,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("1 new"), "{err}");
+        assert!(wt.join("docs/b.md").is_file());
+    }
+
+    /// F2b: a nested repository's commits are in no other place. Git
+    /// lists it as one directory entry; the gate refuses it.
+    #[test]
+    fn discarding_refuses_an_untracked_nested_repository() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        let nested = wt.join("scratch-clone");
+        std::fs::create_dir_all(&nested).unwrap();
+        git_ok(&nested, &["init", "-q", "-b", "main"]);
+        git_ok(
+            &nested,
+            &["commit", "-q", "--allow-empty", "-m", "only here"],
+        );
+        assert_eq!(dirt(&wt).unwrap().untracked, paths(&["scratch-clone/"]));
+
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["scratch-clone/"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("nested git repository"), "{err}");
+        assert!(nested.join(".git").is_dir());
+    }
+
+    /// F3: `status.showUntrackedFiles=no` hides untracked files from plain
+    /// status. The list must not depend on it.
+    #[test]
+    fn untracked_files_are_listed_whatever_the_status_config_says() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        git_ok(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(wt.join("secret-notes.md"), "x\n").unwrap();
+        assert_eq!(
+            git(&wt, &["status", "--porcelain"]).unwrap().trim(),
+            "",
+            "premise: plain status is blind to it now"
+        );
+        let w = feature_row(&repo);
+        assert_eq!(w.safety, Safety::Dirty(1));
+        assert_eq!(w.dirty_paths, Some(paths(&["secret-notes.md"])));
+    }
+
+    /// F4: the GitHub question takes seconds. A file written while it was
+    /// out is not one the user confirmed.
+    #[test]
+    fn an_edit_made_while_github_was_being_asked_is_refused() {
+        use super::super::github::{MergedPr, Merges};
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        let head = git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        let ask = |_: &str| -> Result<Merges, String> {
+            std::fs::write(wt.join("written-during.md"), "x\n").unwrap();
+            Ok(Merges {
+                default_branch: Some("main".into()),
+                by_branch: std::collections::HashMap::from([(
+                    "feature".to_string(),
+                    vec![MergedPr {
+                        number: 9,
+                        head_oid: head.clone(),
+                        base: "main".into(),
+                    }],
+                )]),
+            })
+        };
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md"]),
+            Some(&ask),
+        )
+        .unwrap_err();
+        assert!(err.contains("1 new"), "{err}");
+        assert!(wt.join("written-during.md").is_file());
+    }
+
+    /// F4: and so is a commit made in that window, which the PR the
+    /// answer vouched for never saw.
+    #[test]
+    fn a_commit_made_while_github_was_being_asked_is_refused() {
+        use super::super::github::{MergedPr, Merges};
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        let head = git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        let ask = |_: &str| -> Result<Merges, String> {
+            commit_in(&wt, "made during the lookup");
+            Ok(Merges {
+                default_branch: Some("main".into()),
+                by_branch: std::collections::HashMap::from([(
+                    "feature".to_string(),
+                    vec![MergedPr {
+                        number: 9,
+                        head_oid: head.clone(),
+                        base: "main".into(),
+                    }],
+                )]),
+            })
+        };
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md"]),
+            Some(&ask),
+        )
+        .unwrap_err();
+        assert!(err.contains("a commit was made"), "{err}");
+        assert!(wt.join("log.md").is_file());
+    }
+
+    /// F6: equal sets are not equal lists. Two files whose names decode to
+    /// the same lossy string are two entries, and a name that needed
+    /// lossy decoding cannot be confirmed at all.
+    #[test]
+    fn the_confirmed_list_is_compared_as_a_list_and_a_lossy_name_is_refused() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(edits_match(&s(&["b", "a"]), &s(&["a", "b"])), Ok(()));
+        // A set comparison would call these equal.
+        assert!(edits_match(&s(&["a", "a"]), &s(&["a"])).is_err());
+        assert!(edits_match(&s(&["a"]), &s(&["a", "a"])).is_err());
+        let lossy = String::from_utf8_lossy(b"caf\xff.md").into_owned();
+        assert!(lossy.contains('\u{FFFD}'), "premise");
+        let err =
+            edits_match(std::slice::from_ref(&lossy), std::slice::from_ref(&lossy)).unwrap_err();
+        assert!(err.contains("cannot be confirmed"), "{err}");
     }
 
     /// Bulk removal must re-check safety PER worktree, not once for the
@@ -12780,20 +13084,34 @@ pub fn remove_worktree_forced(repo_path: &str, worktree_path: &str) -> Result<()
 ///   and the lock is never double-forced past (see `remove_worktree_forced`);
 /// - the worktree is STILL dirty. A tree that went clean has nothing to
 ///   discard and belongs to ordinary removal;
-/// - the paths `git status` reports NOW equal `confirmed_paths` as a set.
-///   The user confirmed a list; an edit made since is a file they never
-///   saw, and one that vanished means the tree is not the one they read.
-///   Either refuses, and the message says to review again;
+/// - no submodule. `git worktree remove --force` deletes the submodule git
+///   directories kept under the worktree's admin directory, and with them
+///   any submodule commit that was never pushed; without `--force` git
+///   refuses a worktree that has submodules for that reason. The status
+///   list cannot show that loss (a submodule appears as one modified path),
+///   so the gate refuses outright: see [`submodule_blocker`];
+/// - the paths `git status` reports NOW, untracked directories expanded to
+///   their files, equal `confirmed_paths` ([`edits_match`]). The user
+///   confirmed a list; an edit made since is a file they never saw, and
+///   one that vanished means the tree is not the one they read. Either
+///   refuses, and the message says to review again;
+/// - no untracked path is inside a nested repository ([`nested_repository`]):
+///   its commits are not in this worktree's git, and a list of its files
+///   does not say so;
 /// - the verdict beneath the edits is removable: `is_safe`, or, when it is
 ///   `Unmerged` or `Unpushed`, a FRESH GitHub answer through
 ///   `github::gate` -- the same strict rule `remove_worktree_asking` uses.
 ///   A commit made past the pull request's head is refused here.
 ///
-/// Only then `git worktree remove --force`, ONCE.
+/// Then, immediately before the removal, the status list and HEAD are read
+/// AGAIN and must be unchanged. The GitHub round trip above is seconds, not
+/// milliseconds, and an edit or a commit made during it would otherwise be
+/// deleted unconfirmed (#2114 review). Only then `git worktree remove
+/// --force`, ONCE.
 ///
-/// The window between the checks and the removal is not zero, and no
-/// check can close it: an edit saved in those milliseconds is lost. It is
-/// the same window `remove_worktree_forced` has, and it is why the list
+/// A window remains -- between that last read and git's removal -- and no
+/// check can close it: an edit saved in those few milliseconds is lost. It
+/// is the same window `remove_worktree_forced` has, and it is why the list
 /// in the confirmation is of what WAS there when the user looked.
 pub fn remove_worktree_discarding(
     repo_path: &str,
@@ -12810,6 +13128,8 @@ pub fn remove_worktree_discarding(
     if wt.locked.is_some() {
         return Err("locked: unlock it first -- a lock is another process's claim".into());
     }
+    let dir = Path::new(&wt.path);
+    submodule_blocker(dir)?;
 
     let (branch, has_upstream, ahead) = fresh_inputs(repo, &wt);
     let fresh = worktree_verdict(&wt, &branch, has_upstream, ahead);
@@ -12826,23 +13146,135 @@ pub fn remove_worktree_discarding(
         });
     };
 
-    let confirmed: std::collections::BTreeSet<&str> =
-        confirmed_paths.iter().map(String::as_str).collect();
-    let now: std::collections::BTreeSet<&str> = beneath.paths.iter().map(String::as_str).collect();
-    if confirmed != now {
-        return Err(format!(
-            "the uncommitted changes are not the ones you confirmed ({} new, {} gone) -- review them again",
-            now.difference(&confirmed).count(),
-            confirmed.difference(&now).count()
-        ));
-    }
+    edits_match(&beneath.paths, confirmed_paths)?;
+    nested_repository(dir, &beneath.untracked)?;
 
     if !beneath.underlying.is_safe() {
         super::github::gate(&wt, &beneath.underlying, github)?;
     }
 
+    // Read again, AFTER the only slow step. Everything above was true when
+    // it was read; the GitHub question took seconds, and the tree can have
+    // moved in them. Anything different from what was confirmed refuses.
+    let again = dirt(dir).map_err(|e| format!("could not re-read the uncommitted changes: {e}"))?;
+    edits_match(&again.paths, confirmed_paths)?;
+    nested_repository(dir, &again.untracked)?;
+    submodule_blocker(dir)?;
+    let head =
+        git(dir, &["rev-parse", "HEAD"]).map_err(|e| format!("could not re-read HEAD: {e}"))?;
+    if head.trim() != wt.head {
+        return Err("a commit was made while this was being checked -- review it again".into());
+    }
+
     log::warn!("removing {worktree_path} with its uncommitted changes, by explicit confirmation");
     run_worktree_remove(repo, &wt, true)
+}
+
+/// Refuse a worktree that has submodules (#2114).
+///
+/// `git worktree remove --force` deletes `<admin>/modules/<name>`, the git
+/// directory a linked worktree keeps for each submodule, and any commit in
+/// it that was never pushed exists nowhere else. Measured by the review:
+/// the removal succeeds and the commit is gone. Without `--force` git
+/// refuses such a worktree, which is the signal being honoured here. The
+/// status list cannot warn about it, because a submodule's unpushed work
+/// shows as one modified path, and the same path shows for a pointer
+/// bump with nothing to lose.
+///
+/// Refuses on EITHER sign, and on not being able to tell:
+/// - a `.gitmodules` in the tree, which is what `submodule::read` keys on;
+/// - a non-empty `<admin>/modules`, which is where the loss is, and which
+///   exists without a `.gitmodules` if the file was removed or never
+///   checked out;
+/// - an admin directory that cannot be located or read.
+///
+/// Wider than needed on purpose: an uninitialised submodule also refuses,
+/// and a repository with submodules never offers this. The ordinary
+/// removal and Remove anyway are unchanged.
+fn submodule_blocker(dir: &Path) -> Result<(), String> {
+    const WHY: &str = "this worktree has submodules, and removing it would delete their git \
+                       directories along with any commit that was never pushed";
+    if super::submodule::has_submodules(dir) {
+        return Err(WHY.into());
+    }
+    let gitfile = std::fs::read_to_string(dir.join(".git"))
+        .map_err(|e| format!("could not check this worktree for submodules: {e}"))?;
+    let admin = gitfile
+        .lines()
+        .find_map(|l| l.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .ok_or_else(|| {
+            "could not check this worktree for submodules: no git directory".to_string()
+        })?;
+    // `join` of an absolute path is that path; a relative one (git can
+    // write them) is relative to the worktree.
+    match std::fs::read_dir(dir.join(admin).join("modules")) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(WHY.into());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not check this worktree for submodules: {e}")),
+    }
+}
+
+/// Whether the status paths `now` are exactly the ones the user `confirmed`
+/// (#2114).
+///
+/// Compared as SORTED lists of equal length, not as sets: `git()` decodes
+/// output lossily, so two different non-UTF-8 names can read as one string,
+/// and a set would call two files one. For the same reason any path
+/// containing U+FFFD is refused outright -- a name that cannot be shown
+/// faithfully cannot be confirmed.
+fn edits_match(now: &[String], confirmed: &[String]) -> Result<(), String> {
+    if now
+        .iter()
+        .chain(confirmed)
+        .any(|p| p.contains(char::REPLACEMENT_CHARACTER))
+    {
+        return Err(
+            "a changed file's name cannot be shown as text, so it cannot be confirmed".into(),
+        );
+    }
+    let mut a: Vec<&str> = now.iter().map(String::as_str).collect();
+    let mut b: Vec<&str> = confirmed.iter().map(String::as_str).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    if a == b {
+        return Ok(());
+    }
+    let (a, b): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) =
+        (a.into_iter().collect(), b.into_iter().collect());
+    Err(format!(
+        "the uncommitted changes are not the ones you confirmed ({} new, {} gone) -- review them again",
+        a.difference(&b).count(),
+        b.difference(&a).count()
+    ))
+}
+
+/// Refuse when an untracked path lies inside a nested git repository
+/// (#2114).
+///
+/// Git does not look inside one: it lists the directory as a single
+/// untracked entry whatever commits the repository has, and those commits
+/// are in no other place. Each directory from the worktree root down to the
+/// entry, the entry itself included, is checked for a `.git` file or
+/// directory.
+fn nested_repository(dir: &Path, untracked: &[String]) -> Result<(), String> {
+    for p in untracked {
+        let mut cur = dir.to_path_buf();
+        for part in p.split('/').filter(|c| !c.is_empty()) {
+            cur.push(part);
+            if cur.is_dir() && cur.join(".git").exists() {
+                return Err(format!(
+                    "{p} is inside a nested git repository, whose commits are not kept anywhere else"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The worktree of `repo` that `worktree_path` names, from git's own

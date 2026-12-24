@@ -876,7 +876,11 @@ pub struct Worktree {
     /// authoritative, and a list shorter than `n` is a truncation the UI
     /// must qualify ("first 50 of N") and must not offer a discard over,
     /// since the user cannot confirm what they cannot see. One path per
-    /// status line: a rename is listed by its new path.
+    /// status line: a rename is listed by its new path, and an untracked
+    /// directory is listed FILE BY FILE (`status --untracked-files=all`),
+    /// so `Dirty(n)` counts those files too. The one exception is a nested
+    /// git repository, which git lists as a single `dir/` entry (a trailing
+    /// slash marks a directory, never a file).
     #[serde(default)]
     pub dirty_paths: Option<Vec<String>>,
 }
