@@ -7842,11 +7842,15 @@ prunable gitdir file points to non-existent location
 
     /// Paths survive git's quoting, and a rename is ONE entry listed by
     /// its new path, so the list never outgrows `Dirty(n)`.
+    ///
+    /// The non-ASCII `ï` is what makes plain porcelain quote the path
+    /// (`core.quotePath`). No `"` in the name: Windows refuses it as a
+    /// filename (os error 123).
     #[test]
     fn dirty_paths_are_parsed_not_quoted_and_a_rename_is_one_entry() {
         let (_t, _repo, wt) = squash_merged_fixture(true);
         git_ok(&wt, &["mv", "feature.txt", "renamed feature.txt"]);
-        std::fs::write(wt.join("na\u{ef}ve \"quoted\".txt"), "x\n").unwrap();
+        std::fs::write(wt.join("na\u{ef}ve name.txt"), "x\n").unwrap();
 
         let d = dirty_listing(&wt).unwrap();
         assert_eq!(dirty_count(&wt), Ok(2), "{:?}", d.paths);
@@ -7855,7 +7859,7 @@ prunable gitdir file points to non-existent location
         assert_eq!(
             got,
             vec![
-                "na\u{ef}ve \"quoted\".txt".to_string(),
+                "na\u{ef}ve name.txt".to_string(),
                 "renamed feature.txt".to_string(),
             ]
         );
