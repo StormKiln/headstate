@@ -231,7 +231,10 @@ pub fn assess(repo_path: &str, worktree_path: &str, branch: &str) -> Assessment 
     // No `else`: `subjects` stays `None`, which is what a failed `git
     // log` is. An empty `Vec` would say "this branch has no commits".
 
-    if let Ok(status) = git(dir, &["status", "--porcelain"]) {
+    // `--untracked-files=normal` is explicit so a user's
+    // `status.showUntrackedFiles=no` cannot make this count disagree with
+    // the `Dirty(n)` the scan reports (#2114).
+    if let Ok(status) = git(dir, &["status", "--porcelain", "--untracked-files=normal"]) {
         a.uncommitted = Some(status.lines().filter(|l| !l.trim().is_empty()).count() as u64);
     }
     // No `else` here either, and that is now safe: `uncommitted` stays

@@ -763,14 +763,24 @@ fn verdict(
 
 /// How many entries `git status` reports: `Dirty(n)`'s `n`.
 ///
-/// The DEFAULT listing, so the count reads as it always has -- an untracked
-/// directory is one entry, and the user's `status.showUntrackedFiles` is
-/// honoured. The acceptance of #2114 is that an unmerged dirty row reads
-/// exactly as before. The one change is `--ignore-submodules=none`, so a
-/// `submodule.<name>.ignore=all` cannot make a submodule with new commits
-/// read as clean. `assess.rs` counts plain status lines and agrees with it.
+/// The default listing, so the count reads as it always has -- an untracked
+/// directory is one entry. The acceptance of #2114 is that an unmerged
+/// dirty row reads exactly as before for anyone who has not set
+/// `status.showUntrackedFiles`.
+///
+/// Two flags are explicit, because each hides something that ordinary
+/// Remove would delete:
+/// - `--untracked-files=normal`. With `status.showUntrackedFiles=no` plain
+///   status is blind to untracked files, a tree whose only changes are
+///   untracked counts 0 and reads Safe, and Remove deletes them -- while
+///   the discard error sends users to "remove it normally" (#2114 review).
+/// - `--ignore-submodules=none`, so a `submodule.<name>.ignore=all` cannot
+///   make a submodule with new commits read as clean.
+///
+/// `assess.rs` passes the same `--untracked-files=normal` so the two counts
+/// agree.
 fn dirty_count(dir: &Path) -> Result<u64, String> {
-    Ok(status_entries(dir, false)?.paths.len() as u64)
+    Ok(status_entries(dir, "normal")?.paths.len() as u64)
 }
 
 /// What `git status` lists, with every untracked directory EXPANDED
@@ -785,7 +795,7 @@ fn dirty_count(dir: &Path) -> Result<u64, String> {
 /// untracked file from the very list the user is confirming. Its length
 /// can exceed `Dirty(n)`; the UI compares with `dirty_paths_total`.
 fn dirty_listing(dir: &Path) -> Result<Listing, String> {
-    status_entries(dir, true)
+    status_entries(dir, "all")
 }
 
 /// A parsed `git status` listing.
@@ -808,12 +818,18 @@ struct Listing {
 /// `--ignore-submodules=none` always: `submodule.<name>.ignore=all` in
 /// `.gitmodules` hides a submodule's changes from plain status, and a
 /// hidden change is one neither the count nor the list can show.
-fn status_entries(dir: &Path, expand_untracked: bool) -> Result<Listing, String> {
-    let mut args = vec!["status", "--porcelain", "-z", "--ignore-submodules=none"];
-    if expand_untracked {
-        args.push("--untracked-files=all");
-    }
-    let out = git(dir, &args)?;
+fn status_entries(dir: &Path, untracked_files: &str) -> Result<Listing, String> {
+    let untracked_flag = format!("--untracked-files={untracked_files}");
+    let out = git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignore-submodules=none",
+            &untracked_flag,
+        ],
+    )?;
     let mut tokens = out.split('\0');
     let mut paths = Vec::new();
     let mut untracked = Vec::new();
@@ -8216,8 +8232,9 @@ prunable gitdir file points to non-existent location
     }
 
     /// F3: `status.showUntrackedFiles=no` hides untracked files from plain
-    /// status, and the COUNT honours that (R2). The LIST must not: it is
-    /// what the user confirms, and the gate compares it.
+    /// status. Neither the COUNT nor the LIST may depend on it: the count
+    /// is what keeps ordinary Remove from deleting them, and the list is
+    /// what the user confirms and the gate compares.
     #[test]
     fn untracked_files_are_listed_whatever_the_status_config_says() {
         let (_t, repo, wt) = squash_merged_fixture(true);
@@ -8230,7 +8247,11 @@ prunable gitdir file points to non-existent location
             "premise: plain status is blind to the untracked file"
         );
         let w = feature_row(&repo);
-        assert_eq!(w.safety, Safety::Dirty(1), "the count honours the setting");
+        assert_eq!(
+            w.safety,
+            Safety::Dirty(2),
+            "the count sees the untracked file the setting hides"
+        );
         assert_eq!(
             w.dirty_paths,
             Some(paths(&["feature.txt", "secret-notes.md"]))
@@ -8247,6 +8268,29 @@ prunable gitdir file points to non-existent location
         )
         .unwrap_err();
         assert!(err.contains("1 new"), "{err}");
+        assert!(wt.join("secret-notes.md").is_file());
+    }
+
+    /// S1: with `status.showUntrackedFiles=no` a tree whose ONLY change is
+    /// one untracked file used to count 0 and read Safe, and ordinary
+    /// Remove deleted the file.
+    #[test]
+    fn an_only_untracked_file_is_dirty_whatever_the_status_config_says() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        git_ok(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(wt.join("secret-notes.md"), "x\n").unwrap();
+        assert_eq!(
+            git(&wt, &["status", "--porcelain"]).unwrap().trim(),
+            "",
+            "premise: plain status is blind to it"
+        );
+        let w = feature_row(&repo);
+        assert_eq!(w.safety, Safety::Dirty(1), "not Safe");
+        assert!(!w.safety.is_safe());
+        assert_eq!(w.dirty_paths, Some(paths(&["secret-notes.md"])));
+        // Ordinary Remove refuses rather than deleting it.
+        let err = remove_worktree(repo.to_str().unwrap(), wt.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("uncommitted"), "{err}");
         assert!(wt.join("secret-notes.md").is_file());
     }
 

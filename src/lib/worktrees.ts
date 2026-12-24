@@ -387,6 +387,9 @@ export function canDiscard(w: Worktree): boolean {
   return (
     isMergedUnderEdits(w) &&
     !dirtyPathsTruncated(w) &&
+    // A race can leave Dirty(n > 0) with an empty list; a dialog that lists
+    // nothing confirms nothing.
+    (w.dirty_paths_total ?? 0) > 0 &&
     w.submodules == null &&
     w.discard_blocker == null &&
     !hasDirectoryEntry(w) &&

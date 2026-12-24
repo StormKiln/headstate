@@ -180,6 +180,12 @@ describe("a dirty worktree over a merged branch", () => {
     expect(canDiscard(w)).toBe(false);
   });
 
+  it("is not offered over an empty list, which a race can leave beside Dirty(n)", () => {
+    const empty = merged({ dirty_paths: [], dirty_paths_total: 0 });
+    expect(dirtyPathsTruncated(empty)).toBe(false);
+    expect(canDiscard(empty)).toBe(false);
+  });
+
   it("is not offered when the backend names a blocker", () => {
     expect(canDiscard(merged({ discard_blocker: "this worktree has submodules" }))).toBe(false);
     expect(canDiscard(merged({ discard_blocker: null }))).toBe(true);
