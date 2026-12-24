@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { matchesWorktreeFilters, worktreeFiltersActive } from "./worktrees";
+import {
+  canDiscard,
+  DIRTY_MERGED_FACET,
+  dirtyPathsTruncated,
+  isMergedUnderEdits,
+  isSafe,
+  matchesWorktreeFilters,
+  safetyReason,
+  worktreeFacets,
+  worktreeFiltersActive,
+  worktreeReason,
+} from "./worktrees";
 import type { Worktree } from "../types/pr";
 
 const wt = (over: Partial<Worktree> = {}): Worktree => ({
@@ -122,5 +133,110 @@ describe("worktreeFiltersActive", () => {
     expect(worktreeFiltersActive({ safety: ["safe"] })).toBe(true);
     expect(worktreeFiltersActive({ worktreeQuery: "x" })).toBe(true);
     expect(worktreeFiltersActive({ occupiedOnly: true })).toBe(true);
+  });
+});
+
+/// #2114: a dirty worktree whose branch merged.
+describe("a dirty worktree over a merged branch", () => {
+  const merged = (over: Partial<Worktree> = {}) =>
+    wt({
+      safety: { kind: "dirty", detail: 1 },
+      dirty_underlying: { kind: "merged_as_pr", detail: 1375 },
+      dirty_paths: ["docs/work/x/README.md"],
+      ...over,
+    });
+
+  it("reads the merge, the count and the single path", () => {
+    expect(worktreeReason(merged())).toBe(
+      "merged as #1375 on GitHub · 1 uncommitted file (docs/work/x/README.md)",
+    );
+  });
+
+  it("reads a count, not the paths, for more than one", () => {
+    expect(
+      worktreeReason(
+        merged({ safety: { kind: "dirty", detail: 3 }, dirty_paths: ["a", "b", "c"] }),
+      ),
+    ).toBe("merged as #1375 on GitHub · 3 uncommitted files");
+  });
+
+  it("names the evidence the clean row would, minus its safe-to-delete tail", () => {
+    // The row is NOT safe to delete: it has edits. Every merged kind's own
+    // reason ends in that tail or has none, and the tail must never reach
+    // a dirty row.
+    const kinds = [
+      { kind: "safe" },
+      { kind: "merged_upstream_deleted" },
+      { kind: "merged_no_upstream" },
+      { kind: "detached_merged", detail: "detached at v1.0.0" },
+      { kind: "merged_as_pr", detail: 7 },
+    ] as const;
+    for (const under of kinds) {
+      expect(isSafe(under), under.kind).toBe(true);
+      const w = merged({ dirty_underlying: under });
+      expect(worktreeReason(w), under.kind).not.toMatch(/safe to delete/);
+      expect(worktreeReason(w), under.kind).toMatch(/^merged/);
+      expect(worktreeReason(w), under.kind).toMatch(/1 uncommitted file/);
+    }
+  });
+
+  it("leaves every other row exactly as safetyReason says", () => {
+    const rows: Worktree[] = [
+      wt({ safety: { kind: "dirty", detail: 2 }, dirty_underlying: { kind: "unmerged" } }),
+      wt({ safety: { kind: "dirty", detail: 2 }, dirty_underlying: null }),
+      wt({ safety: { kind: "dirty", detail: 2 } }),
+      wt({ safety: { kind: "dirty", detail: 2 }, dirty_underlying: { kind: "empty" } }),
+      wt({ safety: { kind: "safe" } }),
+      wt({ safety: { kind: "unmerged" } }),
+      // A clean row never reads a stale dirty_underlying.
+      wt({ safety: { kind: "unmerged" }, dirty_underlying: { kind: "safe" } }),
+    ];
+    for (const w of rows) expect(worktreeReason(w)).toBe(safetyReason(w.safety));
+  });
+
+  it("is under both the Uncommitted facet and its own", () => {
+    expect(worktreeFacets(merged())).toEqual(["dirty", DIRTY_MERGED_FACET]);
+    expect(worktreeFacets(wt({ safety: { kind: "dirty", detail: 1 } }))).toEqual(["dirty"]);
+    const f = { safety: [DIRTY_MERGED_FACET] };
+    expect(matchesWorktreeFilters(merged(), f, none)).toBe(true);
+    // Not an unmerged dirty row, not a clean merged one, not one whose
+    // underlying was never computed.
+    expect(
+      matchesWorktreeFilters(merged({ dirty_underlying: { kind: "unmerged" } }), f, none),
+    ).toBe(false);
+    expect(matchesWorktreeFilters(merged({ dirty_underlying: null }), f, none)).toBe(false);
+    expect(matchesWorktreeFilters(wt({ safety: { kind: "safe" } }), f, none)).toBe(false);
+    // And the plain Uncommitted facet still takes it.
+    expect(matchesWorktreeFilters(merged(), { safety: ["dirty"] }, none)).toBe(true);
+  });
+
+  it("is never removable on its own: the verdict that governs stays dirty", () => {
+    expect(isSafe(merged().safety)).toBe(false);
+    expect(isMergedUnderEdits(merged())).toBe(true);
+  });
+
+  it("is not merged when the lock sits beneath the edits", () => {
+    const locked = {
+      kind: "locked",
+      detail: { reason: "held", age_days: 1, holder_running: null, underlying: { kind: "safe" } },
+    } as const;
+    expect(isMergedUnderEdits(merged({ dirty_underlying: locked }))).toBe(false);
+    expect(canDiscard(merged({ dirty_underlying: locked }))).toBe(false);
+  });
+
+  it("offers a discard only when every path is visible", () => {
+    expect(canDiscard(merged())).toBe(true);
+    // 63 edits, 50 listed: a sample, not something to confirm.
+    const sample = merged({
+      safety: { kind: "dirty", detail: 63 },
+      dirty_paths: Array.from({ length: 50 }, (_, i) => `f${i}`),
+    });
+    expect(dirtyPathsTruncated(sample)).toBe(true);
+    expect(canDiscard(sample)).toBe(false);
+    // No list at all is not an empty list.
+    expect(dirtyPathsTruncated(merged({ dirty_paths: null }))).toBe(true);
+    expect(canDiscard(merged({ dirty_paths: undefined }))).toBe(false);
+    // Not dirty, nothing to discard.
+    expect(canDiscard(wt({ safety: { kind: "safe" } }))).toBe(false);
   });
 });

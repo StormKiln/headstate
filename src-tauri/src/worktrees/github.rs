@@ -33,8 +33,11 @@
 //! by default:
 //!
 //! - only a row the offline pass called `Unmerged` or `Unpushed` is a
-//!   candidate ([`upgradeable`]); dirty, in-progress and locked rows are
-//!   decided before either of those and are never asked about;
+//!   candidate ([`upgradeable`]); in-progress and locked rows are decided
+//!   before either of those and are never asked about. A DIRTY row is
+//!   asked about only when what lies beneath its edits
+//!   (`Worktree::dirty_underlying`) is one of those two, and the answer is
+//!   written THERE: the row stays `Dirty` and stays unremovable (#2114);
 //! - the pull request must be `MERGED` (the query filters to it) and its
 //!   base must be the repository's default branch as GitHub names it;
 //! - the worktree's HEAD must BE the PR's `headRefOid`, or be an ancestor
@@ -105,7 +108,9 @@ pub type Ask<'a> = &'a dyn Fn(&str) -> Result<Merges, String>;
 /// check that would have rescued it is the one that decays. Both are
 /// only reached for a clean, unlocked tree with no operation in progress,
 /// because `worktree_safety` returns those first -- which is what keeps a
-/// dirty worktree from ever becoming removable here.
+/// dirty worktree from ever becoming removable here. A dirty row's
+/// `dirty_underlying` is the same verdict taken on the committed HEAD, and
+/// is judged by this same function (#2114).
 pub fn upgradeable(s: &Safety) -> bool {
     matches!(s, Safety::Unmerged | Safety::Unpushed(_))
 }
@@ -148,20 +153,46 @@ pub fn qualifying_pr(dir: &Path, head: &str, branch: &str, merges: &Merges) -> O
         .max()
 }
 
+/// Whether GitHub's record could change what this row says: its verdict is
+/// upgradeable, or it is `Dirty` over an upgradeable `dirty_underlying`
+/// (#2114).
+///
+/// The dirty arm is the whole of #2114's reach into this module, and it is
+/// narrow on purpose. `Dirty` itself is never upgradeable -- the edits are
+/// the fact that survives a merge -- so the question is about what is
+/// BENEATH them. A dirty row with no `dirty_underlying` (not computed) or
+/// with one that is `Locked`, `Empty`, `Unknown` and so on is not asked
+/// about: absent is not unmerged.
+fn askable(w: &Worktree) -> bool {
+    !w.is_main
+        && !w.branch.is_empty()
+        && (upgradeable(&w.safety)
+            || (matches!(w.safety, Safety::Dirty(_))
+                && w.dirty_underlying.as_ref().is_some_and(upgradeable)))
+}
+
 /// Upgrade every row the rule vouches for, returning which ones moved.
 ///
-/// Touches only [`upgradeable`] rows, and only ever sets
+/// Touches only [`askable`] rows, and only ever sets
 /// `Safety::MergedAsPr` -- there is no path from here to a lesser
 /// verdict, so a wrong or partial answer can at worst leave a row as the
 /// offline pass left it.
+///
+/// For a `Dirty` row the `MergedAsPr` goes into `dirty_underlying` and
+/// `safety` stays `Dirty` (#2114): the row reads "merged as #N, with
+/// uncommitted edits" and `is_safe` stays false.
 pub fn apply(rows: &mut [Worktree], merges: &Merges) -> Vec<usize> {
     let mut changed = Vec::new();
     for (i, w) in rows.iter_mut().enumerate() {
-        if w.is_main || w.branch.is_empty() || !upgradeable(&w.safety) {
+        if !askable(w) {
             continue;
         }
         if let Some(n) = qualifying_pr(Path::new(&w.path), &w.head, &w.branch, merges) {
-            w.safety = Safety::MergedAsPr(n);
+            if upgradeable(&w.safety) {
+                w.safety = Safety::MergedAsPr(n);
+            } else {
+                w.dirty_underlying = Some(Safety::MergedAsPr(n));
+            }
             changed.push(i);
         }
     }
@@ -172,7 +203,7 @@ pub fn apply(rows: &mut [Worktree], merges: &Merges) -> Vec<usize> {
 pub fn candidates(rows: &[Worktree]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     rows.iter()
-        .filter(|w| !w.is_main && !w.branch.is_empty() && upgradeable(&w.safety))
+        .filter(|w| askable(w))
         .filter(|w| seen.insert(w.branch.clone()))
         .map(|w| w.branch.clone())
         .collect()
@@ -390,7 +421,9 @@ pub fn blocking_ask(
 ///
 /// Called only after the offline gate has refused with `offline`. Every
 /// refusal other than `Unmerged`/`Unpushed` is returned unchanged without
-/// asking anything. When GitHub cannot be asked the message SAYS so,
+/// asking anything. `remove_worktree_discarding` (#2114) passes the
+/// verdict BENEATH a dirty tree's edits as `offline`; a `Dirty` verdict
+/// itself is still never a question. When GitHub cannot be asked the message SAYS so,
 /// rather than presenting the offline refusal as GitHub's answer.
 pub fn gate(wt: &Worktree, offline: &Safety, github: Option<Ask<'_>>) -> Result<(), String> {
     let refuse = || Err(format!("not safe to remove: {}", offline.reason()));
@@ -646,6 +679,66 @@ mod tests {
             assert_eq!(rows[0].safety, s);
         }
         assert!(candidates(&[row(&wt, &head, Safety::Dirty(1))]).is_empty());
+    }
+
+    /// The #2114 reach: a DIRTY row over an upgradeable verdict is asked
+    /// about, and the answer lands in `dirty_underlying` while `safety`
+    /// stays `Dirty`. Run through the real classification of the
+    /// reported fixture, not a hand-built row.
+    #[test]
+    fn a_dirty_row_is_upgraded_underneath_and_stays_dirty() {
+        let (_t, repo, wt, head) = decayed_squash();
+        std::fs::write(wt.join("log.md"), "written after the merge\n").unwrap();
+        let mut rows = crate::worktrees::scan::classify_repo(repo.to_str().unwrap()).unwrap();
+        let i = rows.iter().position(|w| w.branch == "feature").unwrap();
+        assert_eq!(rows[i].safety, Safety::Dirty(1));
+        assert_eq!(rows[i].dirty_underlying, Some(Safety::Unmerged));
+        assert_eq!(candidates(&rows), vec!["feature".to_string()]);
+
+        let m = merges("main", "feature", vec![pr(7, &head, "main")]);
+        assert_eq!(apply(&mut rows, &m), vec![i]);
+        assert_eq!(rows[i].safety, Safety::Dirty(1), "Dirty still governs");
+        assert!(!rows[i].safety.is_safe());
+        assert_eq!(rows[i].dirty_underlying, Some(Safety::MergedAsPr(7)));
+    }
+
+    /// A dirty row is a candidate ONLY when what is beneath it is
+    /// upgradeable: not computed, locked, empty, unknown and already
+    /// merged are all left alone, and a PR that would qualify moves none.
+    #[test]
+    fn a_dirty_row_is_asked_about_only_over_an_upgradeable_verdict() {
+        let (_t, _repo, wt, head) = decayed_squash();
+        let m = merges("main", "feature", vec![pr(7, &head, "main")]);
+        let dirty = |under: Option<Safety>| Worktree {
+            dirty_underlying: under,
+            ..row(&wt, &head, Safety::Dirty(1))
+        };
+        for under in [
+            None,
+            Some(Safety::Empty),
+            Some(Safety::Safe),
+            Some(Safety::MergedAsPr(3)),
+            Some(Safety::Unknown("git failed".into())),
+            Some(Safety::NeverPushed),
+        ] {
+            let rows = vec![dirty(under.clone())];
+            assert!(candidates(&rows).is_empty(), "{under:?}");
+            let mut rows = rows;
+            assert!(apply(&mut rows, &m).is_empty(), "{under:?}");
+            assert_eq!(rows[0].dirty_underlying, under);
+        }
+        for under in [Safety::Unmerged, Safety::Unpushed(2)] {
+            assert_eq!(
+                candidates(&[dirty(Some(under.clone()))]),
+                vec!["feature".to_string()],
+                "{under:?}"
+            );
+        }
+        // A PR that does not qualify (a commit past its head) changes nothing.
+        let stale = merges("main", "feature", vec![pr(7, &"a".repeat(40), "main")]);
+        let mut rows = vec![dirty(Some(Safety::Unmerged))];
+        assert!(apply(&mut rows, &stale).is_empty());
+        assert_eq!(rows[0].dirty_underlying, Some(Safety::Unmerged));
     }
 
     /// A network-supplied `headRefOid` that is not a commit id is never

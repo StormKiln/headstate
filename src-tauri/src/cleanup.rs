@@ -707,6 +707,8 @@ mod tests {
                 submodules: None,
                 locked: None,
                 prunable: None,
+                dirty_underlying: None,
+                dirty_paths: None,
             }
         }
 

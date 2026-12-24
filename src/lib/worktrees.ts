@@ -308,8 +308,9 @@ export function matchesWorktreeFilters(
 ): boolean {
   if (w.is_main) return true;
 
-  if (f.safety && f.safety.length > 0 && !f.safety.includes(w.safety.kind)) {
-    return false;
+  if (f.safety && f.safety.length > 0) {
+    const facets = worktreeFacets(w);
+    if (!f.safety.some((k) => facets.includes(k))) return false;
   }
 
   if (f.occupiedOnly && !isOccupied(w.path)) return false;
@@ -325,6 +326,79 @@ export function matchesWorktreeFilters(
   }
 
   return true;
+}
+
+/// The facet that selects a dirty worktree whose branch has merged
+/// (#2114).
+///
+/// Not a `Safety` kind: it is a SUBSET of `dirty`, and it lives in the
+/// same `filters.safety` list as the kinds so the bar, the persisted
+/// filter and `worktreeFiltersActive` need no second axis.
+export const DIRTY_MERGED_FACET = "dirty_merged";
+
+/// Whether this row is dirty over a merged branch: the only uncommitted
+/// edits stand between it and being removable (#2114).
+///
+/// `dirty_underlying` is the scan's snapshot, so this is DISPLAY and the
+/// facet; the discard command re-derives the same thing fresh. An absent
+/// `dirty_underlying` is "not computed" and is not merged -- absent is not
+/// zero, in either direction.
+export function isMergedUnderEdits(w: Worktree): boolean {
+  return w.safety.kind === "dirty" && w.dirty_underlying != null && isSafe(w.dirty_underlying);
+}
+
+/// Whether the path list is shorter than the count it explains (#2114).
+///
+/// The list is capped by the backend, so a shorter list is a sample. A
+/// missing list on a dirty row counts as truncated: nothing is known about
+/// which files, which is not the same as there being none.
+export function dirtyPathsTruncated(w: Worktree): boolean {
+  if (w.safety.kind !== "dirty") return false;
+  return w.dirty_paths == null || w.dirty_paths.length < w.safety.detail;
+}
+
+/// Whether "Discard changes and remove" may be offered (#2114).
+///
+/// Merged beneath the edits AND the user can see every one of them. A
+/// truncated list refuses: confirming "these 50 files" over a tree with 63
+/// would be confirming a loss the dialog did not show, and the backend
+/// compares the list it is sent with the whole of what `git status` says,
+/// so it would refuse anyway.
+export function canDiscard(w: Worktree): boolean {
+  return isMergedUnderEdits(w) && !dirtyPathsTruncated(w);
+}
+
+/// Every facet a row answers to, for the filter bar and its predicate.
+export function worktreeFacets(w: Worktree): string[] {
+  return isMergedUnderEdits(w) ? [w.safety.kind, DIRTY_MERGED_FACET] : [w.safety.kind];
+}
+
+/// The merged half of a dirty row's reason: what `safetyReason` says of
+/// the verdict beneath, without its "safe to delete" tail (#2114).
+///
+/// Taken from `safetyReason` rather than re-worded so the evidence names
+/// ("merged as #N on GitHub", "merged; upstream deleted") cannot drift
+/// from the ones a clean row uses. The tail is cut because it would be a
+/// false sentence here: the row is NOT safe to delete, it has edits.
+function mergedBeneath(s: Safety): string {
+  return safetyReason(s).replace(/ — safe to delete$/, "");
+}
+
+/// The row's reason, with what is beneath a dirty row's edits (#2114).
+///
+/// "merged as #7 on GitHub · 1 uncommitted file (docs/log.md)": the merge
+/// first, because it is what the row could not say before, then the
+/// edits, with the path when there is exactly one and it is known. More
+/// than one reads as a count; the list is in the discard confirmation, not
+/// crammed into a cell that truncates. Every other row, dirty or not, reads
+/// exactly as `safetyReason` has always said.
+export function worktreeReason(w: Worktree): string {
+  if (!isMergedUnderEdits(w) || w.safety.kind !== "dirty" || w.dirty_underlying == null) {
+    return safetyReason(w.safety);
+  }
+  const only = w.safety.detail === 1 && w.dirty_paths?.length === 1 ? w.dirty_paths[0] : null;
+  const edits = safetyReason(w.safety) + (only === null ? "" : ` (${only})`);
+  return `${mergedBeneath(w.dirty_underlying)} · ${edits}`;
 }
 
 /// Whether any worktree filter is currently narrowing the list.

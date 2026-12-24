@@ -22,6 +22,7 @@ function open(props: Partial<Parameters<typeof WorktreeKebab>[0]> = {}) {
     onForget: vi.fn(),
     onRemove: vi.fn(),
     onForce: vi.fn(),
+    onDiscard: vi.fn(),
     onUnlock: vi.fn(),
   };
   render(<WorktreeKebab worktree={wt} assessed {...handlers} {...props} />);
@@ -91,6 +92,7 @@ describe("WorktreeKebab is not clipped by its container", () => {
       onForget: vi.fn(),
       onRemove: vi.fn(),
       onForce: vi.fn(),
+      onDiscard: vi.fn(),
       onUnlock: vi.fn(),
     };
     const onRowClick = vi.fn();
@@ -133,5 +135,77 @@ describe("WorktreeKebab is not clipped by its container", () => {
     renderInClippingList();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  });
+});
+
+/// "Discard changes and remove" (#2114): offered only over a merged branch
+/// whose uncommitted edits are all listed, and routed to its own handler.
+describe("WorktreeKebab and discarding uncommitted edits", () => {
+  const mergedDirty: Worktree = {
+    ...wt,
+    safety: { kind: "dirty", detail: 1 },
+    dirty_underlying: { kind: "merged_as_pr", detail: 1375 },
+    dirty_paths: ["docs/work/x/README.md"],
+  };
+
+  it("offers it on a dirty row that merged, and calls onDiscard, not onForce", () => {
+    const h = open({ worktree: mergedDirty });
+    fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+    expect(h.onDiscard).toHaveBeenCalledWith(mergedDirty);
+    expect(h.onForce).not.toHaveBeenCalled();
+  });
+
+  it("states the row's reason beneath the label", () => {
+    open({ worktree: mergedDirty });
+    expect(
+      screen.getByText(
+        "merged as #1375 on GitHub · 1 uncommitted file (docs/work/x/README.md)",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("is absent on an unmerged dirty row, which reads and acts as before", () => {
+    open({
+      worktree: {
+        ...wt,
+        safety: { kind: "dirty", detail: 1 },
+        dirty_underlying: { kind: "unmerged" },
+        dirty_paths: ["a.md"],
+      },
+    });
+    expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: /remove worktree/i })).toBeTruthy();
+  });
+
+  it("is absent when the underlying verdict was not computed", () => {
+    open({
+      worktree: { ...wt, safety: { kind: "dirty", detail: 1 }, dirty_underlying: null, dirty_paths: ["a.md"] },
+    });
+    expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+  });
+
+  it("is absent when the path list is truncated, because it cannot be confirmed", () => {
+    open({
+      worktree: { ...mergedDirty, safety: { kind: "dirty", detail: 63 }, dirty_paths: ["a.md"] },
+    });
+    expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+  });
+
+  it("is absent on a dirty, locked row, whose underlying verdict is the lock", () => {
+    open({
+      worktree: {
+        ...mergedDirty,
+        dirty_underlying: {
+          kind: "locked",
+          detail: {
+            reason: "held",
+            age_days: 1,
+            holder_running: null,
+            underlying: { kind: "safe" },
+          },
+        },
+      },
+    });
+    expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
   });
 });

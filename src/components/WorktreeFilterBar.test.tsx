@@ -1,7 +1,8 @@
+import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { WORKTREE_FACETS } from "./WorktreeFilterBar";
-import { safetyReason } from "@/lib/worktrees";
-import type { Safety } from "@/types/pr";
+import { WORKTREE_FACETS, WorktreeFilterBar } from "./WorktreeFilterBar";
+import { DIRTY_MERGED_FACET, safetyReason, worktreeReason } from "@/lib/worktrees";
+import type { Safety, Worktree } from "@/types/pr";
 
 /// Every verdict `Safety` can carry, as the type declares them.
 ///
@@ -30,7 +31,10 @@ describe("the worktree facet list", () => {
   it("offers only verdicts that Safety actually carries", () => {
     // A facet for a verdict that does not exist is a button that can
     // only ever empty the list.
+    // `dirty_merged` is the one deliberate exception (#2114): a subset of
+    // `dirty`, not a verdict, selected through `worktreeFacets`.
     for (const f of WORKTREE_FACETS) {
+      if (f.kind === DIRTY_MERGED_FACET) continue;
       expect(ALL_KINDS, f.kind).toContain(f.kind);
     }
   });
@@ -75,5 +79,60 @@ describe("the worktree facet list", () => {
       const word = facet!.label.split(" ")[0].toLowerCase();
       expect(safetyReason(safety).toLowerCase(), kind).toContain(word);
     }
+  });
+});
+
+/// "Merged, uncommitted" (#2114): counted and worded like the others.
+describe("the Merged, uncommitted facet", () => {
+  const row = (over: Partial<Worktree>): Worktree => ({
+    path: "/code/proj-a",
+    branch: "feature",
+    head: "abc",
+    size_bytes: 1,
+    safety: { kind: "dirty", detail: 1 },
+    is_main: false,
+    merged_at: null,
+    upstream: null,
+    last_commit: null,
+    ...over,
+  });
+  const mergedDirty = row({
+    dirty_underlying: { kind: "merged_as_pr", detail: 7 },
+    dirty_paths: ["a.md"],
+  });
+
+  it("is offered once, after Uncommitted, and distinct from every other label", () => {
+    const kinds = WORKTREE_FACETS.map((f) => f.kind);
+    expect(kinds.indexOf(DIRTY_MERGED_FACET)).toBe(kinds.indexOf("dirty") + 1);
+    expect(WORKTREE_FACETS.find((f) => f.kind === DIRTY_MERGED_FACET)?.label).toBe(
+      "Merged, uncommitted",
+    );
+  });
+
+  it("agrees with what the row says: both words appear in the reason", () => {
+    const reason = worktreeReason(mergedDirty).toLowerCase();
+    expect(reason).toContain("merged");
+    expect(reason).toContain("uncommitted");
+  });
+
+  it("counts the dirty rows that merged, and the plain Uncommitted facet counts them too", () => {
+    const rows = [
+      mergedDirty,
+      row({ path: "/code/proj-b", dirty_underlying: { kind: "unmerged" }, dirty_paths: ["b"] }),
+      row({ path: "/code/proj-c", dirty_underlying: null }),
+    ];
+    render(<WorktreeFilterBar rows={rows} occupiedCount={0} />);
+    expect(screen.getByRole("button", { name: "Merged, uncommitted (1)" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Uncommitted (3)" })).toBeTruthy();
+  });
+
+  it("is not offered when no row qualifies", () => {
+    render(
+      <WorktreeFilterBar
+        rows={[row({ dirty_underlying: { kind: "unmerged" }, dirty_paths: ["b"] })]}
+        occupiedCount={0}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /merged, uncommitted/i })).toBeNull();
   });
 });

@@ -834,6 +834,12 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("remove_worktree", Class::Destructive),
     ("remove_worktrees", Class::Destructive),
     ("remove_worktree_forced", Class::Destructive),
+    // Deletes a worktree together with its uncommitted edits (#2114), so
+    // it is Destructive however narrow its gate is: the edits are gone and
+    // cannot be recovered. The gate re-proves, fresh, that the branch
+    // beneath them merged and that the edits are exactly the confirmed
+    // list; none of that makes the deletion recoverable.
+    ("remove_worktree_discarding", Class::Destructive),
     ("remove_artifacts", Class::Destructive),
     ("remove_venvs", Class::Destructive),
     ("remove_orphan", Class::Destructive),
@@ -1583,6 +1589,13 @@ async fn call(
             app.clone(),
             a.get("repoPath")?,
             a.get("worktreePath")?,
+        )
+        .await),
+        "remove_worktree_discarding" => res(commands::remove_worktree_discarding(
+            app.clone(),
+            a.get("repoPath")?,
+            a.get("worktreePath")?,
+            a.get("confirmedPaths")?,
         )
         .await),
         "unlock_worktree" => {

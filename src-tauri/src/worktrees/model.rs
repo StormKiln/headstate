@@ -837,7 +837,52 @@ pub struct Worktree {
     /// No inner Option: git always supplies a reason on this line.
     #[serde(default)]
     pub prunable: Option<String>,
+    /// What this worktree would read as with its uncommitted edits set
+    /// aside: the lock, push and merge checks that `Dirty` returns ahead
+    /// of, run against the committed HEAD (#2114).
+    ///
+    /// Modelled on `Lock::underlying` (#775), and for the same reason: the
+    /// verdict that governs the button (`Dirty`) hid a fact the reader
+    /// needed. Measured on one repository, 15 of 25 worktrees were
+    /// squash-merged pull requests each carrying a single uncommitted
+    /// work-log edit, and every one read only "1 uncommitted file".
+    ///
+    /// **ADDITIVE, not a change to `Safety::Dirty`.** `Dirty(u64)` stays
+    /// exactly what it was on the wire, because the phone companion and
+    /// older builds read it; this rides beside it, `#[serde(default)]`, so
+    /// a payload without it still parses.
+    ///
+    /// `Some` only when `safety` is `Dirty`, and then it is the verdict the
+    /// tree would have if clean -- including `Locked(..)` for a dirty,
+    /// locked tree, which is NOT removable, and `Unknown(..)` when the
+    /// checks ran and could not decide. **`None` is "not computed"**: the
+    /// row is not dirty, or the classification's budget ran out before the
+    /// checks finished. It is never "unmerged": absent is not zero.
+    /// Nothing may default it to `Unmerged`, and nothing may read it as a
+    /// gate.
+    ///
+    /// DISPLAY plus the input to `remove_worktree_discarding`, which
+    /// re-derives it fresh at delete time rather than trusting this
+    /// snapshot. `is_safe` on `safety` stays false for a dirty tree, so no
+    /// path removes one without that command.
+    #[serde(default)]
+    pub dirty_underlying: Option<Safety>,
+    /// The paths `git status --porcelain` reported, for a `Dirty` row
+    /// (#2114): what a discard would lose, as the confirmation lists it.
+    ///
+    /// `None` unless `safety` is `Dirty`. CAPPED at [`DIRTY_PATHS_CAP`],
+    /// so a tree with thousands of edits does not ship thousands of
+    /// strings on every classification event; `Dirty(n)`'s count stays
+    /// authoritative, and a list shorter than `n` is a truncation the UI
+    /// must qualify ("first 50 of N") and must not offer a discard over,
+    /// since the user cannot confirm what they cannot see. One path per
+    /// status line: a rename is listed by its new path.
+    #[serde(default)]
+    pub dirty_paths: Option<Vec<String>>,
 }
+
+/// How many uncommitted paths a classified row carries (#2114).
+pub const DIRTY_PATHS_CAP: usize = 50;
 
 #[cfg(test)]
 mod tests {

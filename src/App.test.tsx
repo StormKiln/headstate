@@ -94,6 +94,7 @@ vi.mock("./api/hooks", () => ({
   useRemoveWorktree: () => () => Promise.resolve(),
   useRemoveWorktrees: () => () => Promise.resolve([]),
   useRemoveWorktreeForced: () => () => Promise.resolve(),
+  useRemoveWorktreeDiscarding: () => () => Promise.resolve(),
   useUnlockWorktree: () => () => Promise.resolve(),
   useUnlockWorktrees: () => () => Promise.resolve([]),
   usePruneWorktrees: () => () => Promise.resolve(),

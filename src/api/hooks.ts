@@ -140,6 +140,7 @@ import {
   deleteHeadBranch,
   pruneWorktrees,
   removeWorktreeForced,
+  removeWorktreeDiscarding,
   unlockWorktree,
   setAutoMerge,
   removeWorktrees,
@@ -4228,6 +4229,25 @@ export function useRemoveWorktreeForced() {
   const qc = useQueryClient();
   return (repoPath: string, worktreePath: string) =>
     removeWorktreeForced(repoPath, worktreePath).then(() => {
+      qc.setQueryData<Worktree[]>(["worktree-safety", repoPath], (old) =>
+        old?.filter((w) => w.path !== worktreePath),
+      );
+      void qc.invalidateQueries({ queryKey: ["assessed-worktrees"] });
+      void qc.invalidateQueries({ queryKey: ["worktrees"] });
+    });
+}
+
+/// Remove a merged worktree together with its uncommitted edits (#2114).
+///
+/// Its own hook for the reason `useRemoveWorktreeForced` is: it is a
+/// different, narrower command with a different argument, and one hook
+/// with a flag would put the broader gate-skipping call one typo away.
+/// Drops the row from the cache the same way, since the command either
+/// removed the directory or refused.
+export function useRemoveWorktreeDiscarding() {
+  const qc = useQueryClient();
+  return (repoPath: string, worktreePath: string, confirmedPaths: string[]) =>
+    removeWorktreeDiscarding(repoPath, worktreePath, confirmedPaths).then(() => {
       qc.setQueryData<Worktree[]>(["worktree-safety", repoPath], (old) =>
         old?.filter((w) => w.path !== worktreePath),
       );

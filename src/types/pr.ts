@@ -334,6 +334,24 @@ export interface Worktree {
   locked?: string | null;
   /// Git's prunable reason, or null when the registration is live.
   prunable?: string | null;
+  /// What this row would read as with its uncommitted edits set aside
+  /// (#2114), when `safety` is `dirty`. The same idea as `Lock.underlying`.
+  ///
+  /// ADDITIVE: `dirty` keeps its count on the wire, and `safety` stays
+  /// `dirty` however merged the branch is, so an older build or the phone
+  /// reading only `safety` is unaffected. `null`/absent is NOT COMPUTED
+  /// (the row is not dirty, or the classification ran out of budget), and
+  /// must never be read as "unmerged": absent is not zero. Display and
+  /// the input to the discard confirmation; the backend re-derives it at
+  /// delete time.
+  dirty_underlying?: Safety | null;
+  /// The paths behind a `dirty` row's count (#2114), capped.
+  ///
+  /// SHORTER than `safety.detail` means truncated, and then the list is a
+  /// sample: say "first N of M", and offer no discard over it, because the
+  /// user cannot confirm what they cannot see. The count stays
+  /// authoritative.
+  dirty_paths?: string[] | null;
 }
 
 export interface WorktreeRepo {

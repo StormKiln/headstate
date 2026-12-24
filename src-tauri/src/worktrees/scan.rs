@@ -1,4 +1,4 @@
-use super::model::{GitOperation, Lock, Repo, Safety, Upstream, Worktree};
+use super::model::{GitOperation, Lock, Repo, Safety, Upstream, Worktree, DIRTY_PATHS_CAP};
 use crate::clock::ClockExt;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -659,8 +659,132 @@ pub fn worktree_safety(
     has_upstream: bool,
     ahead: Option<u64>,
 ) -> Safety {
+    verdict(wt, default_branch, has_upstream, ahead, false).safety
+}
+
+/// A verdict, and for a `Dirty` one what lies beneath it (#2114).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Verdict {
+    /// Exactly what [`worktree_safety`] returns. Governs the button.
+    pub safety: Safety,
+    /// Present only for a `Dirty` verdict asked for with
+    /// [`worktree_verdict`].
+    pub beneath: Option<Beneath>,
+}
+
+/// What a dirty worktree is under its uncommitted edits (#2114).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Beneath {
+    /// The verdict the checks that follow the dirty check give the
+    /// committed HEAD: lock, empty, push, merge. A dirty, locked tree is
+    /// `Locked(..)` here, which is not removable.
+    pub underlying: Safety,
+    /// Every path `git status` reported, UNCAPPED. The caller that ships
+    /// it to a webview caps it ([`DIRTY_PATHS_CAP`]); the caller that
+    /// compares it to what a user confirmed must see all of it.
+    pub paths: Vec<String>,
+}
+
+/// [`worktree_safety`], and for a dirty tree also what is beneath it
+/// (#2114).
+///
+/// The SAME function with one flag rather than a second copy of the
+/// ordering: `worktree_safety` is the delete-time gate, and a second
+/// implementation of it is how a gate and a display come to disagree. The
+/// flag only decides whether the checks BELOW the dirty check also run for
+/// a dirty tree, so the cost (a merge check, which can be many git calls)
+/// is paid by the scan and by the discard gate and by nothing else.
+pub(crate) fn worktree_verdict(
+    wt: &Worktree,
+    default_branch: &str,
+    has_upstream: bool,
+    ahead: Option<u64>,
+) -> Verdict {
+    verdict(wt, default_branch, has_upstream, ahead, true)
+}
+
+fn verdict(
+    wt: &Worktree,
+    default_branch: &str,
+    has_upstream: bool,
+    ahead: Option<u64>,
+    with_beneath: bool,
+) -> Verdict {
+    let plain = |safety| Verdict {
+        safety,
+        beneath: None,
+    };
+    if let Some(decided) = decided_before_status(wt) {
+        return plain(decided);
+    }
+    let dir = Path::new(&wt.path);
+
+    match dirt(dir) {
+        Ok(d) if d.count > 0 => {
+            // The order is unchanged: Dirty is still the verdict. What
+            // changes is that the checks below it are ALSO asked, and
+            // their answer travels beside it, the way a lock carries
+            // `underlying` (#775). Done only on request, because for the
+            // gate's callers a dirty tree is a refusal whatever is
+            // beneath it.
+            let beneath = with_beneath.then(|| Beneath {
+                underlying: settled_safety(wt, default_branch, has_upstream, ahead),
+                paths: d.paths,
+            });
+            Verdict {
+                safety: Safety::Dirty(d.count),
+                beneath,
+            }
+        }
+        Ok(_) => plain(settled_safety(wt, default_branch, has_upstream, ahead)),
+        Err(e) => plain(Safety::Unknown(e)),
+    }
+}
+
+/// What `git status --porcelain` found (#2114).
+struct Dirt {
+    /// One per status line, exactly as the count always was: this is
+    /// `Dirty(n)`'s `n`, and it stays authoritative.
+    count: u64,
+    /// One path per status line, in git's order.
+    paths: Vec<String>,
+}
+
+/// Read a worktree's uncommitted state.
+///
+/// `-z`, so a path with a space, a quote or a newline arrives as itself
+/// rather than C-quoted, and a rename is two plain tokens instead of
+/// `old -> new` text to split. In that form an entry is `XY <path>` and a
+/// rename or copy is followed by one more token, its origin, which belongs
+/// to the same entry and is consumed with it: the count is therefore the
+/// number of lines the non-`-z` form printed, which is what `Dirty(n)`
+/// has always counted. A rename is listed by its NEW path.
+fn dirt(dir: &Path) -> Result<Dirt, String> {
+    let out = git(dir, &["status", "--porcelain", "-z"])?;
+    let mut tokens = out.split('\0');
+    let mut paths = Vec::new();
+    while let Some(entry) = tokens.next() {
+        let Some(path) = entry.get(3..).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        paths.push(path.to_string());
+        if matches!(entry.as_bytes()[0], b'R' | b'C') || matches!(entry.as_bytes()[1], b'R' | b'C')
+        {
+            tokens.next();
+        }
+    }
+    Ok(Dirt {
+        count: paths.len() as u64,
+        paths,
+    })
+}
+
+/// The verdicts that need no `git status`, or that outrank its answer:
+/// main checkout, a registration git calls prunable, a missing directory,
+/// an operation in progress. `None` means "go on to the dirty check".
+fn decided_before_status(wt: &Worktree) -> Option<Safety> {
     if wt.is_main {
-        return Safety::MainCheckout;
+        return Some(Safety::MainCheckout);
     }
     let dir = Path::new(&wt.path);
 
@@ -677,7 +801,7 @@ pub fn worktree_safety(
     // check, and a missing directory we cannot explain is still not
     // something to classify as safe.
     if let Some(why) = &wt.prunable {
-        return Safety::Prunable(why.clone());
+        return Some(Safety::Prunable(why.clone()));
     }
     if !dir.is_dir() {
         // A worktree that is LOCKED and gone reports the lock, not a
@@ -715,14 +839,14 @@ pub fn worktree_safety(
         // as a fresh lock -- the safe direction, documented on
         // `Lock::age_days`.
         if let Some(why) = &wt.locked {
-            return Safety::Locked(Lock {
+            return Some(Safety::Locked(Lock {
                 reason: (!why.is_empty()).then(|| why.clone()),
                 age_days: lock_age_days(dir),
                 holder_running: holder_in(why).map(holder_is_running),
                 underlying: Box::new(Safety::Unknown("directory is missing".into())),
-            });
+            }));
         }
-        return Safety::Unknown("directory is missing".into());
+        return Some(Safety::Unknown("directory is missing".into()));
     }
 
     // BEFORE the dirty check (#1136). A half-finished rebase has a dirty
@@ -731,21 +855,25 @@ pub fn worktree_safety(
     // must not remove: `git worktree remove` on a half-replayed rebase
     // discards a commit series that exists nowhere else.
     if let Some(op) = operation_in_progress(dir) {
-        return Safety::InProgress {
+        return Some(Safety::InProgress {
             op,
             conflicts: conflicted_files(dir),
-        };
+        });
     }
+    None
+}
 
-    match git(dir, &["status", "--porcelain"]) {
-        Ok(s) => {
-            let n = s.lines().filter(|l| !l.trim().is_empty()).count() as u64;
-            if n > 0 {
-                return Safety::Dirty(n);
-            }
-        }
-        Err(e) => return Safety::Unknown(e),
-    }
+/// Every check that FOLLOWS the dirty check: lock, empty, push state, then
+/// merge status. Called for a clean tree, and (#2114) for a dirty one when
+/// its underlying verdict is wanted. Takes the worktree as already known
+/// to be a real, idle directory: [`decided_before_status`] has run.
+fn settled_safety(
+    wt: &Worktree,
+    default_branch: &str,
+    has_upstream: bool,
+    ahead: Option<u64>,
+) -> Safety {
+    let dir = Path::new(&wt.path);
 
     // Locked: git will refuse `worktree remove` outright, whatever the
     // branch's merge state (#753). Checked AFTER `Dirty` and BEFORE
@@ -782,14 +910,21 @@ pub fn worktree_safety(
     // and got right. Both facts are wanted, so both are computed, and
     // the one that governs the button stays on top.
     //
-    // The recursion terminates because the copy has no lock: the check
-    // above is the only reader of `wt.locked`, and `unlocked` clears
-    // it. So the second pass falls through to the ordinary checks and
-    // can never re-enter this arm.
+    // The recursion terminates because the copy has no lock: this arm is
+    // the only reader of `wt.locked`, and `unlocked` clears it. So the
+    // second pass falls through to the ordinary checks and can never
+    // re-enter this arm. It recurses into `settled_safety` rather than the
+    // whole verdict (#2114): the operation and dirty checks already ran,
+    // on this same tree, to get here.
+    //
+    // The same arm is what makes a DIRTY, locked tree's `dirty_underlying`
+    // read `Locked(..)`: the lock is still the thing that refuses, and
+    // reporting the merge verdict beneath it would offer a discard that
+    // git then refuses.
     if let Some(why) = &wt.locked {
         let mut unlocked = wt.clone();
         unlocked.locked = None;
-        let underlying = worktree_safety(&unlocked, default_branch, has_upstream, ahead);
+        let underlying = settled_safety(&unlocked, default_branch, has_upstream, ahead);
         return Safety::Locked(Lock {
             // Empty means git emitted a bare `locked` line, i.e. a lock
             // taken without `--reason`. Reported as "no reason given"
@@ -3429,7 +3564,19 @@ fn classify(w: &mut Worktree, repo: &Path, default_branch: &str) {
         Upstream::Unknown(_) => None,
     };
 
-    w.safety = worktree_safety(w, default_branch, has_upstream, ahead);
+    // The verdict WITH what is beneath it, for a dirty row (#2114). Both
+    // fields are reassigned every time, so a row that was dirty on the
+    // last pass and is clean now does not keep a stale list.
+    let v = worktree_verdict(w, default_branch, has_upstream, ahead);
+    w.safety = v.safety;
+    (w.dirty_underlying, w.dirty_paths) = match v.beneath {
+        Some(b) => {
+            let mut paths = b.paths;
+            paths.truncate(DIRTY_PATHS_CAP);
+            (Some(b.underlying), Some(paths))
+        }
+        None => (None, None),
+    };
     w.upstream = Some(upstream);
     w.last_commit = git(dir, &["log", "-1", "--format=%cI"])
         .ok()
@@ -3648,6 +3795,19 @@ fn classify_within_calls(
     });
 
     let stopped = |w: &mut Worktree, why: budget::Spent| {
+        // A DIRTY verdict outlives the budget (#2114). `git status` is the
+        // first call and it answered, so "N uncommitted files" is a real
+        // measurement; what ran out was the work BENEATH it, which now
+        // runs for a dirty row too and can be hundreds of calls on a large
+        // branch. Replacing the verdict would turn a row that used to read
+        // "1 uncommitted file" into "could not classify" because of an
+        // extra the row never needed -- partial is not nothing. What was
+        // beneath it is dropped, because it may have been computed from
+        // refused calls: `None`, not a guess.
+        if matches!(w.safety, Safety::Dirty(_)) {
+            w.dirty_underlying = None;
+            return;
+        }
         w.safety = Safety::Unknown(match why {
             budget::Spent::Time => {
                 format!("classification did not finish within {}s", budget.as_secs())
@@ -4111,6 +4271,9 @@ fn collect_bounded_excluding(
                     // a gate by being absent.
                     locked: None,
                     prunable: None,
+                    // Not dirty, so nothing is beneath it.
+                    dirty_underlying: None,
+                    dirty_paths: None,
                 }],
             });
             // An orphan marker is still a checkout boundary. Its source tree
@@ -7497,6 +7660,283 @@ prunable gitdir file points to non-existent location
         assert!(repo.is_dir());
     }
 
+    // ---- a merged worktree with uncommitted edits (#2114) ----------------
+
+    /// The `feature` row of a classification.
+    fn feature_row(repo: &Path) -> Worktree {
+        classify_repo(repo.to_str().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|w| w.branch == "feature")
+            .expect("the feature worktree")
+    }
+
+    /// The reported shape: a squash-merged branch, then ONE edit made
+    /// after the merge. `Dirty` still governs, and what is beneath it is
+    /// merged and named.
+    #[test]
+    fn a_merged_worktree_with_an_edit_reads_dirty_over_a_merged_verdict() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        // The premise: untouched, this fixture IS merged.
+        assert!(feature_row(&repo).safety.is_safe(), "fixture precondition");
+
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs").join("log.md"), "after the merge\n").unwrap();
+        let w = feature_row(&repo);
+
+        assert_eq!(w.safety, Safety::Dirty(1));
+        assert!(!w.safety.is_safe(), "Dirty still governs the button");
+        assert!(
+            w.dirty_underlying.as_ref().is_some_and(Safety::is_safe),
+            "{:?}",
+            w.dirty_underlying
+        );
+        // git collapses an untracked directory to one entry, and so does
+        // the count: `Dirty(1)` above is this one line.
+        assert_eq!(w.dirty_paths, Some(vec!["docs/".to_string()]));
+    }
+
+    /// An unmerged dirty worktree carries its own underlying verdict, so
+    /// the UI has nothing to say beyond what it said before.
+    #[test]
+    fn an_unmerged_dirty_worktree_is_unmerged_underneath() {
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        std::fs::write(wt.join("notes.md"), "wip\n").unwrap();
+        let w = feature_row(&repo);
+        assert_eq!(w.safety, Safety::Dirty(1));
+        assert_eq!(w.dirty_underlying, Some(Safety::Unmerged));
+    }
+
+    /// Absent is not zero: a clean row has NEITHER field, and a row that
+    /// was dirty and is clean on the next pass does not keep them.
+    #[test]
+    fn a_clean_row_carries_no_dirty_fields_even_after_a_dirty_pass() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        std::fs::write(wt.join("scratch.txt"), "x\n").unwrap();
+        let mut w = feature_row(&repo);
+        assert!(w.dirty_underlying.is_some() && w.dirty_paths.is_some());
+
+        std::fs::remove_file(wt.join("scratch.txt")).unwrap();
+        classify(&mut w, &repo, "main");
+        assert!(w.safety.is_safe(), "{:?}", w.safety);
+        assert_eq!(w.dirty_underlying, None);
+        assert_eq!(w.dirty_paths, None);
+    }
+
+    /// Paths survive git's quoting, and a rename is ONE entry listed by
+    /// its new path, so the list never outgrows `Dirty(n)`.
+    #[test]
+    fn dirty_paths_are_parsed_not_quoted_and_a_rename_is_one_entry() {
+        let (_t, _repo, wt) = squash_merged_fixture(true);
+        git_ok(&wt, &["mv", "feature.txt", "renamed feature.txt"]);
+        std::fs::write(wt.join("na\u{ef}ve \"quoted\".txt"), "x\n").unwrap();
+
+        let d = dirt(&wt).unwrap();
+        assert_eq!(d.count, 2, "{:?}", d.paths);
+        let mut got = d.paths;
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "na\u{ef}ve \"quoted\".txt".to_string(),
+                "renamed feature.txt".to_string(),
+            ]
+        );
+    }
+
+    /// A dirty AND locked tree is `Dirty` on top and `Locked` beneath:
+    /// the lock still refuses, so it must not read as removable.
+    #[test]
+    fn a_dirty_locked_tree_is_locked_underneath() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        git_ok(
+            &repo,
+            &["worktree", "lock", "--reason", "held", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("scratch.txt"), "x\n").unwrap();
+        let w = feature_row(&repo);
+        assert_eq!(w.safety, Safety::Dirty(1), "Dirty stays above Locked");
+        match &w.dirty_underlying {
+            Some(Safety::Locked(lock)) => {
+                assert!(lock.underlying.is_safe(), "merged beneath the lock too")
+            }
+            other => panic!("expected Locked beneath, got {other:?}"),
+        }
+    }
+
+    /// The cap truncates the list and leaves the count authoritative.
+    #[test]
+    fn the_path_list_is_capped_and_the_count_is_not() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        for i in 0..DIRTY_PATHS_CAP + 5 {
+            std::fs::write(wt.join(format!("f{i:03}.txt")), "x\n").unwrap();
+        }
+        let w = feature_row(&repo);
+        assert_eq!(w.safety, Safety::Dirty((DIRTY_PATHS_CAP + 5) as u64));
+        assert_eq!(w.dirty_paths.as_ref().map(Vec::len), Some(DIRTY_PATHS_CAP));
+    }
+
+    /// The edits ride the gate's inputs too: `worktree_safety` itself is
+    /// unchanged for a dirty tree.
+    #[test]
+    fn the_gate_still_sees_plain_dirty() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        std::fs::write(wt.join("scratch.txt"), "x\n").unwrap();
+        let err = remove_worktree(repo.to_str().unwrap(), wt.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("uncommitted"), "{err}");
+        assert!(wt.is_dir());
+    }
+
+    fn paths(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The good case: merged beneath, the confirmed list is exactly what
+    /// is there. The directory is gone and git no longer lists it.
+    #[test]
+    fn discarding_removes_a_merged_worktree_with_exactly_the_confirmed_edits() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        std::fs::write(wt.join("log.md"), "after the merge\n").unwrap();
+        let repo_s = repo.to_str().unwrap();
+        let wt_s = wt.to_str().unwrap();
+
+        remove_worktree_discarding(repo_s, wt_s, &paths(&["log.md"]), None).unwrap();
+        assert!(!wt.is_dir(), "the directory should be gone");
+        let listed = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!listed.contains("proj-feature"), "{listed}");
+    }
+
+    /// A new edit appeared after the confirmation: refused, untouched.
+    #[test]
+    fn discarding_refuses_an_edit_the_user_never_saw() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        std::fs::write(wt.join("later.md"), "written after the dialog opened\n").unwrap();
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("1 new"), "{err}");
+        assert!(wt.join("later.md").is_file(), "nothing may be deleted");
+    }
+
+    /// A confirmed path that is no longer there is also a mismatch.
+    #[test]
+    fn discarding_refuses_when_a_confirmed_path_has_vanished() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md", "gone.md"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("1 gone"), "{err}");
+        assert!(wt.is_dir());
+    }
+
+    /// Unmerged beneath: the offline gate refuses, and a dirty tree is
+    /// not a way round it.
+    #[test]
+    fn discarding_refuses_when_the_branch_is_not_merged_underneath() {
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("not safe to remove"), "{err}");
+        assert!(wt.join("log.md").is_file());
+    }
+
+    /// GitHub's record is the second route, asked FRESH: it lets the
+    /// removal through while its pull request contains HEAD, and a commit
+    /// made past the PR head refuses it (the issue's second acceptance).
+    #[test]
+    fn discarding_asks_github_fresh_and_refuses_a_commit_past_the_pr_head() {
+        use super::super::github::{MergedPr, Merges};
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        let repo_s = repo.to_str().unwrap();
+        let wt_s = wt.to_str().unwrap();
+        let head = git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let merges = |oid: &str| Merges {
+            default_branch: Some("main".into()),
+            by_branch: std::collections::HashMap::from([(
+                "feature".to_string(),
+                vec![MergedPr {
+                    number: 9,
+                    head_oid: oid.to_string(),
+                    base: "main".into(),
+                }],
+            )]),
+        };
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+
+        // A commit past the PR head: refused, and the edit survives.
+        std::fs::write(wt.join("late.txt"), "unreviewed\n").unwrap();
+        git_ok(&wt, &["add", "late.txt"]);
+        commit_in(&wt, "late work");
+        let pr_head = head.clone();
+        let ask = |_: &str| -> Result<Merges, String> { Ok(merges(&pr_head)) };
+        let err =
+            remove_worktree_discarding(repo_s, wt_s, &paths(&["log.md"]), Some(&ask)).unwrap_err();
+        assert!(err.contains("not safe to remove"), "{err}");
+        assert!(wt.join("log.md").is_file());
+
+        // Back at the PR's head, the same answer vouches for it.
+        git_ok(&wt, &["reset", "-q", "--hard", &head]);
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        remove_worktree_discarding(repo_s, wt_s, &paths(&["log.md"]), Some(&ask)).unwrap();
+        assert!(!wt.is_dir());
+    }
+
+    /// A lock is another process's claim: refused, never double-forced.
+    #[test]
+    fn discarding_refuses_a_locked_worktree() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        git_ok(
+            &repo,
+            &["worktree", "lock", "--reason", "held", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        assert!(wt.join("log.md").is_file());
+    }
+
+    /// A clean tree has nothing to discard; the main checkout and a
+    /// worktree of another repository never qualify.
+    #[test]
+    fn discarding_refuses_what_is_not_a_dirty_worktree_of_this_repository() {
+        let (_t, repo, wt) = squash_merged_fixture(true);
+        let repo_s = repo.to_str().unwrap();
+
+        let err = remove_worktree_discarding(repo_s, wt.to_str().unwrap(), &[], None).unwrap_err();
+        assert!(err.contains("no uncommitted changes"), "{err}");
+        assert!(wt.is_dir());
+
+        let err = remove_worktree_discarding(repo_s, repo_s, &[], None).unwrap_err();
+        assert!(err.contains("main checkout"), "{err}");
+
+        let (_t2, _other, other_wt) = squash_merged_fixture(true);
+        let err =
+            remove_worktree_discarding(repo_s, other_wt.to_str().unwrap(), &[], None).unwrap_err();
+        assert!(err.contains("not a worktree of this repository"), "{err}");
+    }
+
     /// Bulk removal must re-check safety PER worktree, not once for the
     /// batch. A bulk button that evaluates safety once and then deletes
     /// N directories is a different, much more dangerous thing.
@@ -10128,6 +10568,57 @@ prunable gitdir file points to non-existent location
                 .is_some_and(|n| n > 2 && n < super::super::CLASSIFY_GIT_CALLS));
         }
 
+        /// A dirty row whose budget runs out BENEATH the dirty check keeps
+        /// its `Dirty` verdict and loses only what was beneath it (#2114).
+        ///
+        /// `git status` answered first, so "1 uncommitted file" is a
+        /// measurement; the merge checks that now also run for a dirty row
+        /// are what can run out. Turning the row into "could not classify"
+        /// would be a regression for every large dirty branch, and keeping
+        /// a half-computed `dirty_underlying` would be a verdict built from
+        /// refused calls.
+        #[test]
+        fn a_dirty_row_keeps_its_verdict_when_the_budget_runs_out_beneath_it() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let repo = repo_with_worktrees(tmp.path(), 1);
+            let target = tmp.path().join("proj-f0");
+            std::fs::write(target.join("scratch.txt"), "x\n").unwrap();
+
+            // The cheapest ceiling that still reaches a full verdict.
+            let ceiling = (3..super::super::CLASSIFY_GIT_CALLS)
+                .find(|c| {
+                    let mut w = wt(target.to_str().unwrap());
+                    super::super::classify_within_calls(&mut w, &repo, "main", CLASSIFY_TIMEOUT, *c)
+                        .stopped
+                        .is_none()
+                })
+                .expect("some ceiling reaches a verdict");
+            let mut w = wt(target.to_str().unwrap());
+            let ran = super::super::classify_within_calls(
+                &mut w,
+                &repo,
+                "main",
+                CLASSIFY_TIMEOUT,
+                ceiling,
+            );
+            assert_eq!(w.safety, Safety::Dirty(1));
+            // Committed work with no tracking config, merged nowhere.
+            assert_eq!(w.dirty_underlying, Some(Safety::NeverPushed));
+            assert!(ran.stopped.is_none());
+
+            let mut w = wt(target.to_str().unwrap());
+            let ran = super::super::classify_within_calls(
+                &mut w,
+                &repo,
+                "main",
+                CLASSIFY_TIMEOUT,
+                ceiling - 1,
+            );
+            assert_eq!(ran.stopped, Some(super::super::budget::Spent::Calls));
+            assert_eq!(w.safety, Safety::Dirty(1), "a measured verdict survives");
+            assert_eq!(w.dirty_underlying, None, "absent, never a guess");
+        }
+
         /// A budget is gone once its run ends, so a pooled or reused
         /// thread never refuses an unrelated git call with a budget it
         /// did not install.
@@ -12268,13 +12759,98 @@ pub fn remove_worktree_forced(repo_path: &str, worktree_path: &str) -> Result<()
     remove_inner(repo_path, worktree_path, true, None)
 }
 
-fn remove_inner(
+/// Remove a worktree whose only obstacle is uncommitted edits, after the
+/// user has read exactly which files those are (#2114).
+///
+/// For the worktree that merged and was then written to: 15 of 25 on the
+/// reporting repository were squash-merged pull requests carrying one
+/// work-log edit made afterwards. `Dirty` governs the button and stays
+/// unremovable, so this is the one door, and it is narrower than
+/// `remove_worktree_forced`: that one relaxes the gate on the user's say-so
+/// alone, this one relaxes ONLY the dirty check and re-proves the rest.
+///
+/// Every condition is evaluated FRESH, at delete time, and every one
+/// refuses by default:
+///
+/// - the same repository-membership and main-checkout refusals as
+///   `remove_inner`;
+/// - not locked, and no operation in progress. A lock is another
+///   process's claim and a rebase in flight is work that exists nowhere
+///   else; neither is something an uncommitted-edits confirmation covers,
+///   and the lock is never double-forced past (see `remove_worktree_forced`);
+/// - the worktree is STILL dirty. A tree that went clean has nothing to
+///   discard and belongs to ordinary removal;
+/// - the paths `git status` reports NOW equal `confirmed_paths` as a set.
+///   The user confirmed a list; an edit made since is a file they never
+///   saw, and one that vanished means the tree is not the one they read.
+///   Either refuses, and the message says to review again;
+/// - the verdict beneath the edits is removable: `is_safe`, or, when it is
+///   `Unmerged` or `Unpushed`, a FRESH GitHub answer through
+///   `github::gate` -- the same strict rule `remove_worktree_asking` uses.
+///   A commit made past the pull request's head is refused here.
+///
+/// Only then `git worktree remove --force`, ONCE.
+///
+/// The window between the checks and the removal is not zero, and no
+/// check can close it: an edit saved in those milliseconds is lost. It is
+/// the same window `remove_worktree_forced` has, and it is why the list
+/// in the confirmation is of what WAS there when the user looked.
+pub fn remove_worktree_discarding(
     repo_path: &str,
     worktree_path: &str,
-    allow_unsafe: bool,
+    confirmed_paths: &[String],
     github: Option<super::github::Ask<'_>>,
 ) -> Result<(), String> {
     let repo = Path::new(repo_path);
+    let wt = known_worktree(repo, worktree_path)?;
+
+    if wt.is_main {
+        return Err("refusing to remove the repository's main checkout".into());
+    }
+    if wt.locked.is_some() {
+        return Err("locked: unlock it first -- a lock is another process's claim".into());
+    }
+
+    let (branch, has_upstream, ahead) = fresh_inputs(repo, &wt);
+    let fresh = worktree_verdict(&wt, &branch, has_upstream, ahead);
+    let Some(beneath) = fresh.beneath else {
+        return Err(match fresh.safety {
+            Safety::Dirty(_) => "could not read what lies beneath the uncommitted changes".into(),
+            // Clean now: nothing to discard, and the ordinary removal
+            // decides on its own merits.
+            Safety::InProgress { .. } => format!("not safe to remove: {}", fresh.safety.reason()),
+            other => format!(
+                "no uncommitted changes to discard ({}); remove it normally",
+                other.reason()
+            ),
+        });
+    };
+
+    let confirmed: std::collections::BTreeSet<&str> =
+        confirmed_paths.iter().map(String::as_str).collect();
+    let now: std::collections::BTreeSet<&str> = beneath.paths.iter().map(String::as_str).collect();
+    if confirmed != now {
+        return Err(format!(
+            "the uncommitted changes are not the ones you confirmed ({} new, {} gone) -- review them again",
+            now.difference(&confirmed).count(),
+            confirmed.difference(&now).count()
+        ));
+    }
+
+    if !beneath.underlying.is_safe() {
+        super::github::gate(&wt, &beneath.underlying, github)?;
+    }
+
+    log::warn!("removing {worktree_path} with its uncommitted changes, by explicit confirmation");
+    run_worktree_remove(repo, &wt, true)
+}
+
+/// The worktree of `repo` that `worktree_path` names, from git's own
+/// listing.
+///
+/// The one lookup every operation on a caller-supplied path starts with:
+/// without it, a command is "act on any path the frontend names".
+fn known_worktree(repo: &Path, worktree_path: &str) -> Result<Worktree, String> {
     let target = Path::new(worktree_path);
 
     let list = git(repo, &["worktree", "list", "--porcelain"])
@@ -12288,10 +12864,40 @@ fn remove_inner(
     // the raw path keeps a non-existent target comparable rather than
     // erroring here.
     let target_canon = canonical_key(target);
-    let wt = known
-        .iter()
+    known
+        .into_iter()
         .find(|w| canonical_key(Path::new(&w.path)) == target_canon)
-        .ok_or_else(|| "not a worktree of this repository".to_string())?;
+        .ok_or_else(|| "not a worktree of this repository".to_string())
+}
+
+/// The inputs `worktree_safety` takes, probed RIGHT NOW: the default
+/// branch, whether there is an upstream, and the ahead-count.
+///
+/// Fresh here, never reused from the scan: this is the delete-time gate,
+/// and its whole point is that the scan is a snapshot the world may have
+/// moved past. Shared by `remove_inner` and `remove_worktree_discarding`
+/// (#2114) so the two gates cannot probe differently.
+fn fresh_inputs(repo: &Path, wt: &Worktree) -> (String, bool, Option<u64>) {
+    let branch = default_branch(repo);
+    let up = upstream_state(Path::new(&wt.path));
+    let has_upstream = !matches!(up, Upstream::Untracked);
+    let ahead = match &up {
+        Upstream::Ahead(n) => Some(*n),
+        Upstream::Diverged(a, _) => Some(*a),
+        Upstream::Unknown(_) => None,
+        _ => Some(0),
+    };
+    (branch, has_upstream, ahead)
+}
+
+fn remove_inner(
+    repo_path: &str,
+    worktree_path: &str,
+    allow_unsafe: bool,
+    github: Option<super::github::Ask<'_>>,
+) -> Result<(), String> {
+    let repo = Path::new(repo_path);
+    let wt = &known_worktree(repo, worktree_path)?;
 
     if wt.is_main {
         return Err("refusing to remove the repository's main checkout".into());
@@ -12301,18 +12907,7 @@ fn remove_inner(
     // came through `remove_worktree_forced`, which means a human read an
     // assessment of this specific worktree and decided anyway.
     if !allow_unsafe {
-        let branch = default_branch(repo);
-        // Probed FRESH here, never reused from the scan: this is the
-        // delete-time gate, and its whole point is that the scan is a
-        // snapshot the world may have moved past.
-        let up = upstream_state(Path::new(&wt.path));
-        let has_upstream = !matches!(up, Upstream::Untracked);
-        let ahead = match &up {
-            Upstream::Ahead(n) => Some(*n),
-            Upstream::Diverged(a, _) => Some(*a),
-            Upstream::Unknown(_) => None,
-            _ => Some(0),
-        };
+        let (branch, has_upstream, ahead) = fresh_inputs(repo, wt);
         let safety = worktree_safety(wt, &branch, has_upstream, ahead);
         if !safety.is_safe() {
             // GitHub's record of a merge, as a second route (#1440). It can
@@ -12346,8 +12941,17 @@ fn remove_inner(
     // worktree and is deliberately withheld -- see
     // `remove_worktree_forced` for why a lock is a claim to respect
     // rather than an obstacle to double-force past.
+    run_worktree_remove(repo, wt, allow_unsafe)
+}
+
+/// The removal itself, shared by every path that reaches it (#2114).
+///
+/// `force` is git's `--force`, ONCE and never twice; see the comment above
+/// for why. Each caller has already decided, by its own gate, that this
+/// worktree may go.
+fn run_worktree_remove(repo: &Path, wt: &Worktree, force: bool) -> Result<(), String> {
     let mut args: Vec<&str> = vec!["worktree", "remove"];
-    if allow_unsafe {
+    if force {
         args.push("--force");
     }
     // git's OWN resolved path, with a separator: the caller's raw string
@@ -12409,20 +13013,7 @@ fn remove_inner(
 /// is "unlock any path the frontend names".
 pub fn unlock_worktree(repo_path: &str, worktree_path: &str) -> Result<(), String> {
     let repo = Path::new(repo_path);
-    let target = Path::new(worktree_path);
-
-    let list = git(repo, &["worktree", "list", "--porcelain"])
-        .map_err(|e| format!("could not list worktrees: {e}"))?;
-    let known = parse_porcelain(&list);
-
-    // Canonical comparison, for the reasons `canonical_key` documents:
-    // macOS resolves /var to /private/var, so a raw string compare
-    // fails for anything under a temp directory.
-    let target_canon = canonical_key(target);
-    let wt = known
-        .iter()
-        .find(|w| canonical_key(Path::new(&w.path)) == target_canon)
-        .ok_or_else(|| "not a worktree of this repository".to_string())?;
+    let wt = known_worktree(repo, worktree_path)?;
 
     // Re-checked RIGHT NOW rather than trusted from the scan, which is
     // a snapshot. Not a safety gate -- unlocking loses nothing -- but
