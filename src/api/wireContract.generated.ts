@@ -331,7 +331,7 @@ export const wireGraph: WireGraph = {
   {"t":"object","props":[["kind",141,false],["repo",10,false],["done",37,false],["total",37,false],["failed",37,false]]},
   {"t":"literal","v":"deleting"},
   {"t":"tuple","items":[10,92],"min":2},
-  {"t":"object","props":[["path",10,false],["branch",10,false],["head",10,false],["size_bytes",92,false],["safety",144,false],["submodules",183,true],["is_main",41,false],["merged_at",9,false],["upstream",185,false],["last_commit",9,false],["locked",42,true],["prunable",42,true],["dirty_underlying",198,true],["dirty_paths",199,true]]},
+  {"t":"object","props":[["path",10,false],["branch",10,false],["head",10,false],["size_bytes",92,false],["safety",144,false],["submodules",183,true],["is_main",41,false],["merged_at",9,false],["upstream",185,false],["last_commit",9,false],["locked",42,true],["prunable",42,true],["dirty_underlying",198,true],["dirty_paths",199,true],["dirty_paths_total",84,true],["discard_blocker",42,true]]},
   {"t":"union","of":[145,147,149,150,158,160,162,164,166,168,170,172,173,177,179,181,182],"tag":"kind","cases":[["safe",145],["main_checkout",147],["dirty",149],["in_progress",150],["unpushed",158],["never_pushed",160],["merged_upstream_deleted",162],["merged_no_upstream",164],["detached_merged",166],["merged_as_pr",168],["empty",170],["unmerged",172],["locked",173],["prunable",177],["orphaned",179],["pending",181],["unknown",182]]},
   {"t":"object","props":[["kind",146,false]]},
   {"t":"literal","v":"safe"},

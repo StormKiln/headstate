@@ -347,14 +347,19 @@ export function isMergedUnderEdits(w: Worktree): boolean {
   return w.safety.kind === "dirty" && w.dirty_underlying != null && isSafe(w.dirty_underlying);
 }
 
-/// Whether the path list is shorter than the count it explains (#2114).
+/// Whether the path list is shorter than the list it samples (#2114).
 ///
-/// The list is capped by the backend, so a shorter list is a sample. A
-/// missing list on a dirty row counts as truncated: nothing is known about
-/// which files, which is not the same as there being none.
+/// The list is capped by the backend, so a shorter list is a sample. It is
+/// compared with `dirty_paths_total`, the length of the EXPANDED list, and
+/// never with `Dirty(n)`: `n` is the plain `git status` count, in which an
+/// untracked directory is one entry, so `n` can be smaller than a complete
+/// list and would call a sample whole. A missing list or a missing total
+/// counts as truncated: nothing is known about which files, which is not
+/// the same as there being none.
 export function dirtyPathsTruncated(w: Worktree): boolean {
   if (w.safety.kind !== "dirty") return false;
-  return w.dirty_paths == null || w.dirty_paths.length < w.safety.detail;
+  if (w.dirty_paths == null || w.dirty_paths_total == null) return true;
+  return w.dirty_paths.length !== w.dirty_paths_total;
 }
 
 /// Whether "Discard changes and remove" may be offered (#2114).
@@ -369,6 +374,10 @@ export function dirtyPathsTruncated(w: Worktree): boolean {
 /// does not offer what the command will turn away (#2114 review):
 /// - a worktree with submodules: removing it deletes their git directories
 ///   and any commit in them that was never pushed;
+/// - anything the backend flagged in `discard_blocker`: a gitlink in the
+///   index, which covers an embedded repository committed with
+///   `git add <dir>` and no `.gitmodules` -- no sign of it in the status
+///   list, and `--force` deletes its only copy;
 /// - a directory entry (`dir/`): with every untracked directory expanded to
 ///   its files, the only entry still ending in a slash is a nested git
 ///   repository, whose commits are kept nowhere else;
@@ -379,6 +388,7 @@ export function canDiscard(w: Worktree): boolean {
     isMergedUnderEdits(w) &&
     !dirtyPathsTruncated(w) &&
     w.submodules == null &&
+    w.discard_blocker == null &&
     !hasDirectoryEntry(w) &&
     !(w.dirty_paths ?? []).some((p) => p.includes("\uFFFD"))
   );
@@ -421,12 +431,16 @@ export function worktreeReason(w: Worktree): string {
   if (!isMergedUnderEdits(w) || w.safety.kind !== "dirty" || w.dirty_underlying == null) {
     return safetyReason(w.safety);
   }
-  const only = w.safety.detail === 1 && w.dirty_paths?.length === 1 ? w.dirty_paths[0] : null;
+  // The number is the one the dialog will list: the expanded total, not
+  // `Dirty(n)`, which counts an untracked directory as one entry. Without
+  // a total (not computed) the plain sentence is all that is known.
+  const total = w.dirty_paths_total;
+  const only = total === 1 && w.dirty_paths?.length === 1 ? w.dirty_paths[0] : null;
   // "item", not "file", when an entry is a directory: `safetyReason` counts
   // files, and a nested repository is not one.
-  const count = hasDirectoryEntry(w)
-    ? `${w.safety.detail} uncommitted item${w.safety.detail === 1 ? "" : "s"}`
-    : safetyReason(w.safety);
+  const noun = hasDirectoryEntry(w) ? "item" : "file";
+  const count =
+    total == null ? safetyReason(w.safety) : `${total} uncommitted ${noun}${total === 1 ? "" : "s"}`;
   const edits = count + (only === null ? "" : ` (${only})`);
   return `${mergedBeneath(w.dirty_underlying)} · ${edits}`;
 }

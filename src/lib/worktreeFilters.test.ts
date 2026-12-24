@@ -144,6 +144,7 @@ describe("a dirty worktree over a merged branch", () => {
       safety: { kind: "dirty", detail: 1 },
       dirty_underlying: { kind: "merged_as_pr", detail: 1375 },
       dirty_paths: ["docs/work/x/README.md"],
+      dirty_paths_total: 1,
       ...over,
     });
 
@@ -156,9 +157,32 @@ describe("a dirty worktree over a merged branch", () => {
   it("reads a count, not the paths, for more than one", () => {
     expect(
       worktreeReason(
-        merged({ safety: { kind: "dirty", detail: 3 }, dirty_paths: ["a", "b", "c"] }),
+        merged({ safety: { kind: "dirty", detail: 3 }, dirty_paths: ["a", "b", "c"], dirty_paths_total: 3 }),
       ),
     ).toBe("merged as #1375 on GitHub · 3 uncommitted files");
+  });
+
+  it("says how many items the dialog will list, not the plain status count", () => {
+    // One untracked directory: Dirty(1) in plain status, three files in the list.
+    const dir = merged({
+      safety: { kind: "dirty", detail: 1 },
+      dirty_paths: ["docs/a.md", "docs/b.md", "docs/c.md"],
+      dirty_paths_total: 3,
+    });
+    expect(worktreeReason(dir)).toBe("merged as #1375 on GitHub · 3 uncommitted files");
+    expect(dirtyPathsTruncated(dir)).toBe(false);
+    expect(canDiscard(dir)).toBe(true);
+  });
+
+  it("reads the plain sentence when the expanded total was not computed", () => {
+    const w = merged({ dirty_paths_total: null });
+    expect(worktreeReason(w)).toBe("merged as #1375 on GitHub · 1 uncommitted file");
+    expect(canDiscard(w)).toBe(false);
+  });
+
+  it("is not offered when the backend names a blocker", () => {
+    expect(canDiscard(merged({ discard_blocker: "this worktree has submodules" }))).toBe(false);
+    expect(canDiscard(merged({ discard_blocker: null }))).toBe(true);
   });
 
   it("names the evidence the clean row would, minus its safe-to-delete tail", () => {
@@ -231,20 +255,24 @@ describe("a dirty worktree over a merged branch", () => {
     expect(canDiscard(merged({ submodules: null }))).toBe(true);
     // A directory entry is a nested repository once untracked directories
     // are expanded: not a file, and not something a list of files covers.
-    const nested = merged({ dirty_paths: ["scratch-clone/"] });
+    const nested = merged({ dirty_paths: ["scratch-clone/"], dirty_paths_total: 1 });
     expect(hasDirectoryEntry(nested)).toBe(true);
     expect(canDiscard(nested)).toBe(false);
     expect(canDiscard(merged({ dirty_paths: ["caf\uFFFD.md"] }))).toBe(false);
   });
 
   it("never words a directory entry as a file", () => {
-    const nested = merged({ dirty_paths: ["scratch-clone/"] });
+    const nested = merged({ dirty_paths: ["scratch-clone/"], dirty_paths_total: 1 });
     expect(worktreeReason(nested)).toBe(
       "merged as #1375 on GitHub · 1 uncommitted item (scratch-clone/)",
     );
     expect(
       worktreeReason(
-        merged({ safety: { kind: "dirty", detail: 2 }, dirty_paths: ["a.md", "scratch-clone/"] }),
+        merged({
+          safety: { kind: "dirty", detail: 2 },
+          dirty_paths: ["a.md", "scratch-clone/"],
+          dirty_paths_total: 2,
+        }),
       ),
     ).toBe("merged as #1375 on GitHub · 2 uncommitted items");
     // And a plain file entry still says file.
@@ -257,6 +285,7 @@ describe("a dirty worktree over a merged branch", () => {
     const sample = merged({
       safety: { kind: "dirty", detail: 63 },
       dirty_paths: Array.from({ length: 50 }, (_, i) => `f${i}`),
+      dirty_paths_total: 63,
     });
     expect(dirtyPathsTruncated(sample)).toBe(true);
     expect(canDiscard(sample)).toBe(false);

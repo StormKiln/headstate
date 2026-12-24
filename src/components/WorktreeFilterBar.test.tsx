@@ -99,6 +99,7 @@ describe("the Merged, uncommitted facet", () => {
   const mergedDirty = row({
     dirty_underlying: { kind: "merged_as_pr", detail: 7 },
     dirty_paths: ["a.md"],
+    dirty_paths_total: 1,
   });
 
   it("is offered once, after Uncommitted, and distinct from every other label", () => {

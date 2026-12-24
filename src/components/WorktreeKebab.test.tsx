@@ -146,6 +146,7 @@ describe("WorktreeKebab and discarding uncommitted edits", () => {
     safety: { kind: "dirty", detail: 1 },
     dirty_underlying: { kind: "merged_as_pr", detail: 1375 },
     dirty_paths: ["docs/work/x/README.md"],
+    dirty_paths_total: 1,
   };
 
   it("offers it on a dirty row that merged, and calls onDiscard, not onForce", () => {
@@ -171,6 +172,7 @@ describe("WorktreeKebab and discarding uncommitted edits", () => {
         safety: { kind: "dirty", detail: 1 },
         dirty_underlying: { kind: "unmerged" },
         dirty_paths: ["a.md"],
+        dirty_paths_total: 1,
       },
     });
     expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
@@ -186,7 +188,17 @@ describe("WorktreeKebab and discarding uncommitted edits", () => {
 
   it("is absent when the path list is truncated, because it cannot be confirmed", () => {
     open({
-      worktree: { ...mergedDirty, safety: { kind: "dirty", detail: 63 }, dirty_paths: ["a.md"] },
+      worktree: { ...mergedDirty, dirty_paths: ["a.md"], dirty_paths_total: 63 },
+    });
+    expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+  });
+
+  it("is absent when the backend flagged a blocker, such as an embedded repository", () => {
+    open({
+      worktree: {
+        ...mergedDirty,
+        discard_blocker: "this worktree has submodules, and removing it would delete their git directories",
+      },
     });
     expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
   });

@@ -3054,6 +3054,7 @@ describe("WorktreesPage", () => {
           safety: { kind: "dirty", detail: 2 },
           dirty_underlying: { kind: "merged_as_pr", detail: 1375 },
           dirty_paths: ["docs/work/x/README.md", "notes.md"],
+          dirty_paths_total: 2,
           ...over,
         });
 
@@ -3148,7 +3149,11 @@ describe("WorktreesPage", () => {
         expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
         unmount();
         state.classified = [
-          mergedDirty({ safety: { kind: "dirty", detail: 1 }, dirty_paths: ["clone/"] }),
+          mergedDirty({
+            safety: { kind: "dirty", detail: 1 },
+            dirty_paths: ["clone/"],
+            dirty_paths_total: 1,
+          }),
         ];
         render(<WorktreesPage />);
         openKebab();

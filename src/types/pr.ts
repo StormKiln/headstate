@@ -352,6 +352,21 @@ export interface Worktree {
   /// user cannot confirm what they cannot see. The count stays
   /// authoritative.
   dirty_paths?: string[] | null;
+  /**
+   * How many paths the expanded, uncapped list has (#2114). NOT `Dirty(n)`,
+   * which is the plain `git status` count: an untracked directory is one
+   * entry there and its files here. `dirty_paths` shorter than this is a
+   * truncation. Absent is not computed.
+   */
+  dirty_paths_total?: number | null;
+  /**
+   * Why "Discard changes and remove" must not be offered (#2114): a
+   * submodule or an embedded repository (a gitlink in the index, with or
+   * without `.gitmodules`), or a nested repository among the untracked
+   * paths. Null is none found, and only means that when `dirty_underlying`
+   * is present.
+   */
+  discard_blocker?: string | null;
 }
 
 export interface WorktreeRepo {

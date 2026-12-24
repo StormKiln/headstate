@@ -686,6 +686,11 @@ pub(crate) struct Beneath {
     /// The subset of `paths` that are untracked, for the discard gate's
     /// nested-repository check (#2114).
     pub untracked: Vec<String>,
+    /// Why a discard would be refused for a reason the status list cannot
+    /// show: a submodule or an embedded repository, or a nested one.
+    /// `None` is "none found" only because it is computed together with
+    /// `underlying`; both are absent when the budget ran out.
+    pub blocker: Option<String>,
 }
 
 /// [`worktree_safety`], and for a dirty tree also what is beneath it
@@ -722,21 +727,32 @@ fn verdict(
     }
     let dir = Path::new(&wt.path);
 
-    match dirt(dir) {
-        Ok(d) if d.count > 0 => {
+    match dirty_count(dir) {
+        Ok(n) if n > 0 => {
             // The order is unchanged: Dirty is still the verdict. What
             // changes is that the checks below it are ALSO asked, and
             // their answer travels beside it, the way a lock carries
             // `underlying` (#775). Done only on request, because for the
             // gate's callers a dirty tree is a refusal whatever is
-            // beneath it.
-            let beneath = with_beneath.then(|| Beneath {
-                underlying: settled_safety(wt, default_branch, has_upstream, ahead),
-                paths: d.paths,
-                untracked: d.untracked,
-            });
+            // beneath it. A listing that cannot be read leaves it `None`:
+            // not computed, never an empty list.
+            let beneath = if with_beneath {
+                dirty_listing(dir).ok().map(|l| {
+                    let blocker = submodule_blocker(dir)
+                        .and_then(|()| nested_repository(dir, &l.untracked))
+                        .err();
+                    Beneath {
+                        underlying: settled_safety(wt, default_branch, has_upstream, ahead),
+                        paths: l.paths,
+                        untracked: l.untracked,
+                        blocker,
+                    }
+                })
+            } else {
+                None
+            };
             Verdict {
-                safety: Safety::Dirty(d.count),
+                safety: Safety::Dirty(n),
                 beneath,
             }
         }
@@ -745,19 +761,42 @@ fn verdict(
     }
 }
 
-/// What `git status --porcelain` found (#2114).
-struct Dirt {
-    /// One per status line: this is `Dirty(n)`'s `n`, and it stays
-    /// authoritative. Always `paths.len()`.
-    count: u64,
-    /// One path per status line, in git's order, with every untracked
-    /// directory EXPANDED to the files in it.
+/// How many entries `git status` reports: `Dirty(n)`'s `n`.
+///
+/// The DEFAULT listing, so the count reads as it always has -- an untracked
+/// directory is one entry, and the user's `status.showUntrackedFiles` is
+/// honoured. The acceptance of #2114 is that an unmerged dirty row reads
+/// exactly as before. The one change is `--ignore-submodules=none`, so a
+/// `submodule.<name>.ignore=all` cannot make a submodule with new commits
+/// read as clean. `assess.rs` counts plain status lines and agrees with it.
+fn dirty_count(dir: &Path) -> Result<u64, String> {
+    Ok(status_entries(dir, false)?.paths.len() as u64)
+}
+
+/// What `git status` lists, with every untracked directory EXPANDED
+/// (#2114).
+///
+/// The list the discard confirmation shows and the gate compares, so it is
+/// read with `--untracked-files=all`. By default git collapses an untracked
+/// directory to one `docs/` entry, so a file added to it after the user
+/// confirmed still matched the confirmed list and went with it, and a
+/// nested repository read as one anonymous entry. The flag also overrides
+/// `status.showUntrackedFiles=no`, which would otherwise hide every
+/// untracked file from the very list the user is confirming. Its length
+/// can exceed `Dirty(n)`; the UI compares with `dirty_paths_total`.
+fn dirty_listing(dir: &Path) -> Result<Listing, String> {
+    status_entries(dir, true)
+}
+
+/// A parsed `git status` listing.
+struct Listing {
+    /// One path per status line, in git's order.
     paths: Vec<String>,
     /// The entries of `paths` git reported as untracked (`??`).
     untracked: Vec<String>,
 }
 
-/// Read a worktree's uncommitted state.
+/// Run and parse `git status --porcelain -z`.
 ///
 /// `-z`, so a path with a space, a quote or a newline arrives as itself
 /// rather than C-quoted, and a rename is two plain tokens instead of
@@ -766,33 +805,15 @@ struct Dirt {
 /// to the same entry and is consumed with it. A rename is listed by its
 /// NEW path.
 ///
-/// Three flags, each there because a default hides something a discard
-/// would delete (#2114):
-///
-/// - `--untracked-files=all`. By default git collapses an untracked
-///   directory to one `docs/` entry, so a file added to it after the user
-///   confirmed still matched the confirmed list and went with it, a nested
-///   repository with commits of its own read as one anonymous entry, and
-///   the row said "1 uncommitted file (docs/)". It also overrides
-///   `status.showUntrackedFiles=no`, which would otherwise hide every
-///   untracked file from the very list the user is confirming. The cost is
-///   that `Dirty(n)` now counts those files individually: "5 uncommitted
-///   files" for a directory of five, which is what the sentence always
-///   claimed to say.
-/// - `--ignore-submodules=none`. `submodule.<name>.ignore=all` in
-///   `.gitmodules` hides a submodule's changes from plain status, and a
-///   hidden change is one the list cannot show.
-fn dirt(dir: &Path) -> Result<Dirt, String> {
-    let out = git(
-        dir,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )?;
+/// `--ignore-submodules=none` always: `submodule.<name>.ignore=all` in
+/// `.gitmodules` hides a submodule's changes from plain status, and a
+/// hidden change is one neither the count nor the list can show.
+fn status_entries(dir: &Path, expand_untracked: bool) -> Result<Listing, String> {
+    let mut args = vec!["status", "--porcelain", "-z", "--ignore-submodules=none"];
+    if expand_untracked {
+        args.push("--untracked-files=all");
+    }
+    let out = git(dir, &args)?;
     let mut tokens = out.split('\0');
     let mut paths = Vec::new();
     let mut untracked = Vec::new();
@@ -809,11 +830,7 @@ fn dirt(dir: &Path) -> Result<Dirt, String> {
             tokens.next();
         }
     }
-    Ok(Dirt {
-        count: paths.len() as u64,
-        paths,
-        untracked,
-    })
+    Ok(Listing { paths, untracked })
 }
 
 /// The verdicts that need no `git status`, or that outrank its answer:
@@ -3612,13 +3629,19 @@ fn classify(w: &mut Worktree, repo: &Path, default_branch: &str) {
     // last pass and is clean now does not keep a stale list.
     let v = worktree_verdict(w, default_branch, has_upstream, ahead);
     w.safety = v.safety;
-    (w.dirty_underlying, w.dirty_paths) = match v.beneath {
+    (
+        w.dirty_underlying,
+        w.dirty_paths,
+        w.dirty_paths_total,
+        w.discard_blocker,
+    ) = match v.beneath {
         Some(b) => {
+            let total = b.paths.len() as u64;
             let mut paths = b.paths;
             paths.truncate(DIRTY_PATHS_CAP);
-            (Some(b.underlying), Some(paths))
+            (Some(b.underlying), Some(paths), Some(total), b.blocker)
         }
-        None => (None, None),
+        None => (None, None, None, None),
     };
     w.upstream = Some(upstream);
     w.last_commit = git(dir, &["log", "-1", "--format=%cI"])
@@ -3849,6 +3872,8 @@ fn classify_within_calls(
         // refused calls: `None`, not a guess.
         if matches!(w.safety, Safety::Dirty(_)) {
             w.dirty_underlying = None;
+            w.dirty_paths_total = None;
+            w.discard_blocker = None;
             return;
         }
         w.safety = Safety::Unknown(match why {
@@ -4317,6 +4342,8 @@ fn collect_bounded_excluding(
                     // Not dirty, so nothing is beneath it.
                     dirty_underlying: None,
                     dirty_paths: None,
+                    dirty_paths_total: None,
+                    discard_blocker: None,
                 }],
             });
             // An orphan marker is still a checkout boundary. Its source tree
@@ -7734,9 +7761,40 @@ prunable gitdir file points to non-existent location
             "{:?}",
             w.dirty_underlying
         );
-        // The untracked directory is expanded to its file: `docs/` would
-        // hide what else is in it, and say "file" of a directory.
+        // The count is the default one (a directory is one entry), and
+        // the list expands it: `docs/` would hide what else is in it, and
+        // say "file" of a directory.
         assert_eq!(w.dirty_paths, Some(vec!["docs/log.md".to_string()]));
+        assert_eq!(w.dirty_paths_total, Some(1));
+        assert_eq!(w.discard_blocker, None);
+    }
+
+    /// R2: `Dirty(n)` is the default count, so an unmerged dirty row reads
+    /// as it always has; the list is the expanded one and carries its own
+    /// total, which is what the UI compares with.
+    #[test]
+    fn the_count_is_the_default_and_the_list_is_expanded_with_its_own_total() {
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        for f in ["a.md", "b.md", "c.md"] {
+            std::fs::write(wt.join("docs").join(f), "x\n").unwrap();
+        }
+        let w = feature_row(&repo);
+        assert_eq!(
+            w.safety,
+            Safety::Dirty(1),
+            "one directory, as plain status says"
+        );
+        assert_eq!(w.safety.reason(), "1 uncommitted file");
+        assert_eq!(w.dirty_underlying, Some(Safety::Unmerged));
+        assert_eq!(
+            w.dirty_paths,
+            Some(paths(&["docs/a.md", "docs/b.md", "docs/c.md"]))
+        );
+        assert_eq!(w.dirty_paths_total, Some(3));
+        // And exactly what plain status counts, line for line.
+        let plain = git(&wt, &["status", "--porcelain"]).unwrap();
+        assert_eq!(plain.lines().count(), 1);
     }
 
     /// An unmerged dirty worktree carries its own underlying verdict, so
@@ -7774,8 +7832,8 @@ prunable gitdir file points to non-existent location
         git_ok(&wt, &["mv", "feature.txt", "renamed feature.txt"]);
         std::fs::write(wt.join("na\u{ef}ve \"quoted\".txt"), "x\n").unwrap();
 
-        let d = dirt(&wt).unwrap();
-        assert_eq!(d.count, 2, "{:?}", d.paths);
+        let d = dirty_listing(&wt).unwrap();
+        assert_eq!(dirty_count(&wt), Ok(2), "{:?}", d.paths);
         let mut got = d.paths;
         got.sort();
         assert_eq!(
@@ -7817,6 +7875,7 @@ prunable gitdir file points to non-existent location
         let w = feature_row(&repo);
         assert_eq!(w.safety, Safety::Dirty((DIRTY_PATHS_CAP + 5) as u64));
         assert_eq!(w.dirty_paths.as_ref().map(Vec::len), Some(DIRTY_PATHS_CAP));
+        assert_eq!(w.dirty_paths_total, Some((DIRTY_PATHS_CAP + 5) as u64));
     }
 
     /// The edits ride the gate's inputs too: `worktree_safety` itself is
@@ -8047,6 +8106,14 @@ prunable gitdir file points to non-existent location
         );
         let listed = row.dirty_paths.clone().unwrap();
         assert!(listed.contains(&"libs/sub".to_string()), "{listed:?}");
+        // ...but the row says it must not be offered.
+        assert!(
+            row.discard_blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("submodule")),
+            "{:?}",
+            row.discard_blocker
+        );
 
         let err =
             remove_worktree_discarding(repo.to_str().unwrap(), wt.to_str().unwrap(), &listed, None)
@@ -8091,7 +8158,11 @@ prunable gitdir file points to non-existent location
             !plain.contains("libs/sub"),
             "premise: plain status hides it: {plain}"
         );
-        assert!(dirt(&wt).unwrap().paths.contains(&"libs/sub".to_string()));
+        assert!(dirty_listing(&wt)
+            .unwrap()
+            .paths
+            .contains(&"libs/sub".to_string()));
+        assert_eq!(dirty_count(&wt), Ok(2), "the count sees it too");
     }
 
     /// F2a: an untracked directory is listed file by file, so a file added
@@ -8128,7 +8199,10 @@ prunable gitdir file points to non-existent location
             &nested,
             &["commit", "-q", "--allow-empty", "-m", "only here"],
         );
-        assert_eq!(dirt(&wt).unwrap().untracked, paths(&["scratch-clone/"]));
+        assert_eq!(
+            dirty_listing(&wt).unwrap().untracked,
+            paths(&["scratch-clone/"])
+        );
 
         let err = remove_worktree_discarding(
             repo.to_str().unwrap(),
@@ -8142,20 +8216,38 @@ prunable gitdir file points to non-existent location
     }
 
     /// F3: `status.showUntrackedFiles=no` hides untracked files from plain
-    /// status. The list must not depend on it.
+    /// status, and the COUNT honours that (R2). The LIST must not: it is
+    /// what the user confirms, and the gate compares it.
     #[test]
     fn untracked_files_are_listed_whatever_the_status_config_says() {
         let (_t, repo, wt) = squash_merged_fixture(true);
         git_ok(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(wt.join("feature.txt"), "edited\n").unwrap();
         std::fs::write(wt.join("secret-notes.md"), "x\n").unwrap();
         assert_eq!(
             git(&wt, &["status", "--porcelain"]).unwrap().trim(),
-            "",
-            "premise: plain status is blind to it now"
+            "M feature.txt",
+            "premise: plain status is blind to the untracked file"
         );
         let w = feature_row(&repo);
-        assert_eq!(w.safety, Safety::Dirty(1));
-        assert_eq!(w.dirty_paths, Some(paths(&["secret-notes.md"])));
+        assert_eq!(w.safety, Safety::Dirty(1), "the count honours the setting");
+        assert_eq!(
+            w.dirty_paths,
+            Some(paths(&["feature.txt", "secret-notes.md"]))
+        );
+        assert_eq!(w.dirty_paths_total, Some(2));
+
+        // Confirming only what plain status showed is refused: the file it
+        // hid would have gone with the rest.
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["feature.txt"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("1 new"), "{err}");
+        assert!(wt.join("secret-notes.md").is_file());
     }
 
     /// F4: the GitHub question takes seconds. A file written while it was
@@ -8221,6 +8313,95 @@ prunable gitdir file points to non-existent location
         )
         .unwrap_err();
         assert!(err.contains("a commit was made"), "{err}");
+        assert!(wt.join("log.md").is_file());
+    }
+
+    /// R1: a repository committed with `git add <dir>` and no
+    /// `.gitmodules` is a gitlink whose `.git` lives INSIDE the worktree.
+    /// It passes the `.gitmodules` and admin-`modules` checks, shows as
+    /// ` M emb`, and `--force` would delete its only copy.
+    fn merged_worktree_with_an_embedded_repository() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+    ) {
+        let (t, repo, wt) = squash_merged_fixture(false);
+        let emb = wt.join("emb");
+        std::fs::create_dir_all(&emb).unwrap();
+        git_ok(&emb, &["init", "-q", "-b", "main"]);
+        git_ok(&emb, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git_ok(&wt, &["add", "emb"]);
+        git_ok(&wt, &["commit", "-q", "-m", "embed a repository"]);
+        git_ok(&wt, &["push", "-q", "origin", "feature"]);
+        git_ok(&repo, &["merge", "-q", "--no-edit", "feature"]);
+        git_ok(&repo, &["push", "-q", "origin", "main"]);
+        // Work inside it that exists nowhere else, and an ordinary edit.
+        git_ok(&emb, &["commit", "-q", "--allow-empty", "-m", "local only"]);
+        let local = git(&emb, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(wt.join("log.md"), "after the merge\n").unwrap();
+        (t, repo, wt, local)
+    }
+
+    #[test]
+    fn discarding_refuses_an_embedded_repository_and_its_commit_survives() {
+        let (_t, repo, wt, local) = merged_worktree_with_an_embedded_repository();
+        assert!(!wt.join(".gitmodules").exists(), "premise: no .gitmodules");
+        let row = feature_row(&repo);
+        assert!(row.dirty_underlying.as_ref().is_some_and(Safety::is_safe));
+        let listed = row.dirty_paths.clone().unwrap();
+        assert!(
+            row.discard_blocker.is_some(),
+            "the row must say it is blocked: {:?}",
+            row.discard_blocker
+        );
+        assert!(submodule_blocker(&wt).is_err());
+
+        let err =
+            remove_worktree_discarding(repo.to_str().unwrap(), wt.to_str().unwrap(), &listed, None)
+                .unwrap_err();
+        assert!(err.contains("submodule"), "{err}");
+        assert!(wt.is_dir());
+        assert_eq!(
+            git(&wt.join("emb"), &["rev-parse", "HEAD"]).unwrap().trim(),
+            local,
+            "the embedded repository's local-only commit must survive"
+        );
+    }
+
+    /// R4: an operation that began while GitHub was being asked.
+    #[test]
+    fn an_operation_begun_while_github_was_being_asked_is_refused() {
+        use super::super::github::{MergedPr, Merges};
+        let (_t, repo, wt) = squash_merged_fixture(false);
+        let head = git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(wt.join("log.md"), "one\n").unwrap();
+        let ask = |_: &str| -> Result<Merges, String> {
+            let admin = git(&wt, &["rev-parse", "--absolute-git-dir"]).unwrap();
+            std::fs::create_dir_all(Path::new(admin.trim()).join("rebase-merge")).unwrap();
+            Ok(Merges {
+                default_branch: Some("main".into()),
+                by_branch: std::collections::HashMap::from([(
+                    "feature".to_string(),
+                    vec![MergedPr {
+                        number: 9,
+                        head_oid: head.clone(),
+                        base: "main".into(),
+                    }],
+                )]),
+            })
+        };
+        let err = remove_worktree_discarding(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            &paths(&["log.md"]),
+            Some(&ask),
+        )
+        .unwrap_err();
+        assert!(err.contains("rebase began"), "{err}");
         assert!(wt.join("log.md").is_file());
     }
 
@@ -13156,10 +13337,22 @@ pub fn remove_worktree_discarding(
     // Read again, AFTER the only slow step. Everything above was true when
     // it was read; the GitHub question took seconds, and the tree can have
     // moved in them. Anything different from what was confirmed refuses.
-    let again = dirt(dir).map_err(|e| format!("could not re-read the uncommitted changes: {e}"))?;
+    let again = dirty_listing(dir)
+        .map_err(|e| format!("could not re-read the uncommitted changes: {e}"))?;
     edits_match(&again.paths, confirmed_paths)?;
     nested_repository(dir, &again.untracked)?;
     submodule_blocker(dir)?;
+    if let Some(op) = operation_in_progress(dir) {
+        return Err(format!(
+            "a {} began while this was being checked",
+            Safety::InProgress {
+                op,
+                conflicts: None
+            }
+            .reason()
+            .trim_end_matches(" in progress")
+        ));
+    }
     let head =
         git(dir, &["rev-parse", "HEAD"]).map_err(|e| format!("could not re-read HEAD: {e}"))?;
     if head.trim() != wt.head {
@@ -13188,6 +13381,14 @@ pub fn remove_worktree_discarding(
 ///   checked out;
 /// - an admin directory that cannot be located or read.
 ///
+/// - ANY gitlink in the index (mode 160000), which is the one sign that
+///   does not depend on `.gitmodules` or on where the git directory is. A
+///   repository committed with `git add <dir>` and no `.gitmodules` is a
+///   gitlink whose `.git` lives INSIDE the worktree: it passes both checks
+///   above, shows as ` M emb` or not at all, and `--force` deletes its only
+///   copy (the recheck's R1, reproduced). Git's own removal without
+///   `--force` refuses it. A listing that cannot be read refuses too.
+///
 /// Wider than needed on purpose: an uninitialised submodule also refuses,
 /// and a repository with submodules never offers this. The ordinary
 /// removal and Remove anyway are unchanged.
@@ -13195,6 +13396,11 @@ fn submodule_blocker(dir: &Path) -> Result<(), String> {
     const WHY: &str = "this worktree has submodules, and removing it would delete their git \
                        directories along with any commit that was never pushed";
     if super::submodule::has_submodules(dir) {
+        return Err(WHY.into());
+    }
+    let staged = git(dir, &["ls-files", "--stage", "-z"])
+        .map_err(|e| format!("could not check this worktree for submodules: {e}"))?;
+    if staged.split('\0').any(|e| e.starts_with("160000 ")) {
         return Err(WHY.into());
     }
     let gitfile = std::fs::read_to_string(dir.join(".git"))

@@ -883,6 +883,27 @@ pub struct Worktree {
     /// slash marks a directory, never a file).
     #[serde(default)]
     pub dirty_paths: Option<Vec<String>>,
+    /// How many paths the UNCAPPED, expanded list has (#2114), when
+    /// `dirty_paths` does.
+    ///
+    /// NOT `Dirty(n)`. `n` is the default `git status` count -- an
+    /// untracked directory is one entry in it, so an unmerged dirty row
+    /// reads exactly as it always has -- while `dirty_paths` expands every
+    /// untracked directory to its files. A list shorter than THIS is a
+    /// truncation; comparing with `n` would mistake a directory of fifty
+    /// files for a complete list of one. `None` is not computed.
+    #[serde(default)]
+    pub dirty_paths_total: Option<u64>,
+    /// Why "Discard changes and remove" must not be offered for a reason
+    /// the status list cannot show (#2114): the tree has a submodule or an
+    /// embedded repository, or an untracked path lies in a nested one.
+    /// Their git directories and unpushed commits are deleted by
+    /// `--force`, and the list would show them as one ordinary path, or as
+    /// nothing. `None` means none was found, and is only meaningful with
+    /// `dirty_underlying`: both are absent together when not computed. The
+    /// command re-derives it fresh and refuses regardless.
+    #[serde(default)]
+    pub discard_blocker: Option<String>,
 }
 
 /// How many uncommitted paths a classified row carries (#2114).
