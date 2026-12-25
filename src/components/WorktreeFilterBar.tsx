@@ -1,6 +1,7 @@
 import { useFilters } from "@/store/filters";
 import type { Filters } from "@/lib/derive";
 import type { Worktree } from "@/types/pr";
+import { DIRTY_MERGED_FACET, worktreeFacets } from "@/lib/worktrees";
 
 /// The safety verdicts offered as facets, in the order they appear.
 ///
@@ -29,6 +30,11 @@ const FACETS: { kind: string; label: string }[] = [
   // pins this against `safetyReason`, which is how the mismatch was
   // found.
   { kind: "dirty", label: "Uncommitted" },
+  // #2114. A SUBSET of the facet above, not a verdict of its own: the row
+  // reads "merged as #N · 1 uncommitted file", and these are the dirty
+  // rows whose only obstacle is those edits. `worktreeFacets` is what
+  // puts a row under both.
+  { kind: DIRTY_MERGED_FACET, label: "Merged, uncommitted" },
   { kind: "unpushed", label: "Unpushed" },
   { kind: "never_pushed", label: "Never pushed" },
   { kind: "unmerged", label: "Not merged" },
@@ -78,7 +84,7 @@ export function WorktreeFilterBar({
   const counts = new Map<string, number>();
   for (const w of rows) {
     if (w.is_main) continue;
-    counts.set(w.safety.kind, (counts.get(w.safety.kind) ?? 0) + 1);
+    for (const kind of worktreeFacets(w)) counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
 
   const active =

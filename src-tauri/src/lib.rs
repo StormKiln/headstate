@@ -520,6 +520,7 @@ pub fn run() {
             commands::claude_launch_terms,
             commands::assessed_worktrees,
             commands::remove_worktree_forced,
+            commands::remove_worktree_discarding,
             commands::unlock_worktree,
             commands::prune_worktrees,
             commands::size_worktrees,

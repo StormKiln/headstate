@@ -4125,6 +4125,58 @@ pub async fn remove_worktree_forced(
 }
 
 #[tauri::command]
+/// Remove a worktree whose only obstacle is uncommitted edits, after the
+/// user confirmed exactly which paths those are (#2114).
+///
+/// `confirmed_paths` is the list the confirmation showed. The gate in
+/// `worktrees::remove_worktree_discarding` compares it with what `git
+/// status` says NOW and refuses on any difference, and re-proves the
+/// verdict beneath the edits fresh, asking GitHub fresh when signed in --
+/// the same second route `remove_worktree` has (#1440). It never skips the
+/// gate the way `remove_worktree_forced` does.
+///
+/// Drops the assessment mark like the forced removal does, for the same
+/// reason: the worktree is gone, and a mark that outlives it describes
+/// nothing.
+///
+/// `spawn_blocking`: a status, a merge check, and possibly a GitHub round
+/// trip, then the removal.
+pub async fn remove_worktree_discarding(
+    app: AppHandle,
+    repo_path: String,
+    worktree_path: String,
+    confirmed_paths: Vec<String>,
+) -> Result<(), String> {
+    let client = app.state::<GhClient>().0.clone();
+    let repo = repo_path.clone();
+    let wt = worktree_path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let ask = client.map(|c| crate::worktrees::github::blocking_ask(c, repo.clone()));
+        let ask_ref = ask.as_ref().map(|a| a as crate::worktrees::github::Ask<'_>);
+        crate::worktrees::remove_worktree_discarding(&repo, &wt, &confirmed_paths, ask_ref)
+    })
+    .await
+    .map_err(|e| format!("removal failed to run: {e}"))?;
+    match &result {
+        Ok(()) => log::warn!("{worktree_path} removed with its uncommitted changes"),
+        Err(e) => log::warn!("refused to discard and remove {worktree_path}: {e}"),
+    }
+    result?;
+    match open_db(&db_path(&app)) {
+        Err(e) if e.forbids_writing() => {
+            log::warn!("not dropping the assessment mark: {e}");
+        }
+        Err(_) => {}
+        Ok(conn) => {
+            if let Err(e) = set_assessed(&conn, &worktree_path, None) {
+                log::warn!("not dropping the assessment mark: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 /// Clear a worktree's lock (#775).
 ///
 /// Reached only from a confirmation that names the holder, the age, and

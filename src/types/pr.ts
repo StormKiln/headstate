@@ -334,6 +334,39 @@ export interface Worktree {
   locked?: string | null;
   /// Git's prunable reason, or null when the registration is live.
   prunable?: string | null;
+  /// What this row would read as with its uncommitted edits set aside
+  /// (#2114), when `safety` is `dirty`. The same idea as `Lock.underlying`.
+  ///
+  /// ADDITIVE: `dirty` keeps its count on the wire, and `safety` stays
+  /// `dirty` however merged the branch is, so an older build or the phone
+  /// reading only `safety` is unaffected. `null`/absent is NOT COMPUTED
+  /// (the row is not dirty, or the classification ran out of budget), and
+  /// must never be read as "unmerged": absent is not zero. Display and
+  /// the input to the discard confirmation; the backend re-derives it at
+  /// delete time.
+  dirty_underlying?: Safety | null;
+  /// The paths behind a `dirty` row's count (#2114), capped.
+  ///
+  /// SHORTER than `safety.detail` means truncated, and then the list is a
+  /// sample: say "first N of M", and offer no discard over it, because the
+  /// user cannot confirm what they cannot see. The count stays
+  /// authoritative.
+  dirty_paths?: string[] | null;
+  /**
+   * How many paths the expanded, uncapped list has (#2114). NOT `Dirty(n)`,
+   * which is the plain `git status` count: an untracked directory is one
+   * entry there and its files here. `dirty_paths` shorter than this is a
+   * truncation. Absent is not computed.
+   */
+  dirty_paths_total?: number | null;
+  /**
+   * Why "Discard changes and remove" must not be offered (#2114): a
+   * submodule or an embedded repository (a gitlink in the index, with or
+   * without `.gitmodules`), or a nested repository among the untracked
+   * paths. Null is none found, and only means that when `dirty_underlying`
+   * is present.
+   */
+  discard_blocker?: string | null;
 }
 
 export interface WorktreeRepo {

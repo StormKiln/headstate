@@ -16,6 +16,7 @@ import {
   useAssessed,
   usePullRequests,
   useRemoveWorktreeForced,
+  useRemoveWorktreeDiscarding,
   useRemoveWorktrees,
   useWorktreeSafety,
   useWorktreeSizes,
@@ -51,6 +52,7 @@ import {
   ORPHAN_FILTER,
   forceWarning,
   safetyReason,
+  worktreeReason,
   safetyTone,
   upstreamReasonAged,
   upstreamShort,
@@ -150,6 +152,7 @@ function Row({
   removing = false,
   assessed = false,
   onForce,
+  onDiscard,
   onUnlock,
   onRemoveOrphan,
   onPull,
@@ -200,6 +203,9 @@ function Row({
   /// moved since. Unlocks the override.
   assessed?: boolean;
   onForce: (wt: Worktree) => void;
+  /// Open the confirmation for discarding a merged worktree's uncommitted
+  /// edits along with it (#2114). Only called for a row `canDiscard`.
+  onDiscard: (wt: Worktree) => void;
   /// Clear this worktree's lock (#775). Removes nothing; it opens a
   /// confirmation naming the holder and the age.
   onUnlock: (wt: Worktree) => void;
@@ -388,7 +394,7 @@ function Row({
   /// explains is worse than no tooltip: this is the ONLY place the
   /// truncated tail survives (#818), so it has to be complete.
   const safetyTitle = [
-    pending ? null : safetyReason(wt.safety),
+    pending ? null : worktreeReason(wt),
     wt.merged_at ? `merged ${wt.merged_at}` : null,
     wt.upstream && wt.is_main ? upstreamReasonAged(wt.upstream, fetchedAt, scannedAt) : null,
     wt.upstream && !wt.is_main ? upstreamShort(wt.upstream) : null,
@@ -457,7 +463,7 @@ function Row({
         aria-live="polite"
         aria-busy={pending || sizePending ? true : undefined}
       >
-        {pending ? <Skeleton className="w-40" /> : safetyReason(wt.safety)}
+        {pending ? <Skeleton className="w-40" /> : worktreeReason(wt)}
         {/* WHICH KIND of dirt, beside the count (#1138). The count is
             already right -- `git status --porcelain` reports a dirty
             submodule as a ` M <path>` line, so `Dirty` already wins and
@@ -703,6 +709,7 @@ function Row({
         onForget={onForget}
         onRemove={onRemove}
         onForce={onForce}
+        onDiscard={onDiscard}
         onUnlock={onUnlock}
       />
       </span>
@@ -879,6 +886,7 @@ const MemoRow = memo(Row, sameRowProps);
 type RowHandlers = {
   onToggle: (path: string, shiftKey: boolean) => void;
   onForce: (wt: Worktree) => void;
+  onDiscard: (wt: Worktree) => void;
   onUnlock: (wt: Worktree) => void;
   onRemoveOrphan: (wt: Worktree) => void;
   onPull: (wt: Worktree) => void;
@@ -947,6 +955,7 @@ function WorktreeRowList({
       pr={prFor(wt.branch)}
       assessed={isAssessed(wt.path)}
       onForce={h.onForce}
+      onDiscard={h.onDiscard}
       onUnlock={h.onUnlock}
       onRemoveOrphan={h.onRemoveOrphan}
       onPull={h.onPull}
@@ -1576,6 +1585,7 @@ export function WorktreesPage() {
   const removalProgress = useRemovalProgress();
   const removeMany = useRemoveWorktrees();
   const forceRemove = useRemoveWorktreeForced();
+  const discardRemove = useRemoveWorktreeDiscarding();
   const { data: assessedPaths } = useAssessed();
   const { data: prs } = usePullRequests();
   // Indexed once per PR list rather than scanned per row per render
@@ -1787,6 +1797,15 @@ export function WorktreesPage() {
   );
 
   const [forcing, setForcing] = useState<Worktree | null>(null);
+  /// The merged worktree whose uncommitted edits the user is being asked
+  /// to confirm losing, or null (#2114).
+  ///
+  /// Its own slot, not `forcing` with a flag: `forcing` is the gate-skipping
+  /// removal and this is a narrower command with a different argument (the
+  /// exact list of paths). The dialog holds the PATHS it showed as its own
+  /// snapshot (`discarding.dirty_paths` at open time is captured in the
+  /// row object), so what is sent is what was read.
+  const [discarding, setDiscarding] = useState<Worktree | null>(null);
   /// The worktree whose lock the user is being asked to confirm
   /// clearing, or null (#775).
   ///
@@ -2283,6 +2302,7 @@ export function WorktreesPage() {
             repoPath=""
             assessed={false}
             onForce={setForcing}
+            onDiscard={setDiscarding}
             onUnlock={setUnlocking}
             onRemoveOrphan={setPendingOrphan}
             onPull={runPull}
@@ -3265,6 +3285,96 @@ export function WorktreesPage() {
         </Dialog>
       ) : null}
 
+      {/* The discard confirmation (#2114).
+
+          For a worktree whose branch merged and which was then written
+          to: the verdict that governs the button is still "uncommitted",
+          and this is the one door through it. It lists EVERY path that
+          will be lost -- the same list the command is sent, and which it
+          compares with `git status` again at delete time -- and says it
+          cannot be undone, because it cannot: the files are not in git.
+
+          Capped at what the backend sent. `canDiscard` refuses a
+          truncated list before this can open, so what is shown is all of
+          it. */}
+      {discarding && discarding.dirty_paths ? (
+        <Dialog open onOpenChange={(o) => !o && setDiscarding(null)}>
+          <DialogContent className="max-w-lg">
+            <DialogTitle>
+              Discard changes and remove {pathBasename(discarding.path)}?
+            </DialogTitle>
+            <ActingOnDesktop />
+            <p className="mt-3 break-all font-mono text-xs text-[#8b949e]">{discarding.path}</p>
+            <p className="mt-3 text-sm text-[#e6edf3]">{worktreeReason(discarding)}</p>
+            <p className="mt-3 text-sm text-[#e6edf3]">
+              These uncommitted {discarding.dirty_paths.length === 1 ? "change" : "changes"} will
+              be lost:
+            </p>
+            <ul
+              aria-label="Uncommitted paths that will be lost"
+              className="mt-2 max-h-48 overflow-auto rounded border border-[#30363d] bg-[#0d1117] p-2 font-mono text-xs text-[#e6edf3]"
+            >
+              {discarding.dirty_paths.map((p) => (
+                <li key={p} className="break-all">
+                  {p}
+                </li>
+              ))}
+            </ul>
+            {/* Ignored files are not in the list above, because git does not
+                report them, and they go too: `.env`, local config, build
+                output. The list is of what git calls changes; the
+                directory is all of it. */}
+            <p className="mt-3 text-sm text-[#e6edf3]">
+              Files git ignores in this worktree, such as local configuration, are deleted too.
+            </p>
+            <p className="mt-3 text-sm text-[#f85149]">
+              This cannot be undone.{" "}
+              {discarding.branch
+                ? "The branch itself is merged and stays in git; "
+                : "This checkout has no branch, and its commits are already merged; "}
+              the changes above are not in git.
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDiscarding(null)}
+                className="rounded border border-[#30363d] px-3 py-1.5 text-sm hover:bg-[#21262d]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = discarding;
+                  const paths = target.dirty_paths ?? [];
+                  const name = pathBasename(target.path);
+                  setDiscarding(null);
+                  setRemoving(target.path);
+                  discardRemove(selected?.path ?? "", target.path, paths).then(
+                    () => {
+                      setRemoving(null);
+                      toast.success(`Removed ${name}`);
+                    },
+                    // The backend's own words: a refusal here is usually
+                    // "the changes are not the ones you confirmed", and
+                    // that sentence is what the user needs.
+                    (e: unknown) => {
+                      setRemoving(null);
+                      toast.error(`Could not remove ${name}`, {
+                        description: typeof e === "string" ? e : undefined,
+                      });
+                    },
+                  );
+                }}
+                className="rounded bg-[#da3633] px-3 py-1.5 text-sm font-medium text-white hover:bg-[#c93c37]"
+              >
+                Discard changes and remove
+              </button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+
       {/* The unlock confirmation (#775).
 
           #753 declined an unlock action on the grounds that a button
@@ -3860,6 +3970,7 @@ export function WorktreesPage() {
             handlers={{
               onToggle: toggleRow,
               onForce: setForcing,
+              onDiscard: setDiscarding,
               onUnlock: setUnlocking,
               onRemoveOrphan: setPendingOrphan,
               onPull: runPull,

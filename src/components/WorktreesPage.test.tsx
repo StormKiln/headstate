@@ -255,6 +255,7 @@ vi.mock("../api/hooks", () => ({
   useRemoveWorktree: () => removeFn,
   useRemoveWorktrees: () => removeManyFn,
   useRemoveWorktreeForced: () => forceFn,
+  useRemoveWorktreeDiscarding: () => discardFn,
   useUnlockWorktree: () => unlockFn,
   useUnlockWorktrees: () => unlockManyFn,
   usePruneWorktrees: () => pruneFn,
@@ -288,6 +289,9 @@ vi.mock("../api/hooks", () => ({
 
 const removeFn = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 const forceFn = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+const discardFn = vi.hoisted(() =>
+  vi.fn<(...args: unknown[]) => Promise<void>>(() => Promise.resolve()),
+);
 const unlockFn = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 type Outcome = { path: string; error: string | null };
 const removeManyFn = vi.hoisted(() =>
@@ -3039,6 +3043,151 @@ describe("WorktreesPage", () => {
       fireEvent.click(screen.getByRole("button", { name: /i have reviewed this/i }));
       expect(forceFn).toHaveBeenCalled();
       await settle();
+    });
+
+    /// #2114: a merged worktree with uncommitted edits. The row says it
+    /// merged, the menu offers the discard, and the dialog lists every
+    /// path that will be lost before anything is sent.
+    describe("a merged worktree with uncommitted edits (#2114)", () => {
+      const mergedDirty = (over: Partial<Worktree> = {}) =>
+        wt({
+          safety: { kind: "dirty", detail: 2 },
+          dirty_underlying: { kind: "merged_as_pr", detail: 1375 },
+          dirty_paths: ["docs/work/x/README.md", "notes.md"],
+          dirty_paths_total: 2,
+          ...over,
+        });
+
+      it("reads the merge and the edits on the row", () => {
+        state.classified = [mergedDirty()];
+        render(<WorktreesPage />);
+        expect(
+          screen.getByText(/merged as #1375 on GitHub · 2 uncommitted files/),
+        ).toBeTruthy();
+      });
+
+      it("reads an unmerged dirty row exactly as before", () => {
+        state.classified = [
+          mergedDirty({ dirty_underlying: { kind: "unmerged" } }),
+        ];
+        render(<WorktreesPage />);
+        expect(screen.getByText(/^2 uncommitted files/)).toBeTruthy();
+        expect(screen.queryByText(/merged as/)).toBeNull();
+      });
+
+      it("lists every path and says it cannot be undone, then sends exactly those paths", async () => {
+        discardFn.mockClear();
+        state.classified = [mergedDirty()];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        // Nothing is sent by opening the dialog.
+        expect(discardFn).not.toHaveBeenCalled();
+
+        const dialog = screen.getByRole("dialog");
+        const list = within(dialog).getByRole("list", {
+          name: /uncommitted paths that will be lost/i,
+        });
+        expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+          "docs/work/x/README.md",
+          "notes.md",
+        ]);
+        expect(dialog.textContent).toMatch(/cannot be undone/i);
+
+        fireEvent.click(
+          within(dialog).getByRole("button", { name: /^discard changes and remove$/i }),
+        );
+        await waitFor(() =>
+          expect(discardFn).toHaveBeenCalledWith("/code/proj", "/code/proj-a", [
+            "docs/work/x/README.md",
+            "notes.md",
+          ]),
+        );
+        // Not the gate-skipping removal.
+        expect(forceFn).not.toHaveBeenCalled();
+      });
+
+      it("says git-ignored files in the worktree are deleted too", () => {
+        state.classified = [mergedDirty()];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        expect(screen.getByRole("dialog").textContent).toMatch(
+          /files git ignores in this worktree.*deleted too/i,
+        );
+      });
+
+      it("says the branch stays in git only when there is a branch", () => {
+        state.classified = [mergedDirty()];
+        const { unmount } = render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        expect(screen.getByRole("dialog").textContent).toMatch(/branch itself is merged/i);
+        unmount();
+
+        // A detached row has no branch to keep.
+        state.classified = [
+          mergedDirty({
+            branch: "",
+            dirty_underlying: { kind: "detached_merged", detail: "detached at v1.0.0" },
+          }),
+        ];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        const text = screen.getByRole("dialog").textContent ?? "";
+        expect(text).toMatch(/no branch/i);
+        expect(text).not.toMatch(/branch itself is merged/i);
+      });
+
+      it("offers no discard over a submodule or a nested repository", () => {
+        state.classified = [
+          mergedDirty({ submodules: { total: 1, dirty: 0, out_of_sync: 0 } }),
+        ];
+        const { unmount } = render(<WorktreesPage />);
+        openKebab();
+        expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+        unmount();
+        state.classified = [
+          mergedDirty({
+            safety: { kind: "dirty", detail: 1 },
+            dirty_paths: ["clone/"],
+            dirty_paths_total: 1,
+          }),
+        ];
+        render(<WorktreesPage />);
+        openKebab();
+        expect(screen.queryByRole("menuitem", { name: /discard changes/i })).toBeNull();
+      });
+
+      it("sends nothing when cancelled", () => {
+        discardFn.mockClear();
+        state.classified = [mergedDirty()];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        fireEvent.click(
+          within(screen.getByRole("dialog")).getByRole("button", { name: /cancel/i }),
+        );
+        expect(discardFn).not.toHaveBeenCalled();
+      });
+
+      it("shows the backend's refusal rather than a generic failure", async () => {
+        discardFn.mockRejectedValueOnce(
+          "the uncommitted changes are not the ones you confirmed (1 new, 0 gone) -- review them again",
+        );
+        state.classified = [mergedDirty()];
+        render(<WorktreesPage />);
+        openKebab();
+        fireEvent.click(screen.getByRole("menuitem", { name: /discard changes and remove/i }));
+        fireEvent.click(
+          within(screen.getByRole("dialog")).getByRole("button", {
+            name: /^discard changes and remove$/i,
+          }),
+        );
+        await waitFor(() => expect(toastError).toHaveBeenCalled());
+        expect(JSON.stringify(toastError.mock.calls[0])).toMatch(/not the ones you confirmed/);
+      });
     });
 
     /// #753's finding, reused rather than reworded.

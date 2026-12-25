@@ -1,6 +1,6 @@
-import { Bot, MoreHorizontal, RotateCcw, Trash2, Unlock } from "lucide-react";
+import { Bot, Eraser, MoreHorizontal, RotateCcw, Trash2, Unlock } from "lucide-react";
 import type { Worktree } from "../types/pr";
-import { forceWarning, isSafe, safetyReason } from "../lib/worktrees";
+import { canDiscard, forceWarning, isSafe, safetyReason, worktreeReason } from "../lib/worktrees";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -40,6 +40,7 @@ export function WorktreeKebab({
   onForget,
   onRemove,
   onForce,
+  onDiscard,
   onUnlock,
 }: {
   worktree: Worktree;
@@ -74,6 +75,10 @@ export function WorktreeKebab({
   /// The override, behind the same confirmation the "Remove anyway…"
   /// button opens. It relaxes Headstate's gate, not git's.
   onForce: (wt: Worktree) => void;
+  /// Remove a merged worktree together with its uncommitted edits, behind
+  /// a confirmation listing every path that will be lost (#2114). Only
+  /// offered where `canDiscard`; the backend re-proves it at delete time.
+  onDiscard: (wt: Worktree) => void;
   /// Clear the lock, behind a confirmation naming the holder and the
   /// age (#775). Only offered on a locked row, and it removes nothing.
   onUnlock: (wt: Worktree) => void;
@@ -284,6 +289,30 @@ export function WorktreeKebab({
                 <span className="mt-0.5 block text-[#8b949e]">
                   {safetyReason(worktree.safety)}
                 </span>
+              </span>
+            </DropdownMenuItem>
+          ) : null}
+
+          {/* Discard and remove, only over a merged branch whose edits
+              are all listed (#2114).
+
+              ABOVE the generic removal, because it is the more specific
+              and more useful reading of the same row: the branch merged,
+              and the edits are what remain. The generic item below still
+              exists for the user who wants the old behaviour. Red, like
+              every removal here -- the edits are not in git and this
+              cannot be undone, and the dialog says so with the paths. */}
+          {canDiscard(worktree) ? (
+            <DropdownMenuItem
+              className={destructive}
+              onClick={() => {
+                onDiscard(worktree);
+              }}
+            >
+              <Eraser className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="min-w-0">
+                Discard changes and remove…
+                <span className="mt-0.5 block text-[#8b949e]">{worktreeReason(worktree)}</span>
               </span>
             </DropdownMenuItem>
           ) : null}

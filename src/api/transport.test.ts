@@ -177,6 +177,7 @@ const ROWS: Row[] = [
   row(api.dockerStart, [], "docker_start"),
   row(api.assessedWorktrees, [], "assessed_worktrees"),
   row(api.removeWorktreeForced, [repoPath, worktreePath], "remove_worktree_forced", { repoPath, worktreePath }),
+  row(api.removeWorktreeDiscarding, [repoPath, worktreePath, ["a.md"]], "remove_worktree_discarding", { repoPath, worktreePath, confirmedPaths: ["a.md"] }),
   row(api.unlockWorktree, [repoPath, worktreePath], "unlock_worktree", { repoPath, worktreePath }),
   row(api.pruneWorktrees, [repoPath], "prune_worktrees", { repoPath }),
   row(api.claudifyCommand, [repoPath, worktreePath, branch], "claudify_command", { repoPath, worktreePath, branch }),

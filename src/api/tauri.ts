@@ -550,6 +550,18 @@ export const assessedWorktrees = () => call<string[]>("assessed_worktrees");
 export const removeWorktreeForced = (repoPath: string, worktreePath: string) =>
   call<void>("remove_worktree_forced", { repoPath, worktreePath });
 
+/// Remove a merged worktree together with its uncommitted edits (#2114).
+///
+/// `confirmedPaths` is exactly the list the confirmation showed. The
+/// backend re-reads the tree and refuses if the paths differ or the
+/// branch beneath them is no longer provably merged; it is not a way past
+/// the safety gate, which `removeWorktreeForced` is.
+export const removeWorktreeDiscarding = (
+  repoPath: string,
+  worktreePath: string,
+  confirmedPaths: string[],
+) => call<void>("remove_worktree_discarding", { repoPath, worktreePath, confirmedPaths });
+
 /// Clear a worktree's lock (#775). Removes nothing -- `git worktree
 /// lock` puts it back -- but it clears a guard, so it is reached only
 /// from a confirmation naming the holder and the age.
