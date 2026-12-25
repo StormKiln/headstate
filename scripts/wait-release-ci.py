@@ -22,7 +22,9 @@ attempt must pass on its own. Without it, an excused latest attempt refuses.
 `--check-runs` also requires every check run on the commit (all attempts,
 every suite, minus `--ignore-checks`) to be `success` or one of the excused
 jobs above. That replaces lewagon/wait-on-check-action, which could not tell
-a capacity cancellation from a real one.
+a capacity cancellation from a real one. A non-success check run is judged
+only once nothing is pending: a capacity-cancelled job completes while its own
+attempt is still running, before the gate can know it is excused (v10.12.5).
 """
 import argparse
 import re
@@ -162,13 +164,21 @@ def ready(api, sha, tag, observed=None, rerun=None, ignore=None, needs=None):
                     raise AdmissionError(f'CI run {run["id"]} attempt {number}: {job.get("name")} was not successful')
     if ignore is not None:
         checks = api.pages(f'repos/{api.repo}/commits/{quote(sha)}/check-runs?filter=all', key='check_runs')
+        refusal = None
         for check in checks:
             if check.get('name') in ignore:
                 continue
             if check.get('status') != 'completed':
                 pending = True
             elif check.get('conclusion') != 'success' and check.get('id') not in excused:
-                raise AdmissionError(f'check run {check.get("name")} ({check.get("id")}) concluded {check.get("conclusion")}; refusing release')
+                refusal = refusal or f'check run {check.get("name")} ({check.get("id")}) concluded {check.get("conclusion")}; refusing release'
+        # `excused` is only known for COMPLETED attempts, but a check run
+        # completes on its own -- a capacity-cancelled job finishes 15 minutes
+        # in while the rest of its attempt is still running. Refusing it then
+        # burned v10.12.5. While anything is pending, an unexcused check is
+        # not yet a verdict; it refuses once the evidence is complete.
+        if refusal and not pending:
+            raise AdmissionError(refusal)
     return not pending
 
 
