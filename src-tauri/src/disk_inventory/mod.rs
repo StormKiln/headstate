@@ -2,6 +2,7 @@
 pub mod accounting;
 pub mod commands;
 pub mod discovery;
+pub mod home;
 pub mod measure;
 pub mod model;
 pub mod platform;

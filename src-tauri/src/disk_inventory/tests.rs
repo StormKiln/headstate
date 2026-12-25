@@ -455,6 +455,54 @@ fn cooperative_cancel_keeps_measured_bytes_and_marks_remaining_unknown() {
 }
 
 #[test]
+fn the_observation_names_the_data_volume_when_two_volumes_share_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let found = discovery::discover(
+        &[],
+        &Settings {
+            external_roots: vec![dir.path().display().to_string()],
+            additional_locations: false,
+        },
+        &stop,
+        Instant::now(),
+    );
+    let device = platform::file_facts(dir.path(), &std::fs::symlink_metadata(dir.path()).unwrap())
+        .unwrap()
+        .volume;
+    let mut sealed = volume_fixture("unverified:/", "/");
+    sealed.device = device.clone();
+    let mut data = volume_fixture("apfs:data", "/System/Volumes/Data");
+    data.device = device;
+    let output = measure::measure(
+        found,
+        vec![sealed, data],
+        "same".into(),
+        "shared-device",
+        &stop,
+        Instant::now(),
+        |_, _| {},
+    );
+    assert_eq!(output[0].volume.id, "apfs:data");
+}
+
+fn volume_fixture(id: &str, mount: &str) -> Volume {
+    Volume {
+        id: id.into(),
+        device: String::new(),
+        identity_stable: false,
+        mount: mount.into(),
+        label: String::new(),
+        scope: String::new(),
+        capacity: None,
+        used: None,
+        available: None,
+        method: String::new(),
+        limitation: None,
+    }
+}
+
+#[test]
 fn replaced_location_during_walk_cannot_claim_comparable_identity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
@@ -1371,4 +1419,87 @@ fn checkpoint_limit_retains_known_floor_and_ends_continuation_truthfully() {
     assert!(terminal[0].coverage.iter().any(|c| c.affects_completeness
         && c.reason.contains("checkpoint")
         && c.reason.contains("narrower roots")));
+}
+
+#[test]
+fn manifest_build_output_needs_an_adjacent_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    assert_eq!(discovery::manifest_build_output(p, "target"), None);
+    std::fs::write(p.join("Cargo.toml"), "").unwrap();
+    assert_eq!(
+        discovery::manifest_build_output(p, "target"),
+        Some("Cargo output")
+    );
+    assert_eq!(discovery::manifest_build_output(p, "node_modules"), None);
+    std::fs::write(p.join("package.json"), "").unwrap();
+    assert_eq!(
+        discovery::manifest_build_output(p, "node_modules"),
+        Some("Node dependencies")
+    );
+    assert_eq!(discovery::manifest_build_output(p, ".build"), None);
+    std::fs::write(p.join("Package.swift"), "").unwrap();
+    assert_eq!(
+        discovery::manifest_build_output(p, ".build"),
+        Some("Swift build output")
+    );
+    // Name-only candidates are never manifest-backed.
+    assert_eq!(discovery::manifest_build_output(p, "dist"), None);
+    assert_eq!(discovery::manifest_build_output(p, ".terraform"), None);
+}
+
+#[test]
+fn scope_paths_lists_roots_then_external_then_additional_only_when_enabled() {
+    let roots = vec!["/a".to_string()];
+    let mut settings = Settings {
+        external_roots: vec!["/b".into()],
+        additional_locations: false,
+    };
+    let paths = discovery::scope_paths(&roots, &settings);
+    assert_eq!(
+        paths,
+        vec![
+            std::path::PathBuf::from("/a"),
+            std::path::PathBuf::from("/b")
+        ]
+    );
+    settings.additional_locations = true;
+    assert!(discovery::scope_paths(&roots, &settings).len() > 2);
+}
+
+#[test]
+fn inventory_configuration_matches_the_serialized_pair() {
+    let roots = vec!["/a".to_string()];
+    let settings = Settings::default();
+    assert_eq!(
+        super::commands::inventory_configuration(&roots, &settings).unwrap(),
+        serde_json::to_string(&(&roots, &settings)).unwrap()
+    );
+}
+
+#[test]
+fn the_additional_locations_list_has_one_definition() {
+    let roots = vec!["/a".to_string()];
+    let settings = Settings {
+        external_roots: vec![],
+        additional_locations: true,
+    };
+    let from_home = discovery::scope_paths(&roots, &settings);
+    let additional = discovery::additional_locations(
+        &settings,
+        &discovery::provider_paths()
+            .into_iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect::<Vec<_>>(),
+    );
+    let tail: Vec<_> = from_home
+        .iter()
+        .skip(1)
+        .map(|p| p.display().to_string())
+        .collect();
+    assert_eq!(
+        tail, additional,
+        "the home scan must prune exactly what the inventory measures"
+    );
+    assert!(discovery::additional_locations(&Settings::default(), &[]).is_empty());
 }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Headstate measures the space that files in your Desktop folder use when you include it in the disk scan, to show what takes space on your Mac, and finds and reads your code repositories there.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Headstate measures the space that files in your Documents folder use when you include it in the disk scan, to show what takes space on your Mac, and finds and reads your code repositories there.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Headstate measures the space that files in your Downloads folder use when you include it in the disk scan, to show what takes space on your Mac, and finds and reads your code repositories there.</string>
+</dict>
+</plist>
