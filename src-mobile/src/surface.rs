@@ -117,6 +117,12 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("set_disk_inventory_settings", Class::Local),
     ("start_disk_inventory", Class::Local),
     ("cancel_disk_inventory", Class::Local),
+    ("disk_home_scan_capabilities", Class::Read),
+    ("set_disk_home_scan_settings", Class::Local),
+    ("start_disk_home_scan", Class::Local),
+    ("cancel_disk_home_scan", Class::Local),
+    ("disk_home_scan_status", Class::Read),
+    ("disk_home_scan_result", Class::Read),
     // Read: what a previous scan already found, so a cold start paints
     // rows instead of a blank page (#1152). Same class as the scan
     // above -- it returns the same information, just earlier -- and it

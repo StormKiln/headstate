@@ -201,6 +201,33 @@ mod tests {
         out
     }
 
+    /// Whether an item head is one that has a braced body or ends at its own
+    /// `;`: `fn`, `impl`, `mod`, `trait`, `struct`, `enum` or `union`, with any
+    /// visibility and qualifiers in front.
+    fn is_block_item(head: &str) -> bool {
+        let mut rest = head;
+        loop {
+            let before = rest;
+            for prefix in ["pub ", "async ", "unsafe ", "const ", "default "] {
+                rest = rest.strip_prefix(prefix).unwrap_or(rest);
+            }
+            if let Some(after) = rest.strip_prefix("pub(") {
+                rest = after.split_once(") ").map_or(after, |(_, tail)| tail);
+            }
+            if let Some(after) = rest.strip_prefix("extern \"") {
+                rest = after.split_once("\" ").map_or(after, |(_, tail)| tail);
+            }
+            if rest == before {
+                break;
+            }
+        }
+        [
+            "fn ", "impl", "mod ", "trait ", "struct ", "enum ", "union ",
+        ]
+        .iter()
+        .any(|k| rest.starts_with(k))
+    }
+
     /// For each of `src.lines()`, whether it is TEST code: the complement
     /// of [`production`], which is built from it, so the two can never
     /// disagree about where a test module ends.
@@ -215,7 +242,11 @@ mod tests {
         // before eating it ends every block after one line -- which is
         // how this first reported a test in `auth.rs` as production code.
         let mut skipping: Option<bool> = None;
-        for line in src.lines() {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut at = 0usize;
+        while at < lines.len() {
+            let line = lines[at];
+            at += 1;
             let top_level = !line.starts_with([' ', '\t']) && !line.is_empty();
             match skipping {
                 Some(true) => {
@@ -238,13 +269,156 @@ mod tests {
                 None => {}
             }
             if line.trim_start().starts_with("#[cfg(test)]") {
-                skipping = Some(true);
                 out.push(true);
+                if top_level {
+                    skipping = Some(true);
+                    continue;
+                }
+                // INDENTED: it marks the one item or statement after it, a
+                // test-only hook or field inside production code. Taking it
+                // for a column-0 block hid the rest of the function and every
+                // sibling after it. The item ends where its brackets balance
+                // and a line closes it with `;`, `,` or `}`.
+                while at < lines.len()
+                    && ["#[", "///", "//"]
+                        .iter()
+                        .any(|p| lines[at].trim_start().starts_with(p))
+                {
+                    out.push(true);
+                    at += 1;
+                }
+                // A function, impl, module or type ends at its closing brace:
+                // a `where` clause line also ends in `,` at depth 0, and taking
+                // that for the end leaked a test-only body into production.
+                let block = lines.get(at).is_some_and(|l| is_block_item(l.trim_start()));
+                let (mut depth, mut opened) = (0i32, false);
+                while let Some(l) = lines.get(at) {
+                    at += 1;
+                    out.push(true);
+                    depth += bracket_delta(l);
+                    opened |= l.contains('{');
+                    let t = l.trim_end();
+                    let ends = if block {
+                        depth <= 0
+                            && ((opened && t.ends_with('}')) || (!opened && t.ends_with(';')))
+                    } else {
+                        depth <= 0 && (t.ends_with(';') || t.ends_with(',') || t.ends_with('}'))
+                    };
+                    if ends {
+                        break;
+                    }
+                }
                 continue;
             }
             out.push(false);
         }
         out
+    }
+
+    /// An indented `#[cfg(test)]` hides the ONE item or statement it is
+    /// attached to, not everything up to the next top-level item.
+    ///
+    /// It used to start a block that ran to the next column-0 item, so a
+    /// production function that opened with a test-only hook had the rest of
+    /// its body -- and every sibling method in the same `impl` -- reported as
+    /// test code. A guard reading that text found nothing to object to.
+    #[test]
+    fn an_indented_cfg_test_hides_only_the_item_it_marks() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixture_not_a_real_file.rs");
+        let src = "\
+struct Controller {
+    state: u8,
+    #[cfg(test)]
+    hooks: TestHooks,
+    kept_field: u8,
+}
+impl Controller {
+    fn walk(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.before_walk {
+            hook();
+        }
+        AFTER_BLOCK;
+        #[cfg(test)]
+        let volumes = self
+            .hooks
+            .volumes
+            .unwrap_or_else(|| platform::volumes(&stop));
+        #[cfg(not(test))]
+        let volumes = platform::volumes(&stop);
+        AFTER_STATEMENT;
+        #[cfg(test)]
+        let one_line = 1;
+        AFTER_ONE_LINER;
+    }
+    fn sibling(&self) {
+        SIBLING_BODY;
+    }
+    #[cfg(test)]
+    fn helper(&self) {
+        HIDDEN_HELPER;
+    }
+    fn last(&self) {
+        LAST_BODY;
+    }
+    #[cfg(test)]
+    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        HIDDEN_WHERE_BODY;
+    }
+    #[cfg(not(test))]
+    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        KEPT_WHERE_BODY;
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        HIDDEN_TEST;
+    }
+}
+fn top_level_after() {
+    TOP_AFTER;
+}
+";
+        let prod = production(&file, src);
+        for kept in [
+            "kept_field",
+            "AFTER_BLOCK",
+            "AFTER_STATEMENT",
+            "AFTER_ONE_LINER",
+            "SIBLING_BODY",
+            "LAST_BODY",
+            "TOP_AFTER",
+            "platform::volumes(&stop);",
+            "KEPT_WHERE_BODY",
+        ] {
+            assert!(
+                prod.contains(kept),
+                "`{kept}` is production code and was hidden:\n{prod}"
+            );
+        }
+        for hidden in [
+            "hooks: TestHooks",
+            "before_walk",
+            "unwrap_or_else",
+            "one_line",
+            "HIDDEN_HELPER",
+            "HIDDEN_TEST",
+            "HIDDEN_WHERE_BODY",
+        ] {
+            assert!(
+                !prod.contains(hidden),
+                "`{hidden}` is test code and was not hidden:\n{prod}"
+            );
+        }
     }
 
     /// `path` canonicalised when it can be, so the same file reached as
@@ -4447,6 +4621,479 @@ mod tests {
              {checked} means one has been renamed and this guard is asserting less than \
              it claims"
         );
+    }
+
+    // ---- The home scan ------------------------------------------
+
+    /// `src/disk_inventory`, where both disk scanners live.
+    fn disk_inventory_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/disk_inventory")
+    }
+
+    /// One production line holding `token`, as `(line, line number in the
+    /// production text, byte offset)`. Comment lines are skipped: this codebase
+    /// states each rule in prose right above the code it governs.
+    fn token_hits<'a>(prod: &'a str, token: &str) -> Vec<(&'a str, usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while let Some(i) = prod[at..].find(token) {
+            let hit = at + i;
+            at = hit + 1;
+            let start = prod[..hit].rfind('\n').map_or(0, |j| j + 1);
+            let end = prod[hit..].find('\n').map_or(prod.len(), |j| hit + j);
+            let line = &prod[start..end];
+            if !is_comment(line) {
+                out.push((line, prod[..hit].matches('\n').count() + 1, hit));
+            }
+        }
+        out
+    }
+
+    /// Where the call sites of `name` are in `prod`: every non-comment line
+    /// that calls `name(` and is not its declaration.
+    fn call_lines<'a>(prod: &'a str, name: &str) -> Vec<&'a str> {
+        let call = format!("{name}(");
+        let declared = format!("fn {name}");
+        prod.lines()
+            .filter(|l| !is_comment(l) && !l.contains(&declared))
+            .filter(|l| {
+                l.match_indices(&call).any(|(i, _)| {
+                    !l[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
+            })
+            .collect()
+    }
+
+    /// Net opening minus closing brackets on a line, ignoring string literals.
+    fn bracket_delta(line: &str) -> i32 {
+        let chars: Vec<char> = line.chars().collect();
+        let (mut delta, mut in_string, mut escaped, mut i) = (0i32, false, false, 0usize);
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if in_string => escaped = true,
+                '"' => in_string = !in_string,
+                // A char literal ('{', '"', '\''); a lifetime has no closing quote.
+                '\'' if !in_string => {
+                    if chars.get(i + 1) == Some(&'\\') {
+                        i += 2;
+                        while i < chars.len() && chars[i] != '\'' {
+                            i += 1;
+                        }
+                    } else if chars.get(i + 2) == Some(&'\'') {
+                        i += 2;
+                    }
+                }
+                '(' | '[' | '{' if !in_string => delta += 1,
+                ')' | ']' | '}' if !in_string => delta -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        delta
+    }
+
+    /// Guard 1. A disk walk's entry points -- the inventory's `discover`,
+    /// `Scan::new`, `.batch(` and the home scan's `HomeWalk::start(` -- must
+    /// run inside a closure handed to `scan_blocking`, which holds a scan
+    /// permit for as long as the walk runs.
+    ///
+    /// A hit passes when its own line is the `move ||` closure, or when it
+    /// sits in a function whose EVERY call in the file is on a `move ||`
+    /// line. "Some call is under a permit" is not enough: a second call made
+    /// directly from a command would walk without one. The file must also
+    /// pass work to `scan_blocking(` at all. Returns the hits checked and the
+    /// problems found.
+    fn disk_walk_permit_problems(file: &Path, src: &str) -> (usize, Vec<String>) {
+        const ENTRY: &[&str] = &[
+            "discovery::discover(",
+            "Scan::new(",
+            "HomeWalk::start(",
+            ".batch(",
+        ];
+        let prod = production(file, &src.replace("\r\n", "\n"));
+        let gated = prod
+            .lines()
+            .any(|l| !is_comment(l) && l.contains("scan_blocking("));
+        let (mut checked, mut problems) = (0usize, Vec::new());
+        for token in ENTRY {
+            for (line, number, hit) in token_hits(&prod, token) {
+                checked += 1;
+                let here = format!("{}:{number}: `{}`", file.display(), line.trim());
+                if !gated {
+                    problems.push(format!(
+                        "{here} walks, but this file never hands work to scan_blocking(...)"
+                    ));
+                    continue;
+                }
+                if line.contains("move ||") {
+                    continue;
+                }
+                let (name, _) = enclosing_fn(&prod, hit);
+                let calls = call_lines(&prod, &name);
+                if calls.is_empty() {
+                    problems.push(format!("{here} is in `{name}`, which this file never calls from a `move ||` closure"));
+                }
+                for call in calls.iter().filter(|c| !c.contains("move ||")) {
+                    problems.push(format!(
+                        "{here} is in `{name}`, but `{}` calls it outside a `move ||` closure",
+                        call.trim()
+                    ));
+                }
+            }
+        }
+        (checked, problems)
+    }
+
+    #[test]
+    fn disk_walks_take_a_scan_permit() {
+        let (mut checked, mut problems) = (0usize, Vec::new());
+        for file in rust_files(&disk_inventory_root()) {
+            let src = std::fs::read_to_string(&file).expect("source is readable");
+            let (n, p) = disk_walk_permit_problems(&file, &src);
+            checked += n;
+            problems.extend(p);
+        }
+        assert!(
+            checked >= 5,
+            "only {checked} walk entry points found; the guard is scanning nothing"
+        );
+        assert!(
+            problems.is_empty(),
+            "a disk walk must run inside a scan_blocking closure:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_walk_permit_guard_fails_on_a_walk_outside_the_closure_and_passes_the_safe_shapes() {
+        let file = disk_inventory_root().join("fixture.rs");
+        let main_shape = "fn walk(&self) {\n    let found = discovery::discover(&roots);\n    scan.batch(1);\n}\nfn start(&self) {\n    let work = move || controller.walk(db);\n    scan_blocking(work);\n}\n";
+        assert!(disk_walk_permit_problems(&file, main_shape).1.is_empty());
+        let (checked, _) = disk_walk_permit_problems(&file, main_shape);
+        assert_eq!(checked, 2);
+
+        let direct = "fn start(&self) {\n    let found = discovery::discover(&roots);\n    let work = move || controller.walk(db);\n    scan_blocking(work);\n}\nfn walk(&self) {}\n";
+        assert!(
+            !disk_walk_permit_problems(&file, direct).1.is_empty(),
+            "discover() called in the command, outside the closure"
+        );
+
+        let home = "fn start(&self) {\n    let walk = HomeWalk::start(config, fs);\n    let work = move || controller.setup(a);\n    scan_blocking(work);\n}\nfn setup(&self) {}\n";
+        assert!(
+            !disk_walk_permit_problems(&file, home).1.is_empty(),
+            "HomeWalk::start before the closure"
+        );
+
+        // L3: the caller's NAME is not enough. One call is under a permit and a
+        // second walks directly from the command.
+        let second = "fn walk(&self) {\n    scan.batch(1);\n}\nfn start(&self) {\n    let work = move || controller.walk(db);\n    scan_blocking(work);\n    controller.walk(db);\n}\n";
+        let problems = disk_walk_permit_problems(&file, second).1;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("controller.walk(db);"), "{problems:?}");
+
+        let ungated = "fn walk(&self) {\n    scan.batch(1);\n}\nfn start(&self) {\n    let work = move || controller.walk(db);\n    work();\n}\n";
+        assert!(
+            !disk_walk_permit_problems(&file, ungated).1.is_empty(),
+            "no scan_blocking in the file"
+        );
+
+        // The permit itself: a test-only `under_permit` with a `where` clause must
+        // not stand in for the real one. Remove the real permit and the guard fails.
+        let permit = |real: &str| {
+            format!("impl C {{\n    #[cfg(test)]\n    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>\n    where\n        T: Send + 'static,\n        F: FnOnce() -> T + Send + 'static,\n    {{\n        match &self.hooks.permits {{\n            Some(p) => blocking_under(p.clone(), work).await,\n            None => crate::commands::scan_blocking(work).await,\n        }}\n    }}\n    #[cfg(not(test))]\n    async fn under_permit<T, F>(&self, work: F) -> Result<T, String>\n    where\n        T: Send + 'static,\n        F: FnOnce() -> T + Send + 'static,\n    {{\n        {real}\n    }}\n    fn run_batch(&self) {{\n        scan.batch(1);\n    }}\n    async fn drive(&self) {{\n        let work = move || c.run_batch();\n        self.under_permit(work).await;\n    }}\n}}\n")
+        };
+        assert!(disk_walk_permit_problems(
+            &file,
+            &permit("crate::commands::scan_blocking(work).await")
+        )
+        .1
+        .is_empty());
+        let unpermitted = disk_walk_permit_problems(&file, &permit("Ok(work())"));
+        assert!(
+            !unpermitted.1.is_empty(),
+            "a controller that takes no permit must fail the guard: {unpermitted:?}"
+        );
+
+        // An indented #[cfg(test)] hook must not hide the walk that follows it.
+        let hooked = "fn walk(&self) {\n    #[cfg(test)]\n    if let Some(hook) = &self.hooks.before_walk {\n        hook();\n    }\n    scan.batch(1);\n}\nfn start(&self) {\n    let work = move || controller.walk(db);\n    scan_blocking(work);\n}\n";
+        assert_eq!(
+            disk_walk_permit_problems(&file, hooked).0,
+            1,
+            "the walk after a test-only hook is still production"
+        );
+        let statement = "fn walk(&self) {\n    #[cfg(test)]\n    let volumes = self\n        .hooks\n        .unwrap_or_else(|| platform::volumes(&stop));\n    #[cfg(not(test))]\n    let volumes = platform::volumes(&stop);\n    scan.batch(1);\n}\nfn start(&self) {\n    let work = move || controller.walk(db);\n    scan_blocking(work);\n}\n";
+        assert_eq!(
+            disk_walk_permit_problems(&file, statement).0,
+            1,
+            "a multi-line test-only statement hides only itself"
+        );
+        let hooked_bad = hooked.replace(
+            "let work = move || controller.walk(db);",
+            "controller.walk(db);",
+        );
+        assert!(!disk_walk_permit_problems(&file, &hooked_bad).1.is_empty());
+
+        let prose = "/// `discovery::discover(` is called under a permit.\n// scan.batch(1) runs in the closure\nfn plain() {}\n#[cfg(test)]\nfn helper() {\n    scan.batch(1);\n}\n";
+        assert_eq!(
+            disk_walk_permit_problems(&file, prose).0,
+            0,
+            "comments and #[cfg(test)] items are not production walks"
+        );
+    }
+
+    /// The tokens guard 2a bans across `disk_inventory`: nothing here may
+    /// write, move or delete a file.
+    const DISK_WRITE_TOKENS: &[&str] = &[
+        "remove_file",
+        "remove_dir",
+        "fs::rename",
+        "File::create",
+        "fs::write",
+        "create_dir",
+        "OpenOptions",
+        "set_permissions",
+        "File::options(",
+        "fs::copy",
+        "fs::hard_link",
+        "fs::symlink(",
+        "symlink_file(",
+        "symlink_dir(",
+    ];
+    /// The tokens guard 2b bans in `disk_inventory/home`: the home scan starts
+    /// no program of its own. `volumes()` is the inventory's existing read, and
+    /// `std::process::id()` names this process, so neither matches.
+    const HOME_PROGRAM_TOKENS: &[&str] = &[
+        "Command::new",
+        "process::Command",
+        "super::process::",
+        "disk_inventory::process::",
+    ];
+
+    fn banned_token_problems(file: &Path, src: &str, tokens: &[&str]) -> Vec<String> {
+        let prod = production(file, &src.replace("\r\n", "\n"));
+        let mut out = Vec::new();
+        for token in tokens {
+            for (line, number, _) in token_hits(&prod, token) {
+                out.push(format!(
+                    "{}:{number}: `{}` uses `{token}`",
+                    file.display(),
+                    line.trim()
+                ));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn disk_inventory_cannot_delete() {
+        let root = disk_inventory_root();
+        let (mut files, mut problems) = (0usize, Vec::new());
+        for file in rust_files(&root) {
+            let src = std::fs::read_to_string(&file).expect("source is readable");
+            files += 1;
+            problems.extend(banned_token_problems(&file, &src, DISK_WRITE_TOKENS));
+            if file.starts_with(root.join("home")) {
+                problems.extend(banned_token_problems(&file, &src, HOME_PROGRAM_TOKENS));
+            }
+        }
+        assert!(
+            files > 10,
+            "only {files} files scanned; the guard is looking in the wrong place"
+        );
+        assert!(
+            problems.is_empty(),
+            "the disk scanners must not write, delete or run programs from the home scan:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_disk_guards_fail_on_a_write_or_a_program_and_pass_the_safe_shapes() {
+        let file = disk_inventory_root().join("home/fixture.rs");
+        for bad in [
+            "fn f() {\n    std::fs::remove_file(path).ok();\n}\n",
+            "fn f() {\n    std::fs::create_dir_all(path).ok();\n}\n",
+            "fn f() {\n    let _ = OpenOptions::new();\n}\n",
+            "fn f() {\n    let _ = std::fs::File::options();\n}\n",
+            "fn f() {\n    std::fs::copy(a, b).ok();\n}\n",
+            "fn f() {\n    std::fs::hard_link(a, b).ok();\n}\n",
+            "fn f() {\n    std::os::unix::fs::symlink(a, b).ok();\n}\n",
+        ] {
+            assert!(
+                !banned_token_problems(&file, bad, DISK_WRITE_TOKENS).is_empty(),
+                "{bad}"
+            );
+        }
+        for bad in [
+            "fn f() {\n    let _ = Command::new(\"du\");\n}\n",
+            "fn f() {\n    super::super::process::read(a, b, c, d);\n}\n",
+            "fn f(x: process::Command) {}\n",
+        ] {
+            assert!(
+                !banned_token_problems(&file, bad, HOME_PROGRAM_TOKENS).is_empty(),
+                "{bad}"
+            );
+        }
+        // L2: this process's id is not a program.
+        let pid = "fn owner() -> u32 {\n    std::process::id()\n}\n";
+        assert!(banned_token_problems(&file, pid, HOME_PROGRAM_TOKENS).is_empty());
+        assert!(banned_token_problems(&file, pid, DISK_WRITE_TOKENS).is_empty());
+        let hooked = "fn f() {\n    #[cfg(test)]\n    if let Some(h) = &hooks {\n        h();\n    }\n    std::fs::remove_file(path).ok();\n}\n";
+        assert!(
+            !banned_token_problems(&file, hooked, DISK_WRITE_TOKENS).is_empty(),
+            "a write after a test-only hook is still production"
+        );
+        let safe = "/// `remove_file` would be wrong here\n// Command::new is banned\nfn f() {}\n#[cfg(test)]\nmod tests {\n    fn fixture() {\n        std::fs::create_dir_all(p).unwrap();\n        std::fs::remove_file(p).ok();\n    }\n}\n";
+        assert!(banned_token_problems(&file, safe, DISK_WRITE_TOKENS).is_empty());
+        assert!(banned_token_problems(&file, safe, HOME_PROGRAM_TOKENS).is_empty());
+        // The inventory's own read-only program runner stays allowed outside home/.
+        let runner = "fn read() {\n    let mut cmd = Command::new(program);\n}\n";
+        let outside = disk_inventory_root().join("process.rs");
+        assert!(banned_token_problems(&outside, runner, DISK_WRITE_TOKENS).is_empty());
+    }
+
+    /// Guard 3. The home scan adds no command that writes or deletes: three
+    /// read it, three are local, and none is `Write` or `Destructive`.
+    #[test]
+    fn home_scan_commands_are_read_or_local() {
+        use crate::remote::surface::{Class, SURFACE};
+        let expected = [
+            ("disk_home_scan_capabilities", Class::Read),
+            ("disk_home_scan_status", Class::Read),
+            ("disk_home_scan_result", Class::Read),
+            ("set_disk_home_scan_settings", Class::Local),
+            ("start_disk_home_scan", Class::Local),
+            ("cancel_disk_home_scan", Class::Local),
+        ];
+        for (name, class) in expected {
+            let rows: Vec<_> = SURFACE.iter().filter(|(n, _)| *n == name).collect();
+            assert_eq!(rows.len(), 1, "{name} needs exactly one SURFACE row");
+            assert_eq!(rows[0].1, class, "{name} must be {class:?}");
+        }
+        let home_rows = SURFACE
+            .iter()
+            .filter(|(n, _)| n.contains("disk_home_scan"))
+            .count();
+        assert_eq!(
+            home_rows,
+            expected.len(),
+            "a home scan command is classified here but not listed in this guard"
+        );
+    }
+
+    /// Guard 5. The consent the user gives must be the consent the Rust side
+    /// checks, and while the opt-in is open the sentence they agree to must be
+    /// in the component. A runtime check, not `assert!(CONST)`.
+    fn consent_problems(gate_open: bool, rust_version: u32, ts: &str) -> Vec<String> {
+        const SENTENCE: &str = "the scan pauses until you answer each one";
+        /// The sentence each consent version was given for, as an FNV-1a hash.
+        /// Changing the sentence without a new version leaves older consent
+        /// standing for words nobody saw: add a row here when bumping.
+        const SENTENCES: &[(u32, u64)] = &[
+            (1, 0x441133a45e9a3f89),
+            (2, 0xe095fc6ef5b9a315),
+            (3, 0x99271b9ab36b73ff),
+        ];
+        fn fnv(text: &str) -> u64 {
+            text.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        }
+        let mut out = Vec::new();
+        let ts_version = ts
+            .split("const PROTECTED_CONSENT_VERSION")
+            .nth(1)
+            .and_then(|rest| rest.split('=').nth(1))
+            .and_then(|rest| {
+                rest.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+            })
+            .and_then(|digits| digits.parse::<u32>().ok());
+        if ts_version != Some(rust_version) {
+            out.push(format!("PROTECTED_CONSENT_VERSION is {rust_version} in Rust but {ts_version:?} in homeScanConsent.ts"));
+        }
+        if gate_open && !ts.contains(SENTENCE) {
+            out.push(format!("the protected-folder opt-in is open, but homeScanConsent.ts lacks the sentence `{SENTENCE}`"));
+        }
+        let sentence = ts
+            .split("const PROTECTED_CONSENT_SENTENCE")
+            .nth(1)
+            .and_then(|rest| rest.split('"').nth(1));
+        match (SENTENCES.iter().find(|(v, _)| *v == rust_version), sentence) {
+            (None, _) => out.push(format!("consent version {rust_version} has no pinned sentence in this guard; add its hash to SENTENCES")),
+            (Some(_), None) if gate_open => out.push("homeScanConsent.ts has no PROTECTED_CONSENT_SENTENCE string".into()),
+            (Some(_), None) => {}
+            (Some((_, pinned)), Some(text)) if fnv(text) != *pinned => {
+                out.push(format!("the consent sentence changed but PROTECTED_CONSENT_VERSION is still {rust_version}: bump it and pin the new hash {:#x}", fnv(text)));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[test]
+    fn protected_opt_in_requires_consent_sentence() {
+        use crate::disk_inventory::home::model::{Gate, PROTECTED_CONSENT_VERSION};
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/components/homeScanConsent.ts");
+        let ts = std::fs::read_to_string(&path).expect("src/components/homeScanConsent.ts exists");
+        let open = Gate::production().protected_opt_in_verified;
+        let problems = consent_problems(open, PROTECTED_CONSENT_VERSION, &ts);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn bracket_delta_ignores_brackets_in_strings_and_char_literals() {
+        assert_eq!(bracket_delta("let a = '{';"), 0);
+        assert_eq!(bracket_delta("let a = '\\'';"), 0);
+        assert_eq!(bracket_delta("let a = \"}\";"), 0);
+        assert_eq!(bracket_delta("fn f<'a>(x: &'a str) {"), 1);
+        assert_eq!(bracket_delta("if c == '\"' {"), 1);
+    }
+
+    #[test]
+    fn the_consent_guard_fails_when_the_sentence_or_version_drifts() {
+        let good = "export const PROTECTED_CONSENT_VERSION = 3;\nexport const PROTECTED_CONSENT_SENTENCE =\n  \"macOS may ask for permission for each of these folders; the scan pauses until you answer each one.\";\n";
+        // Editing the sentence without bumping the version leaves older consent
+        // standing for words the user never saw.
+        let edited = good.replace("macOS may ask", "Note: macOS may ask");
+        assert_eq!(
+            consent_problems(true, 3, &edited).len(),
+            1,
+            "an edit that keeps the required phrase is caught by the pinned hash alone"
+        );
+        let cut = good.replace(
+            "the scan pauses until you answer each one",
+            "the scan pauses",
+        );
+        assert!(
+            consent_problems(true, 3, &cut).len() >= 2,
+            "edited sentence, same version"
+        );
+        // A new version needs its own pinned sentence.
+        let bumped = edited.replace("= 3;", "= 4;");
+        assert!(
+            !consent_problems(true, 4, &bumped).is_empty(),
+            "a version with no pinned sentence"
+        );
+        assert!(consent_problems(true, 3, good).is_empty());
+        assert!(consent_problems(false, 3, good).is_empty());
+        // The opt-in is open but the sentence is gone.
+        let no_sentence = "export const PROTECTED_CONSENT_VERSION = 3;\n";
+        assert!(!consent_problems(true, 3, no_sentence).is_empty());
+        // The gate is closed: the sentence is not yet required.
+        assert!(consent_problems(false, 3, no_sentence).is_empty());
+        // Only the TS version changed.
+        let drifted = good.replace("= 3;", "= 4;");
+        assert_eq!(consent_problems(true, 3, &drifted).len(), 1);
+        assert!(!consent_problems(true, 4, good).is_empty());
+        assert!(consent_problems(true, 3, "").len() >= 2);
     }
 
     /// **"Cannot confirm" must never be added to "running" (#1218).**

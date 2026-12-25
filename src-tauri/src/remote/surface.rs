@@ -176,6 +176,12 @@ pub const SURFACE: &[(&str, Class)] = &[
     ("set_disk_inventory_settings", Class::Local),
     ("start_disk_inventory", Class::Local),
     ("cancel_disk_inventory", Class::Local),
+    ("disk_home_scan_capabilities", Class::Read),
+    ("set_disk_home_scan_settings", Class::Local),
+    ("start_disk_home_scan", Class::Local),
+    ("cancel_disk_home_scan", Class::Local),
+    ("disk_home_scan_status", Class::Read),
+    ("disk_home_scan_result", Class::Read),
     // Read: what a previous scan already found, so a cold start paints
     // rows instead of a blank page (#1152). Same class as the scan
     // above -- it returns the same information, just earlier -- and it
@@ -1223,6 +1229,15 @@ async fn call(
         }
         "disk_inventory_settings" => {
             res(crate::disk_inventory::commands::disk_inventory_settings(app.clone()).await)
+        }
+        "disk_home_scan_capabilities" => res(
+            crate::disk_inventory::home::controller::disk_home_scan_capabilities(app.clone()).await,
+        ),
+        "disk_home_scan_status" => {
+            res(crate::disk_inventory::home::controller::disk_home_scan_status())
+        }
+        "disk_home_scan_result" => {
+            res(crate::disk_inventory::home::controller::disk_home_scan_result(app.clone()).await)
         }
         "read_cached_scan" => res(commands::read_cached_scan(app.clone(), a.get("kind")?).await),
         "size_artifacts" => res(commands::size_artifacts(a.get("paths")?).await),

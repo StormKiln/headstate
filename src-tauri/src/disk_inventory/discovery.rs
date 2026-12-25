@@ -227,6 +227,65 @@ pub(super) fn location(
         review_only: true,
     })
 }
+fn scope_list(
+    repository_roots: &[String],
+    settings: &Settings,
+    additional: &[String],
+) -> Vec<PathBuf> {
+    repository_roots
+        .iter()
+        .chain(&settings.external_roots)
+        .chain(additional)
+        .map(PathBuf::from)
+        .collect()
+}
+/// The un-canonicalized scope roots the inventory measures, for pruning the
+/// home walk.
+pub(super) fn scope_paths(repository_roots: &[String], settings: &Settings) -> Vec<PathBuf> {
+    let known: Vec<String> = providers::current()
+        .iter()
+        .map(|p| p.path.display().to_string())
+        .collect();
+    scope_list(
+        repository_roots,
+        settings,
+        &additional_locations(settings, &known),
+    )
+}
+/// The "additional locations" the inventory adds to its scope when the setting
+/// is on. One definition, so the home scan prunes exactly what is measured.
+pub(super) fn additional_locations(settings: &Settings, known: &[String]) -> Vec<String> {
+    if !settings.additional_locations {
+        return vec![];
+    }
+    let mut paths = suggestions();
+    paths.extend(known.iter().cloned());
+    paths
+}
+/// The known tool locations that exist here, as (path, provider category).
+pub(super) fn provider_paths() -> Vec<(PathBuf, String)> {
+    providers::current()
+        .into_iter()
+        .map(|p| (p.path, p.category.to_string()))
+        .collect()
+}
+/// The three build folders whose ownership an adjacent manifest proves. Shared
+/// with the home scan so the rule has one definition.
+pub(super) fn manifest_build_output(parent: &Path, name: &str) -> Option<&'static str> {
+    match name {
+        "target" if parent.join("Cargo.toml").is_file() => Some("Cargo output"),
+        "node_modules" if parent.join("package.json").is_file() => Some("Node dependencies"),
+        ".build" if parent.join("Package.swift").is_file() => Some("Swift build output"),
+        _ => None,
+    }
+}
+fn manifest_evidence(category: &str) -> &'static str {
+    match category {
+        "Cargo output" => "Adjacent Cargo manifest observed",
+        "Node dependencies" => "Adjacent package manifest observed",
+        _ => "Adjacent Swift package manifest observed",
+    }
+}
 fn cargo_signature(path: &Path) -> bool {
     path.join(".rustc_info.json").is_file()
         && ["debug", "release"].iter().any(|profile| {
@@ -387,19 +446,14 @@ fn discover_with_state(
     let mut map = BTreeMap::new();
     let mut coverage = vec![];
     let mut roots = BTreeSet::new();
-    let additional = if settings.additional_locations {
-        let mut paths = suggestions();
-        paths.extend(providers.iter().map(|p| p.path.display().to_string()));
-        paths
-    } else {
-        vec![]
-    };
-    for configured in repository_roots
-        .iter()
-        .chain(&settings.external_roots)
-        .chain(&additional)
-    {
-        let path = PathBuf::from(configured);
+    let additional = additional_locations(
+        settings,
+        &providers
+            .iter()
+            .map(|p| p.path.display().to_string())
+            .collect::<Vec<_>>(),
+    );
+    for path in scope_list(repository_roots, settings, &additional) {
         match path.canonicalize() {
             Ok(canonical) => {
                 add(
@@ -448,7 +502,7 @@ fn discover_with_state(
             }
             Err(e) => coverage.note(Coverage {
                 affects_completeness: true,
-                path: configured.clone(),
+                path: path.display().to_string(),
                 reason: e.to_string(),
             }),
         }
@@ -871,15 +925,8 @@ fn discover_with_state(
                         "Cargo output",
                         "Cargo output signatures observed; ownership requires review",
                     )
-                } else if name == "target" && canonical.join("Cargo.toml").is_file() {
-                    ("Cargo output", "Adjacent Cargo manifest observed")
-                } else if name == "node_modules" && canonical.join("package.json").is_file() {
-                    ("Node dependencies", "Adjacent package manifest observed")
-                } else if name == ".build" && canonical.join("Package.swift").is_file() {
-                    (
-                        "Swift build output",
-                        "Adjacent Swift package manifest observed",
-                    )
+                } else if let Some(category) = manifest_build_output(&canonical, &name) {
+                    (category, manifest_evidence(category))
                 } else if name == ".terraform" {
                     ("Terraform files", "Terraform directory name observed")
                 } else {

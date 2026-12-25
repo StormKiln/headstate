@@ -56,6 +56,17 @@ vi.mock("../api/useDiskInventory", () => ({
   }),
 }));
 
+// The home scan card hosted by the same panel loads over IPC on mount for
+// the same reason; it stays in its "reading the last scan" state here.
+vi.mock("../api/useDiskHomeScan", async (original) => ({
+  ...(await original<typeof import("../api/useDiskHomeScan")>()),
+  useDiskHomeScan: () => ({
+    capabilities: null, capabilitiesError: null, read: undefined, readError: null, status: null,
+    statusError: null, startError: null, cancelError: null, consentError: null, busy: false, previous: null,
+    start: async () => {}, cancel: async () => {}, setProtected: async () => {},
+  }),
+}));
+
 vi.mock("../api/hooks", () => ({
   useWorktreeDirs: () => ({ dirs: ["/fixture/projects"] }),
   // Undefined by default: the first-run state, which every other
