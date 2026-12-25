@@ -137,7 +137,9 @@ class Capacity:
         self.posts = []
     def latest(self):
         number = max(self.attempts)
-        return run(conclusion=self.attempts[number][0], attempt=number)
+        conclusion = self.attempts[number][0]
+        return run(conclusion=conclusion, attempt=number,
+                   status='completed' if conclusion else 'in_progress')
     def pages(self, path, key=None):
         if key == 'workflow_runs':
             return [self.latest()]
@@ -229,6 +231,25 @@ class CapacityTests(unittest.TestCase):
         self.assertTrue(ready(api, set(), {'cache-budget'}))
         api.checks = checks + [dict(id=97, name='other', status='in_progress', conclusion=None)]
         self.assertFalse(ready(api, set(), set()))
+
+    def test_a_lost_check_is_not_judged_while_its_attempt_runs(self):
+        # v10.12.5: lint-native was capacity-cancelled 15 minutes into the tag's
+        # CI run and the gate refused it while the run was still in progress.
+        running = [lost(11, 'lint-native'), dict(job(13, 'test-rust'), status='in_progress', conclusion=None)]
+        checks = [dict(id=11, name='lint-native', status='completed', conclusion='cancelled'),
+                  dict(id=13, name='test-rust', status='in_progress', conclusion=None)]
+        api = Capacity({1: (None, running)}, {11: CAPACITY_NOTE}, checks)
+        self.assertFalse(ready(api, set(), set()))
+        # Once the attempt completes, the same check is excused and rerun ...
+        api.attempts = {1: ('failure', [lost(11, 'lint-native'), job(13, 'test-rust')])}
+        api.checks = [dict(checks[0]), dict(id=13, name='test-rust', status='completed', conclusion='success')]
+        self.assertFalse(ready(api, set(), set()))
+        self.assertEqual(len(api.posts), 1)
+        # ... but a real failure still refuses as soon as nothing is pending.
+        api.checks = api.checks + [dict(id=99, name='other', status='completed', conclusion='failure')]
+        api.attempts = {1: ('failure', [lost(11, 'lint-native'), job(13, 'test-rust')]), 2: ('success', GREEN)}
+        with self.assertRaisesRegex(gate.AdmissionError, 'other'):
+            ready(api, set(), set())
 
     def test_ci_needs_reads_the_real_workflow(self):
         needs = gate.ci_needs()
