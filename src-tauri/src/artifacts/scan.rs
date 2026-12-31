@@ -464,7 +464,7 @@ fn is_ignored(path: &Path) -> bool {
     // believed, whatever it said.
     let mut status = None;
     for attempt in 0..3 {
-        let attempted = std::process::Command::new(crate::auth::git_program())
+        let attempted = crate::subprocess::background(crate::auth::git_program())
             .arg("-C")
             .arg(parent)
             .arg("check-ignore")

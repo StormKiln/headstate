@@ -53,7 +53,7 @@ use super::model::Upstream;
 use super::scan::{git, pull_checkout};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Match `repoOverviewRows`: records without a main checkout are absent
@@ -555,7 +555,7 @@ fn upstream_now(dir: &Path) -> Upstream {
 
 /// Fast-forward every repository that can be, reporting each one.
 ///
-/// # Cancellation is checked BETWEEN repositories, never mid-pull
+/// # Cancellation is checked BEFORE a repository is taken, never mid-pull
 ///
 /// The same granularity `run_on_branch_cancellable` uses between
 /// packages, and clean by construction: a repository is either
@@ -596,89 +596,169 @@ fn upstream_now(dir: &Path) -> Upstream {
 /// ACTUALLY did, not from what the stale refs predicted -- which is the
 /// whole of "the table's verdict may decide what to offer, never what to
 /// do".
+///
+/// # Several repositories at once, one pull in each (#2124)
+///
+/// In turn, one unreachable host cost its whole timeout per repository
+/// before the next was looked at. [`WORKERS`] take repositories in the order
+/// given, each re-deriving its own preconditions at the moment it acts, so
+/// what is concurrent is different repositories and never two pulls in one.
+///
+/// A stop or the ceiling is checked before each is taken: what is already
+/// running finishes, and nothing further starts. Outcomes come back in the
+/// order of `paths`; `on_progress` hears them as they land, one call at a
+/// time, with `done` only ever rising.
 pub fn update_all_observed(
     paths: &[String],
     unreadable: Vec<String>,
     stop: &Arc<AtomicBool>,
-    mut on_progress: impl FnMut(usize, usize, &RepoUpdateOutcome),
+    on_progress: impl FnMut(usize, usize, &RepoUpdateOutcome) + Send,
 ) -> UpdateAllReport {
+    run_pool(
+        paths,
+        unreadable,
+        stop,
+        WORKERS,
+        RUN_CEILING,
+        update_one,
+        on_progress,
+    )
+}
+
+/// Pulls at once. Enough that a dead host does not hold up the rest, few
+/// enough not to open a connection per repository to one server.
+const WORKERS: usize = 4;
+
+fn update_one(path: &str) -> UpdateResult {
+    match classify_for_update(path) {
+        Verdict::Skip(reason) => UpdateResult::Skipped { reason },
+        Verdict::Fail(error) => UpdateResult::Failed { error },
+        // The ONE place this module writes. `pull_checkout` as it is,
+        // with its own fresh dirty check and its own `--ff-only`: no
+        // force flag, no bulk variant, nothing inlined.
+        Verdict::Pull => match pull_checkout(path) {
+            Ok(message) => {
+                // git's own words decide which success this was.
+                // "Already up to date." is what `git pull` prints
+                // when the fetch found nothing, and it is the honest
+                // AlreadyLevel -- taken from what git did, not from
+                // the refs that were on disk before it ran.
+                if message.to_ascii_lowercase().contains("already up to date") {
+                    UpdateResult::AlreadyLevel
+                } else {
+                    UpdateResult::Updated { message }
+                }
+            }
+            Err(error) => UpdateResult::Failed { error },
+        },
+    }
+}
+
+/// The pool, apart from what it does to a repository.
+fn run_pool(
+    paths: &[String],
+    unreadable: Vec<String>,
+    stop: &AtomicBool,
+    workers: usize,
+    ceiling: Duration,
+    update: impl Fn(&str) -> UpdateResult + Sync,
+    on_progress: impl FnMut(usize, usize, &RepoUpdateOutcome) + Send,
+) -> UpdateAllReport {
+    struct Shared<F> {
+        next: usize,
+        done: usize,
+        results: Vec<Option<UpdateResult>>,
+        cancelled: bool,
+        timed_out: bool,
+        on_progress: F,
+    }
     let total = paths.len();
     let started = Instant::now();
-    let mut outcomes = Vec::with_capacity(total);
-    let mut cancelled = false;
-    let mut timed_out = false;
+    let shared = Mutex::new(Shared {
+        next: 0,
+        done: 0,
+        results: vec![None; total],
+        cancelled: false,
+        timed_out: false,
+        on_progress,
+    });
+    let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
 
-    for (i, path) in paths.iter().enumerate() {
-        // Both ends checked BEFORE the repository is touched, so a stop
-        // never lands halfway through a pull. Once either fires, the rest
-        // of the input still gets an outcome -- `NotAttempted` -- because
-        // "every input produces exactly one outcome" is the invariant a
-        // missing row would break silently.
-        if stop.load(Ordering::SeqCst) {
-            cancelled = true;
-        } else if started.elapsed() >= RUN_CEILING {
-            timed_out = true;
-        }
-        if cancelled || timed_out {
-            outcomes.push(RepoUpdateOutcome {
-                path: path.clone(),
-                result: UpdateResult::NotAttempted,
-            });
-            continue;
-        }
-
-        let result = match classify_for_update(path) {
-            Verdict::Skip(reason) => UpdateResult::Skipped { reason },
-            Verdict::Fail(error) => UpdateResult::Failed { error },
-            // The ONE place this module writes. `pull_checkout` as it is,
-            // with its own fresh dirty check and its own `--ff-only`: no
-            // force flag, no bulk variant, nothing inlined.
-            Verdict::Pull => match pull_checkout(path) {
-                Ok(message) => {
-                    // git's own words decide which success this was.
-                    // "Already up to date." is what `git pull` prints
-                    // when the fetch found nothing, and it is the honest
-                    // AlreadyLevel -- taken from what git did, not from
-                    // the refs that were on disk before it ran.
-                    if message.to_ascii_lowercase().contains("already up to date") {
-                        UpdateResult::AlreadyLevel
-                    } else {
-                        UpdateResult::Updated { message }
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(total) {
+            scope.spawn(|| loop {
+                let at = {
+                    let mut s = lock();
+                    if s.next >= total {
+                        return;
                     }
-                }
-                Err(error) => UpdateResult::Failed { error },
-            },
-        };
-        let outcome = RepoUpdateOutcome {
-            path: path.clone(),
-            result,
-        };
-        // AFTER the work, and INCLUDING failures -- a batch where several
-        // fail would otherwise appear to stall.
-        on_progress(i + 1, total, &outcome);
-        outcomes.push(outcome);
-    }
+                    // Checked BEFORE a repository is touched, so a stop
+                    // never lands halfway through a pull. The rest of the
+                    // input still gets an outcome below -- `NotAttempted`
+                    // -- because "every input produces exactly one outcome"
+                    // is the invariant a missing row would break silently.
+                    if stop.load(Ordering::SeqCst) {
+                        s.cancelled = true;
+                    } else if started.elapsed() >= ceiling {
+                        s.timed_out = true;
+                    }
+                    if s.cancelled || s.timed_out {
+                        return;
+                    }
+                    s.next += 1;
+                    s.next - 1
+                };
+                let outcome = RepoUpdateOutcome {
+                    path: paths[at].clone(),
+                    result: update(&paths[at]),
+                };
+                // AFTER the work, and INCLUDING failures -- a batch where
+                // several fail would otherwise appear to stall. Under the
+                // lock, so the count and the call cannot be reordered.
+                let mut s = lock();
+                s.done += 1;
+                let done = s.done;
+                (s.on_progress)(done, total, &outcome);
+                s.results[at] = Some(outcome.result);
+            });
+        }
+    });
 
+    let s = shared.into_inner().unwrap_or_else(|e| e.into_inner());
     UpdateAllReport {
         diagnostics: Vec::new(),
-        outcomes,
-        cancelled,
-        timed_out,
+        outcomes: paths
+            .iter()
+            .zip(s.results)
+            .map(|(path, result)| RepoUpdateOutcome {
+                path: path.clone(),
+                result: result.unwrap_or(UpdateResult::NotAttempted),
+            })
+            .collect(),
+        cancelled: s.cancelled,
+        timed_out: s.timed_out,
         unreadable,
     }
 }
 
-/// [`update_all_observed`] for tests that only count.
+/// [`update_all_observed`] for tests that only count, one repository at a
+/// time so that "after the first" names a moment.
 #[cfg(test)]
 fn update_all_with(
     paths: &[String],
     unreadable: Vec<String>,
     stop: &Arc<AtomicBool>,
-    mut on_progress: impl FnMut(usize, usize),
+    mut on_progress: impl FnMut(usize, usize) + Send,
 ) -> UpdateAllReport {
-    update_all_observed(paths, unreadable, stop, |done, total, _| {
-        on_progress(done, total)
-    })
+    run_pool(
+        paths,
+        unreadable,
+        stop,
+        1,
+        RUN_CEILING,
+        update_one,
+        |done, total, _| on_progress(done, total),
+    )
 }
 
 #[cfg(test)]
@@ -1492,5 +1572,98 @@ mod tests {
             !code.contains("\"pull\""),
             "no second `git pull` invocation may be spelled here"
         );
+    }
+
+    fn numbered(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("repo-{i}")).collect()
+    }
+
+    /// #2124: slow pulls overlap, and the report still reads in input order
+    /// with progress that only rises.
+    #[test]
+    fn slow_repositories_are_updated_together_and_reported_in_order() {
+        let paths = numbered(8);
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let mut frames = Vec::new();
+        let report = run_pool(
+            &paths,
+            vec![],
+            &never_stop(),
+            WORKERS,
+            RUN_CEILING,
+            |path| {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                // The first is the slowest, so finishing order is not
+                // input order.
+                let slow = if path == "repo-0" { 300 } else { 60 };
+                std::thread::sleep(Duration::from_millis(slow));
+                running.fetch_sub(1, Ordering::SeqCst);
+                UpdateResult::Updated {
+                    message: path.to_string(),
+                }
+            },
+            |done, total, _| frames.push((done, total)),
+        );
+        assert_eq!(most.load(Ordering::SeqCst), WORKERS);
+        assert_eq!(frames, (1..=8).map(|d| (d, 8)).collect::<Vec<_>>());
+        for (path, outcome) in paths.iter().zip(&report.outcomes) {
+            assert_eq!(&outcome.path, path);
+            assert_eq!(
+                outcome.result,
+                UpdateResult::Updated {
+                    message: path.clone()
+                }
+            );
+        }
+        assert!(!report.cancelled && !report.timed_out);
+    }
+
+    /// A stop lets what is running finish and starts nothing else, and every
+    /// repository still has an outcome. The ceiling does the same.
+    #[test]
+    fn stopping_a_pool_finishes_what_started_and_starts_nothing_more() {
+        let paths = numbered(12);
+        let stop = never_stop();
+        let report = run_pool(
+            &paths,
+            vec![],
+            &stop,
+            WORKERS,
+            RUN_CEILING,
+            |_| {
+                std::thread::sleep(Duration::from_millis(40));
+                UpdateResult::AlreadyLevel
+            },
+            |done, _, _| {
+                if done == 1 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(report.cancelled);
+        assert_eq!(report.outcomes.len(), paths.len());
+        let attempted = report
+            .outcomes
+            .iter()
+            .filter(|o| o.result != UpdateResult::NotAttempted)
+            .count();
+        assert!((1..=WORKERS).contains(&attempted), "{attempted}");
+
+        let report = run_pool(
+            &paths,
+            vec![],
+            &never_stop(),
+            WORKERS,
+            Duration::ZERO,
+            |_| UpdateResult::AlreadyLevel,
+            |_, _, _| {},
+        );
+        assert!(report.timed_out && !report.cancelled);
+        assert!(report
+            .outcomes
+            .iter()
+            .all(|o| o.result == UpdateResult::NotAttempted));
     }
 }

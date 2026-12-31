@@ -1554,10 +1554,8 @@ async fn call(
             a.get("shown")?,
         )
         .await),
-        // Shell out like the other sync Docker commands, so a slow
-        // engine start does not stall the listener for everyone else.
-        "docker_start" => res(blocking(commands::docker_start).await?),
-        "docker_restart" => res(blocking(commands::docker_restart).await?),
+        "docker_start" => res(commands::docker_start().await),
+        "docker_restart" => res(commands::docker_restart().await),
         "set_view_needs_github" => legacy_phone_cadence(&a),
         "set_poll_interval" => ok(commands::set_poll_interval(app.clone(), a.get("secs")?).await),
         // `open_update_pr`'s arm went with its row in `SURFACE` (#964).
@@ -1629,18 +1627,9 @@ async fn call(
         // than from this request, which is what makes the path a paired
         // peer sends unable to name a directory outside them.
         "remove_orphan" => res(commands::remove_orphan(app.clone(), a.get("path")?).await),
-        "docker_remove_images" => {
-            let ids: Vec<String> = a.get("ids")?;
-            ok(blocking(move || commands::docker_remove_images(ids)).await?)
-        }
-        "docker_remove_volume" => {
-            let name: String = a.get("name")?;
-            res(blocking(move || commands::docker_remove_volume(name)).await?)
-        }
-        "docker_prune_cache" => {
-            let until: Option<String> = a.get("until")?;
-            res(blocking(move || commands::docker_prune_cache(until)).await?)
-        }
+        "docker_remove_images" => res(commands::docker_remove_images(a.get("ids")?).await),
+        "docker_remove_volume" => res(commands::docker_remove_volume(a.get("name")?).await),
+        "docker_prune_cache" => res(commands::docker_prune_cache(a.get("until")?).await),
         // `apply_package_updates`' arm went with its row too (#964).
 
         // A classified, non-local command with no arm is a wiring bug
@@ -1648,17 +1637,6 @@ async fn call(
         // rather than pretend.
         _ => Err(RemoteError::Unknown(command.to_string())),
     }
-}
-
-/// Run a synchronous, shelling-out command on the blocking pool.
-async fn blocking<T, F>(f: F) -> Result<T, RemoteError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| {
-        RemoteError::Command(CommandError::classify(format!("command task failed: {e}")))
-    })
 }
 
 #[cfg(test)]

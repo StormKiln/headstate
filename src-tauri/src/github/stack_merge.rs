@@ -117,9 +117,10 @@ pub fn read(status: u16, body: &Value) -> Result<Reading, String> {
         Some("failed") => Ok(Reading::Done(StackMergeOutcome::Failed {
             message: message_of(body).unwrap_or_else(|| "GitHub did not say why".into()),
         })),
-        _ => Err(format!(
-            "GitHub answered {status} without a stack merge result"
-        )),
+        _ => Err(match message_of(body) {
+            Some(said) => format!("GitHub refused the stack merge ({status}): {said}"),
+            None => format!("GitHub answered {status} without a stack merge result"),
+        }),
     }
 }
 
@@ -176,6 +177,11 @@ impl GitHubClient {
                 // GitHub answered, refusing the token: nothing was submitted,
                 // and the marker carries the sign-in remedy (#2013).
                 ClientError::TokenRejected { .. } => e.to_string(),
+                // Headstate declined to send it -- a cooldown, a reserve --
+                // so nothing was submitted, and saying it "may have been"
+                // about an irreversible merge is false (#2126). As is, so
+                // the not-asked marker stays at the front where it is read.
+                ClientError::NotDispatched(_) => e.to_string(),
                 _ => format!(
                     "No answer from GitHub ({e}), so the stack may or may not have been \
                      submitted. Check the pull request on GitHub before trying again."
@@ -297,6 +303,53 @@ mod tests {
             "the marker must lead: {err}"
         );
         assert!(!err.contains("may or may not"), "{err}");
+    }
+
+    /// #2126: during a cooldown Headstate sends nothing, so the error must
+    /// not say an irreversible merge "may have been" submitted.
+    #[tokio::test]
+    async fn a_merge_headstate_did_not_send_is_not_an_unknown_submission() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(pending()))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+            .mount(&server)
+            .await;
+        let client = client_for(&server).await;
+        client
+            .rest_get("/anything", &Budget::new())
+            .await
+            .expect_err("a 429 starts the cooldown");
+        let err = client
+            .merge_stack_with(
+                "acme/widgets",
+                30,
+                StackMergeAction::DirectMerge,
+                "abc123",
+                &Budget::new(),
+                Duration::from_millis(5),
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.contains("may or may not"), "{err}");
+        assert!(err.contains("cooldown"), "{err}");
+    }
+
+    /// An answer with no result still says what GitHub said.
+    #[test]
+    fn a_refused_submit_carries_githubs_words() {
+        let err = read(403, &json!({ "message": "Base branch was modified" })).unwrap_err();
+        assert!(
+            err.contains("403") && err.contains("Base branch was modified"),
+            "{err}"
+        );
+        let err = read(500, &json!({})).unwrap_err();
+        assert!(err.contains("500"), "{err}");
     }
 
     /// The queue path asks for the QUEUE, with the head the user saw, and

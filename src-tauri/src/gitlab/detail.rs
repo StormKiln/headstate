@@ -256,101 +256,124 @@ async fn fetch_context(
     .await?;
     let core = map_core(&core_page.body, identity).ok_or(DetailIssue::InvalidResponse)?;
 
-    let pipelines = read_pages(
-        context,
-        program,
-        &identity.source.host,
-        &format!("{base}/pipelines"),
-        started,
-        budget,
-        map_pipeline,
-        |p: &Pipeline| p.id.to_string(),
-    )
-    .await;
-    let current = match &pipelines {
-        ReadState::Available { value } if value.coverage == Coverage::Complete => {
-            core.head_oid.as_deref().and_then(|sha| {
-                value
-                    .items
-                    .iter()
-                    .filter(|p| p.sha == sha)
-                    .max_by_key(|p| p.id)
-                    .and_then(|p| Some((p.project_id?, p.id)))
-            })
-        }
-        _ => None,
-    };
-    let current_head_jobs = if let Some((pipeline_project, id)) = current {
-        Some(
-            read_pages(
-                context,
-                program,
-                &identity.source.host,
-                &format!("projects/{pipeline_project}/pipelines/{id}/jobs"),
-                started,
-                budget,
-                map_job,
-                |j: &Job| j.id.to_string(),
-            )
-            .await,
+    // Together, not in turn (#2130): each is its own `glab` process, and
+    // only the jobs need another's answer first. In turn, a merge request
+    // waited for the sum, and a few slow early reads used up the budget
+    // before the comments were asked for. Each keeps its own state, so one
+    // that fails costs only its own section; admission still bounds how many
+    // run at once.
+    //
+    // Built outside the join so no closure borrows an endpoint that has
+    // already gone.
+    let pipelines_at = format!("{base}/pipelines");
+    let approvals_at = format!("{base}/approvals");
+    let approval_state_at = format!("{base}/approval_state");
+    let notes_at = format!("{base}/notes");
+    let discussions_at = format!("{base}/discussions");
+    let pipelines_then_jobs = async {
+        let pipelines = read_pages(
+            context,
+            program,
+            &identity.source.host,
+            &pipelines_at,
+            started,
+            budget,
+            map_pipeline,
+            |p: &Pipeline| p.id.to_string(),
         )
-    } else {
-        None
+        .await;
+        let current = match &pipelines {
+            ReadState::Available { value } if value.coverage == Coverage::Complete => {
+                core.head_oid.as_deref().and_then(|sha| {
+                    value
+                        .items
+                        .iter()
+                        .filter(|p| p.sha == sha)
+                        .max_by_key(|p| p.id)
+                        .and_then(|p| Some((p.project_id?, p.id)))
+                })
+            }
+            _ => None,
+        };
+        let current_head_jobs = if let Some((pipeline_project, id)) = current {
+            Some(
+                read_pages(
+                    context,
+                    program,
+                    &identity.source.host,
+                    &format!("projects/{pipeline_project}/pipelines/{id}/jobs"),
+                    started,
+                    budget,
+                    map_job,
+                    |j: &Job| j.id.to_string(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        (pipelines, current_head_jobs)
     };
     let approvals = read_one(
         context,
         program,
         &identity.source.host,
-        &format!("{base}/approvals"),
+        &approvals_at,
         started,
         budget,
         map_approvals,
-    )
-    .await;
+    );
     let approval_rules = read_one(
         context,
         program,
         &identity.source.host,
-        &format!("{base}/approval_state"),
+        &approval_state_at,
         started,
         budget,
         map_approval_rules,
-    )
-    .await;
+    );
     let comments = read_pages(
         context,
         program,
         &identity.source.host,
-        &format!("{base}/notes"),
+        &notes_at,
         started,
         budget,
         map_comment,
         |n: &Comment| n.id.to_string(),
-    )
-    .await;
-    let discussions = match read_pages(
-        context,
-        program,
-        &identity.source.host,
-        &format!("{base}/discussions"),
-        started,
-        budget,
-        map_discussion,
-        |d: &Discussion| d.id.clone(),
-    )
-    .await
-    {
-        ReadState::Available { value } => {
-            let unresolved_resolvable = count_unresolved(&value);
-            ReadState::Available {
-                value: DiscussionRead {
-                    discussions: value,
-                    unresolved_resolvable,
-                },
+    );
+    let discussions = async {
+        match read_pages(
+            context,
+            program,
+            &identity.source.host,
+            &discussions_at,
+            started,
+            budget,
+            map_discussion,
+            |d: &Discussion| d.id.clone(),
+        )
+        .await
+        {
+            ReadState::Available { value } => {
+                let unresolved_resolvable = count_unresolved(&value);
+                ReadState::Available {
+                    value: DiscussionRead {
+                        discussions: value,
+                        unresolved_resolvable,
+                    },
+                }
             }
+            ReadState::Unavailable { issue } => ReadState::Unavailable { issue },
         }
-        ReadState::Unavailable { issue } => ReadState::Unavailable { issue },
     };
+    let ((pipelines, current_head_jobs), approvals, approval_rules, comments, discussions) = tokio::join!(
+        pipelines_then_jobs,
+        approvals,
+        approval_rules,
+        comments,
+        discussions
+    );
     Ok(MergeRequestDetail {
         viewer: None,
         core,
@@ -1107,5 +1130,37 @@ esac
         if let ReadState::Available { value } = receipt.comments {
             assert_eq!(value.items.len(), 1);
         }
+    }
+
+    /// #2130: the independent reads overlap, so one that hangs costs its own
+    /// section and not the ones that used to wait behind it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hanging_read_costs_only_its_own_section() {
+        let detail = core();
+        let approvals = json!({"approved":true,"approvals_required":0,"approvals_left":0,"approved_by":[],"user_has_approved":false});
+        let script = format!(
+            r#"
+case "$5" in
+  */merge_requests/7) printf 'HTTP/2 200\n\n%s' '{detail}' ;;
+  */pipelines*)
+    # Hang until the other sections have been read, then let the deadline pass.
+    while [ ! -e "$0.a" ] || [ ! -e "$0.n" ] || [ ! -e "$0.d" ]; do sleep 0.05; done
+    sleep 1; touch "$0.timeout"; exec sleep 60 ;;
+  */approvals) printf 'HTTP/2 200\n\n%s' '{approvals}'; touch "$0.a" ;;
+  */approval_state) printf 'HTTP/2 403\n\n{{}}'; exit 1 ;;
+  */notes*) printf 'HTTP/2 200\nx-total: 0\nx-next-page:\n\n[]'; touch "$0.n" ;;
+  *) printf 'HTTP/2 200\nx-total: 0\nx-next-page:\n\n[]'; touch "$0.d" ;;
+esac
+"#
+        );
+        let receipt = scripted(&script, Duration::from_secs(2)).await.unwrap();
+        assert!(matches!(
+            receipt.pipelines.pipelines,
+            ReadState::Unavailable { .. }
+        ));
+        assert!(matches!(receipt.approvals, ReadState::Available { .. }));
+        assert!(matches!(receipt.comments, ReadState::Available { .. }));
+        assert!(matches!(receipt.discussions, ReadState::Available { .. }));
     }
 }

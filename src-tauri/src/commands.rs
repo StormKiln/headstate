@@ -3912,15 +3912,22 @@ pub async fn docker_disk_usage() -> Result<crate::docker::DiskUsage, String> {
 ///
 /// In-use is re-checked per image at removal time, not trusted from the
 /// listing: a container may have started since.
-pub fn docker_remove_images(ids: Vec<String>) -> Vec<crate::docker::RemovalOutcome> {
-    let outcomes = crate::docker::remove_images(&ids);
+///
+/// Off the main thread, like every `docker_*` command: a plain `fn` here is
+/// the whole window frozen for as long as Docker takes, per image (#2118).
+pub async fn docker_remove_images(
+    ids: Vec<String>,
+) -> Result<Vec<crate::docker::RemovalOutcome>, String> {
+    let outcomes = tauri::async_runtime::spawn_blocking(move || crate::docker::remove_images(&ids))
+        .await
+        .map_err(|e| e.to_string())?;
     let failed = outcomes.iter().filter(|o| o.error.is_some()).count();
     log::info!(
         "docker: removed {} of {} images",
         outcomes.len() - failed,
         outcomes.len()
     );
-    outcomes
+    Ok(outcomes)
 }
 
 #[tauri::command]
@@ -3944,15 +3951,21 @@ pub async fn docker_dangling_volumes() -> Result<Vec<crate::docker::DanglingVolu
 #[tauri::command]
 /// Remove one volume. Never bulk: a wrongly deleted volume costs data,
 /// where a wrongly deleted image costs a rebuild.
-pub fn docker_remove_volume(name: String) -> Result<(), String> {
+pub async fn docker_remove_volume(name: String) -> Result<(), String> {
     log::warn!("docker: removing volume {}", crate::redact::redact(&name));
-    crate::docker::remove_volume(&name)
+    tauri::async_runtime::spawn_blocking(move || crate::docker::remove_volume(&name))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 /// Clear build cache, returning what was actually freed.
-pub fn docker_prune_cache(until: Option<String>) -> Result<u64, String> {
-    let freed = crate::docker::prune_build_cache(until.as_deref())?;
+pub async fn docker_prune_cache(until: Option<String>) -> Result<u64, String> {
+    let freed = tauri::async_runtime::spawn_blocking(move || {
+        crate::docker::prune_build_cache(until.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     log::info!("docker: build cache prune freed {freed} bytes");
     Ok(freed)
 }
@@ -3973,15 +3986,19 @@ pub async fn docker_running_containers() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 /// Restart the Docker engine.
-pub fn docker_restart() -> Result<(), String> {
+pub async fn docker_restart() -> Result<(), String> {
     log::warn!("docker: restarting the engine");
-    crate::docker::restart_engine()
+    tauri::async_runtime::spawn_blocking(crate::docker::restart_engine)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 /// Start a stopped engine.
-pub fn docker_start() -> Result<(), String> {
-    crate::docker::start_engine()
+pub async fn docker_start() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(crate::docker::start_engine)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// One `worktree-removal-progress` frame: the `done`th of `total`
@@ -4065,7 +4082,13 @@ pub async fn remove_worktrees(
     // rows the offline gate refuses as unmerged or unpushed.
     let client = app.state::<GhClient>().0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ask = client.map(|c| crate::worktrees::github::blocking_ask(c, repo_path.clone()));
+        let ask = client.map(|c| {
+            crate::worktrees::github::blocking_ask_many(
+                c,
+                repo_path.clone(),
+                worktree_paths.clone(),
+            )
+        });
         let ask_ref = ask.as_ref().map(|a| a as crate::worktrees::github::Ask<'_>);
         let outcomes = crate::worktrees::remove_worktrees_with_progress(
             &repo_path,
@@ -4101,7 +4124,14 @@ pub async fn remove_worktree_forced(
     repo_path: String,
     worktree_path: String,
 ) -> Result<(), String> {
-    crate::worktrees::remove_worktree_forced(&repo_path, &worktree_path)?;
+    // Off the runtime, like its siblings: this is git plus deleting a whole
+    // checkout, and inline it held a worker for all of it (#2118).
+    let path = worktree_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::worktrees::remove_worktree_forced(&repo_path, &path)
+    })
+    .await
+    .map_err(|e| format!("removal failed to run: {e}"))??;
     // Drop the mark: the worktree is gone, so keeping it would leave a
     // stale entry that outlives the thing it described.
     // A refused database is "do not write", not "no data" (#1143). The
@@ -9789,6 +9819,13 @@ mod tests {
             // at 1.94 s cold, and `CALL_TIMEOUT` is 20 s.
             "docker_dangling_volumes",
             "docker_running_containers",
+            // Added by #2118: the five that CHANGE something were still
+            // plain `fn`, one name away from this list.
+            "docker_remove_images",
+            "docker_remove_volume",
+            "docker_prune_cache",
+            "docker_restart",
+            "docker_start",
         ] {
             assert!(
                 src.contains(&format!("pub async fn {name}")),
@@ -9801,6 +9838,28 @@ mod tests {
                 "{name} still has a blocking signature"
             );
         }
+        // And whatever is added next: a list only covers what someone
+        // remembered to put in it, which is how #1090 and #2118 happened.
+        let sync: Vec<&str> = src
+            .lines()
+            .filter(|l| l.starts_with("pub fn docker_"))
+            .collect();
+        assert!(sync.is_empty(), "blocking Docker commands: {sync:?}");
+    }
+
+    /// `remove_worktree_forced` hands its git and its deletion to
+    /// `spawn_blocking`, as its siblings do (#2118).
+    #[test]
+    fn forced_removal_runs_off_the_runtime() {
+        let src = include_str!("commands.rs").replace("\r\n", "\n");
+        let at = src.find("pub async fn remove_worktree_forced(").unwrap();
+        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+        let blocking = body.find("spawn_blocking").expect("no spawn_blocking");
+        let work = body.find("worktrees::remove_worktree_forced(").unwrap();
+        assert!(
+            blocking < work,
+            "the removal must run inside spawn_blocking"
+        );
     }
 
     /// `assessed_worktrees` does not hold a runtime worker while

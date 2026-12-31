@@ -26,13 +26,17 @@
 //! Measured on a 582-branch, 1784-commit repository: every row at
 //! **257ms**, every verdict at **10.5s**. The gap is the blank page
 //! the issue was about. Getting the first number required moving
-//! `mainline_patch_ids` BELOW the listing -- it is ~5s of work the
+//! `mainline_patches` BELOW the listing -- it is ~5s of work the
 //! listing does not depend on, and it used to run first.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::model::{Branch, Deletable, Location, MergedHow};
+use super::patches::{Known, Span};
+use crate::subprocess::{self, OnExpiry};
 use crate::worktrees::scan::git;
 
 /// Matches the worktree classifier. Measured 18.0s serial against
@@ -47,29 +51,51 @@ const WORKERS: usize = 8;
 /// has -- the ordinary state after a PR merges and the head branch is
 /// deleted. Asking for it costs nothing: it is the same `for-each-ref`
 /// pass.
-const REF_FORMAT: &str = "%(refname:short)\t%(upstream:short)\t%(committerdate:iso8601)\t%(authorname)\t%(objectname:short)\t%(upstream:track)";
+const REF_FORMAT: &str = "%(refname:short)\t%(upstream:short)\t%(committerdate:iso8601)\t%(authorname)\t%(objectname:short)\t%(upstream:track)\t%(symref)";
 
-/// Spawn a git command, retrying only the SPAWN.
+/// How long one of the calls below may take.
+///
+/// Longer than the 30 s the worktree scan gives a git call: `log -p` over
+/// 5,000 commits is the most expensive thing asked of git here, and one
+/// that merely took a while must still answer.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Run a git command whose output or input is a stream, bounded, retrying
+/// only the SPAWN, and answer its stdout.
 ///
 /// Same reason as `git()`: spawning git intermittently fails with
-/// ENOENT under load. It matters more here than anywhere else, because the
-/// callers below treat a spawn failure as "no patch-ids" -- which
-/// reports every branch as unmerged, quietly, as "nothing is
-/// deletable" rather than as an error.
-fn spawn_git(dir: &Path, args: &[&str], stdin: bool) -> Option<std::process::Child> {
-    use std::process::Stdio;
-    retrying(|| {
-        let mut cmd = std::process::Command::new(crate::auth::git_program());
-        cmd.arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if stdin {
-            cmd.stdin(Stdio::piped());
+/// ENOENT under load. It matters more here than anywhere else, because
+/// "no patch-ids" reads as every branch being unmerged, quietly, as
+/// "nothing is deletable" rather than as an error.
+///
+/// A git that ran and FAILED is that same trap one step later (#2122): a
+/// `log` that dies part-way has still written the patches before it, and
+/// accepting them reports the rest of the mainline as never merged. So
+/// anything but success is an `Err`, whatever was written.
+fn git_stream(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let name = args.first().copied().unwrap_or_default();
+    let input = input.map(Arc::new);
+    #[cfg(test)]
+    let fake = crate::worktrees::scan::fake_git::for_dir(dir);
+    #[cfg(test)]
+    let program = fake.as_deref().unwrap_or(crate::auth::git_program());
+    #[cfg(not(test))]
+    let program = crate::auth::git_program();
+    let out = retrying(|| {
+        let mut cmd = subprocess::background(program);
+        cmd.arg("-C").arg(dir).args(args);
+        match subprocess::run(cmd, input.clone(), STREAM_TIMEOUT, OnExpiry::KillTree) {
+            Err(subprocess::Failure::Io(e)) => Err(e),
+            ran => Ok(ran),
         }
-        cmd.spawn()
     })
+    .ok_or_else(|| format!("could not run git {name} in {}", dir.display()))?
+    .map_err(|e| format!("git {name} {e}"))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {name} failed: {}", said.trim()));
+    }
+    Ok(out.stdout)
 }
 
 /// How many times a spawn is attempted before giving up.
@@ -81,7 +107,7 @@ const SPAWN_ATTEMPTS: usize = 3;
 
 /// Run `attempt` until it succeeds, up to `SPAWN_ATTEMPTS` times.
 ///
-/// Split out from `spawn_git` so the retry itself is testable without
+/// Split out from `git_stream` so the retry itself is testable without
 /// having to provoke a real ENOENT from the kernel, which is exactly
 /// the thing that cannot be summoned on demand.
 fn retrying<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> Option<T> {
@@ -241,8 +267,10 @@ fn parse_ref(
     // change.
     let gone = f.next().unwrap_or("").contains("[gone]");
 
-    // `origin/HEAD` is a symref, not a branch anyone deletes.
-    if remote && name.ends_with("/HEAD") {
+    // `origin/HEAD` is a symref, not a branch anyone deletes. Asked of git
+    // rather than read off the name, which git shortens to `origin` (#2154).
+    let symref = !f.next().unwrap_or("").trim().is_empty();
+    if remote && (symref || name.ends_with("/HEAD")) {
         return None;
     }
     Some((name, upstream, committed, author, tip, gone))
@@ -298,114 +326,150 @@ fn ahead_behind(dir: &Path, default: &str) -> std::collections::HashMap<String, 
 /// state instead of borrowing a real one.
 type Mainline = Result<HashSet<String>, String>;
 
-/// The patch-ids of every commit on the default branch since `since`.
+/// The set the verdicts are checked against.
+fn ids_of(mainline: &HashMap<String, Option<String>>) -> HashSet<String> {
+    mainline.values().flatten().cloned().collect()
+}
+
+/// Each commit on the default branch, to 5000 back, and its patch id.
 ///
 /// Built ONCE per repository and shared by every branch. Measured at
 /// 4.2s for 1729 commits; doing it per branch is what made the naive
-/// version take minutes.
-fn mainline_patch_ids(dir: &Path, default: &str) -> Mainline {
-    use std::io::Write;
-
-    let mut set = HashSet::new();
+/// version take minutes. Only commits `known` does not have are asked about
+/// (#2123). `None` is a commit with no patch.
+fn mainline_patches(
+    dir: &Path,
+    default: &str,
+    known: &Known,
+) -> Result<HashMap<String, Option<String>>, String> {
     let shas = git(dir, &["rev-list", default, "-n", "5000"])
         .map_err(|e| format!("could not list commits on {default}: {e}"))?;
-    // A genuinely empty history IS an empty set -- the check ran and
-    // found nothing, which is a real answer and not a failure.
-    if shas.trim().is_empty() {
-        return Ok(set);
-    }
-
-    let Some(mut log) = spawn_git(
-        dir,
-        &["log", "--stdin", "--no-walk", "-p", "--format=commit %H"],
-        true,
-    ) else {
-        return Err(format!("could not run git log in {}", dir.display()));
-    };
-    if let Some(mut stdin) = log.stdin.take() {
-        let _ = stdin.write_all(shas.as_bytes());
-    }
-    let log_out = log
-        .wait_with_output()
-        .map_err(|e| format!("git log did not complete: {e}"))?;
-
-    let Some(mut pid) = spawn_git(dir, &["patch-id", "--stable"], true) else {
-        return Err(format!("could not run git patch-id in {}", dir.display()));
-    };
-    // Feed stdin from ITS OWN THREAD.
-    //
-    // The obvious form -- `write_all` into stdin, THEN
-    // `wait_with_output` -- deadlocks on a real repository. Verified by
-    // A/B on a 1779-commit history whose `git log -p` is 60MB: the
-    // simple form hung past 90s with no output and no error, the form
-    // below completes the same work in 4.5s. Isolated to this function;
-    // no concurrency involved.
-    //
-    // The mechanism is the classic one: both processes block, us on
-    // writing input and `patch-id` on writing output that nobody is
-    // reading. What I could NOT establish is a byte threshold -- a
-    // synthetic fixture pushing 58MB through the same pipeline does not
-    // reproduce it, so rate and diff shape matter, not volume alone.
-    // That is why there is no unit test here: a fixture that passes
-    // against the broken code would assert nothing. The guard is this
-    // comment plus the shape of the code.
-    //
-    // `batch_contains_patch` in `worktrees::scan` has the simple form
-    // and is fine, because its input is bounded by a merge-base --
-    // measured around 300 commits. Do not copy it here.
-    let writer = {
-        let mut stdin = pid.stdin.take();
-        std::thread::spawn(move || {
-            if let Some(stdin) = stdin.as_mut() {
-                let _ = stdin.write_all(&log_out.stdout);
+    let mut mainline = HashMap::new();
+    let mut unread = String::new();
+    for sha in shas.split_whitespace() {
+        match known.mainline.get(sha) {
+            Some(id) => {
+                mainline.insert(sha.to_string(), id.clone());
             }
-            // Dropping stdin closes the pipe, which is what tells
-            // patch-id there is no more input.
-            drop(stdin);
-        })
-    };
-    let out = pid
-        .wait_with_output()
-        .map_err(|e| format!("git patch-id did not complete: {e}"))?;
-    let _ = writer.join();
-
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(id) = line.split_whitespace().next() {
-            set.insert(id.to_string());
+            None => {
+                unread.push_str(sha);
+                unread.push('\n');
+                mainline.insert(sha.to_string(), None);
+            }
         }
     }
-    Ok(set)
+    // A genuinely empty history IS an empty set -- the check ran and
+    // found nothing, which is a real answer and not a failure.
+    if unread.is_empty() {
+        return Ok(mainline);
+    }
+
+    let patches = git_stream(
+        dir,
+        &["log", "--stdin", "--no-walk", "-p", "--format=commit %H"],
+        Some(unread.into_bytes()),
+    )?;
+    // The input is written from its own thread (`subprocess::run`), and
+    // that is load-bearing. Writing it all and THEN reading deadlocks on a
+    // real repository: verified by A/B on a 1779-commit history whose
+    // `git log -p` is 60MB, where the simple form hung past 90s with no
+    // output and no error and the threaded one took 4.5s.
+    let ids = git_stream(dir, &["patch-id", "--stable"], Some(patches))?;
+    // Each line is the patch id, then the commit it was computed from.
+    for line in String::from_utf8_lossy(&ids).lines() {
+        let mut f = line.split_whitespace();
+        if let (Some(id), Some(sha)) = (f.next(), f.next()) {
+            mainline.insert(sha.to_string(), Some(id.to_string()));
+        }
+    }
+    Ok(mainline)
+}
+
+/// The commit `branch` and the default last shared.
+fn merge_base(dir: &Path, branch: &str, default: &str) -> Option<String> {
+    let base = git(dir, &["merge-base", branch, default]).ok()?;
+    let base = base.trim();
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+/// The patch id of the diff between two commits. `Err` when git could not
+/// say, `Ok(None)` when it did and there is nothing between them: only the
+/// second is a fact worth remembering.
+fn patch_between(dir: &Path, base: &str, tip: &str) -> Result<Option<String>, String> {
+    let diff = git_stream(dir, &["diff", base, tip, "--"], None)?;
+    // The `--` above: without it a branch named like a file in the checkout
+    // is "both revision and filename", and git refuses (#2153).
+    //
+    // An empty diff means there is nothing to compare. Claiming merged
+    // on that would greenlight a deletion nothing established.
+    if diff.is_empty() {
+        return Ok(None);
+    }
+    let id = git_stream(dir, &["patch-id", "--stable"], Some(diff))?;
+    Ok(String::from_utf8_lossy(&id)
+        .split_whitespace()
+        .next()
+        .map(str::to_string))
 }
 
 /// The patch-id of everything `branch` adds on top of the default.
 fn branch_patch_id(dir: &Path, branch: &str, default: &str) -> Option<String> {
-    use std::io::Write;
+    let base = merge_base(dir, branch, default)?;
+    patch_between(dir, &base, branch).ok()?
+}
 
-    let base = git(dir, &["merge-base", branch, default]).ok()?;
-    let base = base.trim();
-    if base.is_empty() {
-        return None;
-    }
+/// [`branch_patch_id`] for a branch whose tip commit is known, answered from
+/// `memo` when that exact diff has been measured (#2123).
+///
+/// By commit rather than by name throughout, so what is stored is what was
+/// measured even if the branch moves in between.
+fn known_patch_id(dir: &Path, tip: &str, default: &str, memo: &Memo) -> Option<String> {
+    let base = merge_base(dir, tip, default)?;
+    let span = (base, tip.to_string());
+    let id = match memo.known.branches.get(&span) {
+        Some(id) => id.clone(),
+        None => patch_between(dir, &span.0, &span.1).ok()?,
+    };
+    memo.used
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(span, id.clone());
+    id
+}
 
-    let diff = spawn_git(dir, &["diff", base, branch], false)?
-        .wait_with_output()
-        .ok()?;
-    // An empty diff means there is nothing to compare. Claiming merged
-    // on that would greenlight a deletion nothing established.
-    if !diff.status.success() || diff.stdout.is_empty() {
-        return None;
-    }
+/// What a listing scan already knows, and what it used, for the next one.
+struct Memo {
+    known: std::sync::Arc<Known>,
+    /// Branch name to full tip commit.
+    tips: HashMap<String, String>,
+    used: std::sync::Mutex<HashMap<Span, Option<String>>>,
+}
 
-    let mut child = spawn_git(dir, &["patch-id", "--stable"], true)?;
-    child.stdin.take()?.write_all(&diff.stdout).ok()?;
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
+impl Memo {
+    fn recall(dir: &Path) -> Self {
+        // The full ids, which `REF_FORMAT`'s abbreviated one is not. A read
+        // that fails leaves no tips, and every branch is then measured.
+        let tips = git(
+            dir,
+            &[
+                "for-each-ref",
+                "--format",
+                "%(refname:short)\t%(objectname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(name, oid)| (name.trim().to_string(), oid.trim().to_string()))
+        .collect();
+        Self {
+            known: super::patches::recall(dir),
+            tips,
+            used: Default::default(),
+        }
     }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
 }
 
 /// Decide one branch's deletability.
@@ -413,7 +477,7 @@ fn branch_patch_id(dir: &Path, branch: &str, default: &str) -> Option<String> {
 /// Order matters: the cheap and certain checks come first, so the
 /// patch-id comparison only runs for branches nothing else settled.
 fn classify(
-    dir: &Path,
+    patch_id: impl FnOnce() -> Option<String>,
     name: &str,
     default: &str,
     ancestors: &HashSet<String>,
@@ -453,7 +517,7 @@ fn classify(
         }
     };
 
-    match branch_patch_id(dir, name, default) {
+    match patch_id() {
         Some(pid) if mainline.contains(&pid) => Deletable::Merged {
             how: MergedHow::Squash,
         },
@@ -531,6 +595,17 @@ pub fn scan(dir: &Path) -> Result<Vec<Branch>, String> {
 /// render, though each is complete the moment its thread finishes
 /// (#657).
 pub fn scan_with_progress(dir: &Path, progress: &dyn Progress) -> Result<Vec<Branch>, String> {
+    scan_inner(dir, progress, None)
+}
+
+/// The scan itself. `memo` is `Some` only for the listing, which may reuse
+/// patch ids it has already measured; the delete gate passes `None` and
+/// measures everything.
+fn scan_inner(
+    dir: &Path,
+    progress: &dyn Progress,
+    memo: Option<&Memo>,
+) -> Result<Vec<Branch>, String> {
     // Deliberately NOT cached.
     //
     // `delete_local` calls this to re-check the merge gate immediately
@@ -669,14 +744,18 @@ pub fn scan_with_progress(dir: &Path, progress: &dyn Progress) -> Result<Vec<Bra
 
     // AFTER the listing, deliberately, and this is not cosmetic.
     //
-    // `mainline_patch_ids` is the single most expensive step in the
+    // `mainline_patches` is the single most expensive step in the
     // whole scan -- ~5s of `log -p` piped through `patch-id` on a
     // 1784-commit history -- and only the classification below needs
     // it. Built before the listing, as it was, it put its five seconds
     // in front of a frame that depends on none of it: measured on a
     // 603-branch repository, every row reached the page at 5.5s
     // instead of 0.6s, for no reason but statement order.
-    let mainline = mainline_patch_ids(dir, &default);
+    let commits = match memo {
+        Some(memo) => mainline_patches(dir, &default, &memo.known),
+        None => mainline_patches(dir, &default, &Known::default()),
+    };
+    let mainline: Mainline = commits.as_ref().map(ids_of).map_err(Clone::clone);
 
     // The expensive pass, 8 ways. Measured 18.0s serial / 3.5s here.
     let chunk = out.len().div_ceil(WORKERS).max(1);
@@ -688,7 +767,10 @@ pub fn scan_with_progress(dir: &Path, progress: &dyn Progress) -> Result<Vec<Bra
                 let mut batch: Vec<(String, Deletable)> = Vec::with_capacity(BATCH);
                 for b in part {
                     b.deletable = classify(
-                        dir,
+                        || match memo.and_then(|m| Some((m, m.tips.get(&b.name)?))) {
+                            Some((memo, tip)) => known_patch_id(dir, tip, default, memo),
+                            None => branch_patch_id(dir, &b.name, default),
+                        },
                         &b.name,
                         default,
                         ancestors,
@@ -713,6 +795,11 @@ pub fn scan_with_progress(dir: &Path, progress: &dyn Progress) -> Result<Vec<Bra
             });
         }
     });
+
+    if let (Some(memo), Ok(mainline)) = (memo, commits) {
+        let branches = std::mem::take(&mut *memo.used.lock().unwrap_or_else(|e| e.into_inner()));
+        super::patches::remember(dir, Known { mainline, branches });
+    }
 
     // Stored against the refs as they were when the scan STARTED. If
     // something moved while it ran, the next call's key will not match
@@ -765,12 +852,18 @@ pub fn scan_cached_with_progress(
             return Ok(hit);
         }
     }
-    scan_with_progress(dir, progress)
+    scan_inner(dir, progress, Some(&Memo::recall(dir)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mainline set as a scan that remembers nothing builds it.
+    fn mainline_patch_ids(dir: &Path, default: &str) -> Mainline {
+        Ok(ids_of(&mainline_patches(dir, default, &Known::default())?))
+    }
+
     use std::process::Command;
 
     /// Synthetic identity: these fixtures must never carry a real one.
@@ -994,7 +1087,7 @@ mod tests {
         let default = default_branch(&repo).unwrap();
 
         let verdict = classify(
-            &repo,
+            || branch_patch_id(&repo, "wip", &default),
             "wip",
             &default,
             &HashSet::new(),
@@ -1027,7 +1120,7 @@ mod tests {
 
         let default = default_branch(&repo).unwrap();
         let verdict = classify(
-            &repo,
+            || branch_patch_id(&repo, "wip", &default),
             "wip",
             &default,
             &HashSet::new(),
@@ -1056,7 +1149,7 @@ mod tests {
         // ahead/behind map, which is what `ahead_behind` returns wholesale
         // on an old or absent git.
         let verdict = classify(
-            &repo,
+            || branch_patch_id(&repo, "wip", &default),
             "wip",
             &default,
             &HashSet::new(),
@@ -1209,6 +1302,33 @@ mod tests {
         assert_eq!(out.iter().filter(|x| x.name == "origin/shared").count(), 0);
     }
 
+    /// A `log` that dies part-way has still written some patches. Taken as
+    /// the whole set, it reported every other squash-merged branch as
+    /// Unmerged (#2122) -- a confident verdict from a failed read.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_dies_part_way_is_not_a_short_mainline() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, repo) = fixture();
+        let real = crate::auth::git_program();
+        let fake = tmp.path().join("fake-git");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n*' log '*) '{0}' \"$@\"; echo 'fatal: bad object' >&2; exit 128;;\nesac\nexec '{0}' \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let default = default_branch(&repo).unwrap();
+        assert!(!mainline_patch_ids(&repo, &default).unwrap().is_empty());
+
+        let _fake = crate::worktrees::scan::fake_git::install(&repo, &fake);
+        let err = mainline_patch_ids(&repo, &default).unwrap_err();
+        assert!(err.contains("bad object"), "{err}");
+    }
+
     /// The retry is the fix for the CI failure that stopped v4.6.0,
     /// so it gets a test of its own rather than resting on "the flake
     /// stopped happening".
@@ -1261,7 +1381,8 @@ mod tests {
         let (_t, repo) = fixture();
         let out = scan(&repo).unwrap();
         assert!(
-            !out.iter().any(|b| b.name.ends_with("/HEAD")),
+            !out.iter()
+                .any(|b| b.name.ends_with("/HEAD") || b.name == "origin"),
             "origin/HEAD must not appear as a deletable branch"
         );
     }
@@ -1437,6 +1558,123 @@ mod tests {
         assert!(rec.listed.lock().unwrap().is_empty());
         assert!(rec.verdicts.lock().unwrap().is_empty());
     }
+
+    /// #2153: `docs` is a branch and a folder here, and is still compared.
+    #[test]
+    fn a_branch_named_like_a_folder_is_still_compared() {
+        let (_t, repo) = fixture();
+        run(&repo, &["checkout", "-q", "-b", "docs"]);
+        std::fs::create_dir(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs").join("guide"), "text").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-q", "-m", "docs"]);
+        run(&repo, &["checkout", "-q", "main"]);
+        run(&repo, &["merge", "-q", "--squash", "docs"]);
+        run(&repo, &["commit", "-q", "-m", "docs (#1)"]);
+        run(&repo, &["push", "-q", "origin", "main"]);
+        assert_eq!(
+            find(&scan(&repo).unwrap(), "docs").deletable,
+            Deletable::Merged {
+                how: MergedHow::Squash
+            }
+        );
+    }
+
+    /// #2123: moving one branch measures that branch, and the verdicts are
+    /// the ones a scan that remembers nothing gives.
+    #[test]
+    fn moving_one_branch_measures_only_that_branch() {
+        let _guard = crate::branches::cache::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_t, repo) = fixture();
+        for name in ["one", "two", "three"] {
+            run(&repo, &["checkout", "-q", "-b", name, "main"]);
+            commit(&repo, name);
+        }
+        run(&repo, &["checkout", "-q", "main"]);
+        scan_cached(&repo).unwrap();
+        let before = crate::branches::patches::recall(&repo);
+        assert!(!before.mainline.is_empty());
+        assert!(before.branches.len() >= 3, "{before:?}");
+
+        // Marked, so an entry that was measured again is visible.
+        let mut marked = (*before).clone();
+        for id in marked.branches.values_mut() {
+            *id = Some("remembered".into());
+        }
+        crate::branches::patches::remember(&repo, marked);
+        run(&repo, &["checkout", "-q", "two"]);
+        commit(&repo, "two-more");
+        run(&repo, &["checkout", "-q", "main"]);
+        scan_cached(&repo).unwrap();
+        let after = crate::branches::patches::recall(&repo);
+        let measured: Vec<_> = after
+            .branches
+            .iter()
+            .filter(|(_, id)| id.as_deref() != Some("remembered"))
+            .collect();
+        assert_eq!(measured.len(), 1, "only the moved branch: {measured:?}");
+        assert_eq!(after.branches.len(), before.branches.len());
+    }
+
+    /// The other half: remembered ids give the cold scan's verdicts, through
+    /// a squash merge that lands after they were remembered.
+    #[test]
+    fn a_remembering_scan_agrees_with_a_cold_one_as_refs_move() {
+        let _guard = crate::branches::cache::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_t, repo) = fixture();
+        for name in ["landed", "kept"] {
+            run(&repo, &["checkout", "-q", "-b", name, "main"]);
+            commit(&repo, name);
+        }
+        run(&repo, &["checkout", "-q", "main"]);
+        let warm = scan_cached(&repo).unwrap();
+        assert!(!find(&warm, "landed").deletable.is_deletable());
+
+        run(&repo, &["merge", "-q", "--squash", "landed"]);
+        run(&repo, &["commit", "-q", "-m", "landed (#1)"]);
+        run(&repo, &["push", "-q", "origin", "main"]);
+        let warm = scan_cached(&repo).unwrap();
+        crate::branches::cache::clear();
+        let cold = scan(&repo).unwrap();
+        assert_eq!(warm, cold);
+        assert!(matches!(
+            find(&warm, "landed").deletable,
+            Deletable::Merged {
+                how: MergedHow::Squash
+            }
+        ));
+        assert!(!find(&warm, "kept").deletable.is_deletable());
+    }
+
+    /// A deletion is judged by what git says now, never by what a listing
+    /// remembered.
+    #[test]
+    fn the_delete_gates_scan_ignores_what_was_remembered() {
+        let _guard = crate::branches::cache::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_t, repo) = fixture();
+        run(&repo, &["checkout", "-q", "-b", "kept", "main"]);
+        commit(&repo, "kept");
+        run(&repo, &["checkout", "-q", "main"]);
+        scan_cached(&repo).unwrap();
+        // Wrong on purpose: every id the same, which reads as merged.
+        let mut wrong = (*crate::branches::patches::recall(&repo)).clone();
+        for id in wrong
+            .branches
+            .values_mut()
+            .chain(wrong.mainline.values_mut())
+        {
+            *id = Some("same".into());
+        }
+        crate::branches::patches::remember(&repo, wrong);
+        crate::branches::cache::clear();
+        assert!(!find(&scan(&repo).unwrap(), "kept").deletable.is_deletable());
+    }
 }
 
 #[cfg(test)]
@@ -1507,6 +1745,20 @@ mod live {
             settled.len(),
             super::BATCH
         );
+    }
+
+    /// What moving one ref costs a listing, against measuring everything
+    /// (#2123). Moves no ref itself: it drops the answer, not the patch ids.
+    #[test]
+    #[ignore]
+    fn live_relisting_of_a_real_repository() {
+        let dir = std::path::PathBuf::from(std::env::var("REPO").unwrap());
+        for label in ["first listing", "after a ref moved", "again"] {
+            crate::branches::cache::clear();
+            let t = std::time::Instant::now();
+            let out = super::scan_cached(&dir).unwrap();
+            eprintln!("{label}: {} branches in {:?}", out.len(), t.elapsed());
+        }
     }
 
     #[test]

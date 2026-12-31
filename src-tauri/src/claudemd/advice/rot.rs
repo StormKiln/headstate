@@ -686,8 +686,8 @@ pub(super) fn check_ignored(
     paths: &[String],
 ) -> Result<BTreeSet<String>, String> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(git)
+    use std::process::Stdio;
+    let mut child = crate::subprocess::background(git)
         .arg("-C")
         .arg(repo)
         .args(["check-ignore", "--no-index", "--stdin"])

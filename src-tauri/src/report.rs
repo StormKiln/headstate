@@ -252,7 +252,7 @@ pub async fn gh_version() -> (Option<String>, Option<String>) {
         return (None, Some("gh was not found".to_string()));
     };
     let probe = tauri::async_runtime::spawn_blocking(move || {
-        std::process::Command::new(&gh).arg("--version").output()
+        crate::subprocess::background(&gh).arg("--version").output()
     });
     match tokio::time::timeout(GH_PROBE, probe).await {
         Err(_) => (

@@ -15,12 +15,10 @@ use std::process::Command;
 /// answering.
 ///
 /// The exceptions are `fetch_refs` and `pull_checkout`, both of which go
-/// to the network and both of which run only on a click. For them the
-/// 30s ceiling is doing a second job -- it is what makes "fetch on
-/// demand" safe against an unreachable remote, which is one of the two
-/// reasons the SCAN still refuses to fetch (#788). Thirty seconds is
-/// generous for a fetch of one repository's refs and short enough that a
-/// dead host reports git's own error instead of holding a pool thread.
+/// to the network and both of which run only on a click. Those use
+/// [`git_network`], which stops at this long with nothing HEARD: an
+/// unreachable remote costs the same 30s, and a large fetch that is still
+/// arriving is not killed part way (#2158).
 ///
 /// The consequence justified the bound: `output()` blocks forever, and
 /// this runs inside spawn_blocking, so a hung call permanently consumes
@@ -60,6 +58,45 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+}
+
+/// The most a fetch or a pull may take while it is still reporting.
+const NETWORK_CEILING: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// [`git`] for a call that goes to the network, limited by silence rather
+/// than by total time (#2158).
+///
+/// `args` must include `--progress`: without a terminal git reports nothing
+/// until it is done, and a working fetch would look stuck.
+///
+/// Returns stdout, as [`git`] does. A failure is git's own message, less the
+/// progress lines it shares stderr with.
+fn git_network(dir: &Path, args: &[&str]) -> Result<String, String> {
+    use crate::subprocess::{self, OnExpiry};
+    #[cfg(test)]
+    let fake = fake_git::for_dir(dir);
+    #[cfg(not(test))]
+    let fake: Option<std::path::PathBuf> = None;
+    let program = fake.as_deref().unwrap_or(crate::auth::git_program());
+    let mut cmd = subprocess::background(program);
+    cmd.arg("-C").arg(dir).args(args);
+    let out =
+        subprocess::run_while_reporting(cmd, GIT_TIMEOUT, NETWORK_CEILING, OnExpiry::KillTree)
+            .map_err(|e| match e {
+                subprocess::Failure::Io(e) => format!("could not run git: {e}"),
+                stopped => format!("git {} {stopped}, so it was stopped", args[0]),
+            })?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    // Progress overwrites itself with `\r` and says `NN%`; what git means to
+    // be read is a line of its own.
+    Err(String::from_utf8_lossy(&out.stderr)
+        .split(['\n', '\r'])
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty() && !l.contains("% ("))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// [`git_output_with`] over the resolved git binary.
@@ -13088,7 +13125,7 @@ pub fn pull_checkout(path: &str) -> Result<String, String> {
 
     // `--ff-only` on the pull itself, so a diverged branch fails here
     // rather than producing a merge nobody asked for.
-    git(dir, &["pull", "--ff-only"])
+    git_network(dir, &["pull", "--ff-only", "--progress"])
 }
 
 /// Refresh one repository's remote refs, moving no branch (#788).
@@ -13138,10 +13175,9 @@ pub fn pull_checkout(path: &str) -> Result<String, String> {
 ///   routinely EMPTY -- the caller must phrase its own success line
 ///   rather than echoing this, which `useFetchRefs` does.
 ///
-/// Bounded by `GIT_TIMEOUT` like every other call here, which is the
-/// answer to the scan's second objection: an unreachable remote fails
-/// after 30s with git's message rather than holding a pool thread
-/// forever.
+/// Stopped after `GIT_TIMEOUT` with nothing heard ([`git_network`]), which
+/// is the answer to the scan's second objection: an unreachable remote
+/// fails after 30s rather than holding a pool thread forever.
 pub fn fetch_refs(path: &str) -> Result<String, String> {
     let dir = Path::new(path);
     if !dir.is_dir() {
@@ -13151,8 +13187,8 @@ pub fn fetch_refs(path: &str) -> Result<String, String> {
     // No `--prune`, no `--all`, no refspec: just the default remote's
     // configured refspec. See the doc above for why pruning is not a
     // tidy-up this button is allowed to do.
-    let args: &[&str] = &["fetch"];
-    git(dir, args)
+    let args: &[&str] = &["fetch", "--progress"];
+    git_network(dir, args)
 }
 
 /// `github` is the same delete-time GitHub check `remove_worktree_asking`
@@ -13554,6 +13590,28 @@ fn known_worktree(repo: &Path, worktree_path: &str) -> Result<Worktree, String> 
         .into_iter()
         .find(|w| canonical_key(Path::new(&w.path)) == target_canon)
         .ok_or_else(|| "not a worktree of this repository".to_string())
+}
+
+/// The distinct branches checked out at `worktree_paths`, by one listing.
+///
+/// For choosing what to ask GitHub about in one request, never for deciding
+/// a removal: `remove_inner` re-reads its own row. A path that is not a
+/// worktree here, or a listing that fails, contributes nothing.
+pub(super) fn branches_of(repo_path: &str, worktree_paths: &[String]) -> Vec<String> {
+    let Ok(list) = git(Path::new(repo_path), &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let wanted: std::collections::HashSet<String> = worktree_paths
+        .iter()
+        .map(|p| canonical_key(Path::new(p)))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    parse_porcelain(&list)
+        .into_iter()
+        .filter(|w| !w.branch.is_empty() && wanted.contains(&canonical_key(Path::new(&w.path))))
+        .filter(|w| seen.insert(w.branch.clone()))
+        .map(|w| w.branch)
+        .collect()
 }
 
 /// The inputs `worktree_safety` takes, probed RIGHT NOW: the default

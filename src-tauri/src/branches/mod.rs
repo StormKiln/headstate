@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod delete;
 pub mod model;
+mod patches;
 pub mod scan;
 
 pub use delete::{

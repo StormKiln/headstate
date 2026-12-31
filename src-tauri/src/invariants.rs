@@ -2900,6 +2900,7 @@ mod tests {
             for banned in [
                 "pull_checkout",
                 "Command::new",
+                "subprocess::background",
                 "\"pull\"",
                 // A bare log call on a loop that ticks every few minutes is
                 // the storm #1966 removed: go through `log_while!`.
@@ -2971,6 +2972,10 @@ mod tests {
             1
         );
         assert_eq!(count(with("fn go() { Command::new(\"git\"); }")), 1);
+        assert_eq!(
+            count(with("fn go() { crate::subprocess::background(\"git\"); }")),
+            1
+        );
         assert_eq!(count(with("fn go() { args([\"pull\"]); }")), 1);
         assert_eq!(count(with("fn go() { log::warn!(\"storm\"); }")), 1);
         assert_eq!(
@@ -4217,6 +4222,7 @@ mod tests {
         /// over a large tree is the same unbounded shape.
         const UNBOUNDED: &[&str] = &[
             "Command::new",
+            "subprocess::background",
             "read_to_string",
             "read_to_end",
             "File::open",
@@ -4869,6 +4875,7 @@ mod tests {
     /// `std::process::id()` names this process, so neither matches.
     const HOME_PROGRAM_TOKENS: &[&str] = &[
         "Command::new",
+        "subprocess::",
         "process::Command",
         "super::process::",
         "disk_inventory::process::",
@@ -4931,6 +4938,7 @@ mod tests {
         }
         for bad in [
             "fn f() {\n    let _ = Command::new(\"du\");\n}\n",
+            "fn f() {\n    let _ = crate::subprocess::background(\"du\");\n}\n",
             "fn f() {\n    super::super::process::read(a, b, c, d);\n}\n",
             "fn f(x: process::Command) {}\n",
         ] {
@@ -5995,6 +6003,7 @@ fn suggestion(f: &Finding) -> String {
         "set(&conn",
         "settings::set(",
         "Command::new(",
+        "subprocess::background(",
     ];
 
     /// Audited effects, keyed by file, ROOT PROBE, owning function and API.
@@ -6062,7 +6071,7 @@ fn suggestion(f: &Finding) -> String {
             "src-tauri/docker/origin.rs",
             "live_origin_resolves_real_tags",
             "resolve_in_repo",
-            "Command::new(",
+            "subprocess::background(",
             "audited git cat-file, log and merge-base queries; no modifying subcommands",
         ),
         (
@@ -6617,6 +6626,7 @@ fn round_trip_on_a_copy() {
         for call in [
             "std::fs::remove_file(from);",
             "std::process::Command::new(\"sh\");",
+            "crate::subprocess::background(\"sh\");",
         ] {
             let changed =
                 fixture.replace("    std::fs::copy(from, copy.path().join(\"db\"));", call);
@@ -6943,6 +6953,100 @@ let f = std::env::temp_dir;
             checked, 3,
             "worktree and disk metadata spawn boundaries must be checked"
         );
+    }
+
+    /// Production lines that build a `Command` directly, as `file:line: text`.
+    fn direct_spawns(file: &Path, rel: &str, src: &str) -> Vec<String> {
+        let src = src.replace("\r\n", "\n");
+        src.lines()
+            .zip(test_mask(file, &src))
+            .enumerate()
+            .filter(|(_, (line, test))| {
+                !test && !is_comment(line) && line.contains("Command::new(")
+            })
+            .map(|(i, (line, _))| format!("{rel}:{}: {}", i + 1, line.trim()))
+            .collect()
+    }
+
+    /// **Every background subprocess comes through `subprocess::background`
+    /// (#2121).**
+    ///
+    /// Release builds have no console, and on Windows a console child of
+    /// such a parent gets a window of its own unless told not to (#1603).
+    /// #1603 fixed the call sites it had seen, and thirteen others kept
+    /// flashing: a flag each caller must remember is a flag some will not.
+    ///
+    /// # What it cannot see
+    ///
+    /// Text, not types: a `Command` built through an alias or a crate's own
+    /// spawn passes. The helper itself must be called by its qualified name,
+    /// because four other guards here recognise a launch by that spelling and
+    /// an import would hide it from them; that much is checked.
+    #[test]
+    fn background_subprocesses_come_through_the_one_helper() {
+        const EXEMPT: &[(&str, &str)] = &[
+            ("subprocess.rs", "the helper"),
+            ("gitlab/test_support.rs", "compiled for tests only"),
+            (
+                "worktrees/scan.rs",
+                "sets the flag itself; guarded by worktree_git_spawns_suppress_windows_consoles",
+            ),
+            (
+                "disk_inventory/process.rs",
+                "sets the flag itself; guarded by worktree_git_spawns_suppress_windows_consoles",
+            ),
+            ("claude/launch.rs", "opens a terminal the user asked to see"),
+            ("health/gpu.rs", "macOS only"),
+            ("health/netproc.rs", "macOS only"),
+            ("health/collect.rs", "macOS only"),
+            ("remote/gate.rs", "macOS only"),
+        ];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut used = std::collections::BTreeSet::new();
+        for file in rust_files(&root) {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel == "invariants.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&file).unwrap();
+            for (i, line) in src.lines().enumerate() {
+                if line.trim_start().starts_with("use ") && line.contains("background") {
+                    assert!(
+                        !line.contains("subprocess"),
+                        "{rel}:{}: call it as `subprocess::background(`, so the guards that \
+                         look for a launch can see it",
+                        i + 1
+                    );
+                }
+            }
+            let found = direct_spawns(&file, &rel, &src);
+            if found.is_empty() {
+                continue;
+            }
+            match EXEMPT.iter().find(|(f, _)| *f == rel) {
+                Some((f, _)) => {
+                    used.insert(*f);
+                }
+                None => offenders.extend(found),
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "use crate::subprocess::background (or background_async), or add an exemption that \
+             says why:\n{}",
+            offenders.join("\n")
+        );
+        // An exemption nothing uses would hide the next spawn added there.
+        for (file, why) in EXEMPT {
+            assert!(used.contains(file), "stale exemption: {file} ({why})");
+        }
     }
 
     /// Lines of production code in `src` that open a DEFERRED transaction
