@@ -69,6 +69,8 @@ pub(crate) enum Failure {
     /// WE stopped waiting. Says nothing about what the program would have
     /// answered.
     Expired(Duration),
+    /// WE stopped waiting, because it had written nothing for this long.
+    Silent(Duration),
 }
 
 impl std::fmt::Display for Failure {
@@ -76,6 +78,7 @@ impl std::fmt::Display for Failure {
         match self {
             Failure::Io(e) => write!(f, "{e}"),
             Failure::Expired(d) => write!(f, "did not finish within {}s", d.as_secs()),
+            Failure::Silent(d) => write!(f, "made no progress for {}s", d.as_secs()),
         }
     }
 }
@@ -89,9 +92,33 @@ impl std::fmt::Display for Failure {
 /// Waits for the CHILD, not for its pipes to close; see [`DRAIN_GRACE`].
 /// The child is always reaped.
 pub(crate) fn run(
+    cmd: Command,
+    input: Option<Arc<Vec<u8>>>,
+    limit: Duration,
+    on_expiry: OnExpiry,
+) -> Result<Output, Failure> {
+    run_inner(cmd, input, limit, None, on_expiry)
+}
+
+/// [`run`] for a transfer whose length nobody knows: stopped once it has
+/// written nothing for `silence`, and at `limit` whatever it writes (#2158).
+///
+/// Only for a program told to report its progress. One that works quietly
+/// looks the same as one that is stuck.
+pub(crate) fn run_while_reporting(
+    cmd: Command,
+    silence: Duration,
+    limit: Duration,
+    on_expiry: OnExpiry,
+) -> Result<Output, Failure> {
+    run_inner(cmd, None, limit, Some(silence), on_expiry)
+}
+
+fn run_inner(
     mut cmd: Command,
     input: Option<Arc<Vec<u8>>>,
     limit: Duration,
+    silence: Option<Duration>,
     on_expiry: OnExpiry,
 ) -> Result<Output, Failure> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -117,7 +144,17 @@ pub(crate) fn run(
     let stderr = drain(child.stderr.take(), done);
 
     let mut pause = Duration::from_millis(1);
+    let mut heard = (0, started);
     let status = loop {
+        if let Some(silence) = silence {
+            let written = len(&stdout) + len(&stderr);
+            if written != heard.0 {
+                heard = (written, Instant::now());
+            } else if heard.1.elapsed() >= silence && matches!(child.try_wait(), Ok(None)) {
+                stop(&mut child, on_expiry);
+                return Err(Failure::Silent(silence));
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= limit => {
@@ -181,6 +218,10 @@ fn drain<R: Read + Send + 'static>(
         let _ = done.send(result);
     });
     buf
+}
+
+fn len(buf: &Mutex<Vec<u8>>) -> usize {
+    buf.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 fn take(buf: &Mutex<Vec<u8>>) -> Vec<u8> {
@@ -331,5 +372,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Failure::Io(_)), "{err}");
+    }
+
+    /// #2158: total time is not what stops a transfer that is getting
+    /// somewhere, and silence is.
+    #[test]
+    fn a_child_that_keeps_reporting_outlives_the_silence_limit() {
+        let silence = Duration::from_millis(1500);
+        let limit = Duration::from_secs(30);
+        let started = Instant::now();
+        let out = run_while_reporting(
+            sh("for i in 1 2 3 4 5 6 7 8; do echo $i >&2; sleep 0.3; done; echo done"),
+            silence,
+            limit,
+            OnExpiry::KillTree,
+        )
+        .unwrap();
+        assert!(started.elapsed() > silence);
+        assert_eq!(out.stdout, b"done\n");
+
+        let started = Instant::now();
+        let err = run_while_reporting(
+            sh("echo connecting >&2; sleep 60"),
+            silence,
+            limit,
+            OnExpiry::KillTree,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Failure::Silent(_)), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+
+        let err = run_while_reporting(
+            sh("while :; do echo x; sleep 0.1; done"),
+            silence,
+            Duration::from_millis(1200),
+            OnExpiry::KillTree,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Failure::Expired(_)), "{err}");
     }
 }

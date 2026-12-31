@@ -157,7 +157,7 @@ fn run_bounded(bin: &Path, args: &[&str], kind: Kind, limit: Duration) -> Result
     let out = subprocess::run(cmd, None, limit, on_expiry).map_err(|e| match e {
         // WE stopped waiting (#1050). For a change, the daemon may well
         // finish it, so neither "failed" nor "did not respond" is known.
-        subprocess::Failure::Expired(d) => match kind {
+        subprocess::Failure::Expired(d) | subprocess::Failure::Silent(d) => match kind {
             Kind::Read => format!("docker did not finish within {}s", d.as_secs()),
             Kind::Change => format!(
                 "Headstate stopped waiting for docker after {}s. Docker may still \

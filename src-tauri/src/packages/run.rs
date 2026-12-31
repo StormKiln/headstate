@@ -223,7 +223,9 @@ fn run_check(
     limit: Duration,
 ) -> Result<std::process::Output, String> {
     subprocess::run(command, None, limit, OnExpiry::KillTree).map_err(|e| match e {
-        subprocess::Failure::Expired(_) => format!("{} {e}, so it was stopped", eco.program()),
+        subprocess::Failure::Expired(_) | subprocess::Failure::Silent(_) => {
+            format!("{} {e}, so it was stopped", eco.program())
+        }
         subprocess::Failure::Io(e) => format!("could not run {}: {e}", eco.program()),
     })
 }
