@@ -739,7 +739,7 @@ export function DockerPage() {
                 onClick={() => setPendingVolume(v)}
                 className={`rounded border px-2 py-0.5 ${
                   volumesFailed
-                    ? "border-[#30363d] text-[#484f58]"
+                    ? "border-[#30363d] text-[#8b949e] disabled:opacity-50"
                     : "border-[#f85149]/40 text-[#ff7b72] hover:bg-[#f85149]/10"
                 }`}
               >
