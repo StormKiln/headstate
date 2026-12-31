@@ -416,6 +416,87 @@ pub fn blocking_ask(
     }
 }
 
+/// [`blocking_ask`] for a bulk removal: the selected worktrees' branches are
+/// looked up together on the first question, and the rest are served from
+/// that answer (#2127).
+///
+/// One question per row cost 100 serial requests for 100 squash-merged
+/// worktrees where [`lookup`] needs 3, and against a GitHub that hangs it
+/// cost [`LOOKUP_DEADLINE`] per row.
+pub fn blocking_ask_many(
+    client: std::sync::Arc<GitHubClient>,
+    repo_path: String,
+    worktree_paths: Vec<String>,
+) -> impl Fn(&str) -> Result<Merges, String> {
+    let repo = repo_path.clone();
+    batched(
+        move || super::scan::branches_of(&repo, &worktree_paths),
+        move |branches: &[String]| {
+            let identity = github_identity(&repo_path)
+                .ok_or_else(|| "this repository has no GitHub remote".to_string())?;
+            tauri::async_runtime::block_on(lookup(&client, &identity, branches))
+        },
+    )
+}
+
+/// The batching itself, apart from what does the asking.
+///
+/// Still lazy: `branches` is not read and nothing is looked up until the
+/// offline gate refuses a row, so a run it allows throughout spends nothing.
+///
+/// Reusing one answer for a whole run is sound because a merged pull request
+/// does not become unmerged. What CAN change under a run is the local HEAD,
+/// and that is not cached: `gate` is handed the row as git reports it at its
+/// own turn, and [`qualifying_pr`] judges that.
+///
+/// A branch the batch did not answer is asked about once on its own. After a
+/// failure nothing more is asked: the reason is repeated, because a refusal
+/// or a timeout would only be bought again at every remaining row.
+fn batched(
+    branches: impl Fn() -> Vec<String>,
+    look: impl Fn(&[String]) -> Result<Merges, String>,
+) -> impl Fn(&str) -> Result<Merges, String> {
+    #[derive(Default)]
+    struct Heard {
+        merges: Option<Merges>,
+        failed: Option<String>,
+    }
+    let heard = std::cell::RefCell::new(Heard::default());
+    move |branch: &str| {
+        let mut heard = heard.borrow_mut();
+        let answer = |merges: &Merges| {
+            merges.by_branch.get(branch).map(|prs| Merges {
+                default_branch: merges.default_branch.clone(),
+                by_branch: HashMap::from([(branch.to_string(), prs.clone())]),
+            })
+        };
+        if heard.merges.is_none() && heard.failed.is_none() {
+            let mut wanted = branches();
+            // The row being asked about, even if the listing missed it.
+            if !wanted.iter().any(|b| b == branch) {
+                wanted.push(branch.to_string());
+            }
+            match look(&wanted) {
+                Ok(merges) => heard.merges = Some(merges),
+                Err(why) => heard.failed = Some(why),
+            }
+        }
+        if let Some(found) = heard.merges.as_ref().and_then(answer) {
+            return Ok(found);
+        }
+        if let Some(why) = &heard.failed {
+            return Err(why.clone());
+        }
+        match look(&[branch.to_string()]) {
+            Ok(merges) => Ok(merges),
+            Err(why) => {
+                heard.failed = Some(why.clone());
+                Err(why)
+            }
+        }
+    }
+}
+
 /// The removal gate's second route. `Ok` lets the removal proceed; `Err`
 /// carries the refusal to show.
 ///
@@ -1004,5 +1085,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m.by_branch.len(), branches.len());
+    }
+
+    /// #2127: a bulk run asks once for every selected branch, not once each.
+    #[test]
+    fn a_bulk_run_looks_its_branches_up_together() {
+        let asked = std::cell::RefCell::new(Vec::<usize>::new());
+        let names: Vec<String> = (0..40).map(|i| format!("branch-{i}")).collect();
+        let ask = batched(
+            || names.clone(),
+            |wanted| {
+                asked.borrow_mut().push(wanted.len());
+                Ok(Merges {
+                    default_branch: Some("main".into()),
+                    by_branch: wanted
+                        .iter()
+                        .map(|b| (b.clone(), vec![pr(7, &"c".repeat(40), "main")]))
+                        .collect(),
+                })
+            },
+        );
+        assert!(asked.borrow().is_empty(), "nothing before a row is refused");
+        for name in &names {
+            let m = ask(name).unwrap();
+            assert_eq!(m.by_branch.len(), 1, "only the branch asked about");
+            assert!(m.by_branch.contains_key(name));
+        }
+        assert_eq!(*asked.borrow(), vec![40]);
+    }
+
+    /// An unanswered branch is asked about on its own; a failure is not
+    /// bought again at every row, and does not cost the answers already in.
+    #[test]
+    fn a_bulk_run_keeps_partial_answers_and_stops_after_a_failure() {
+        let calls = std::cell::Cell::new(0);
+        let ask = batched(
+            || vec!["answered".into(), "missing".into(), "later".into()],
+            |wanted| {
+                calls.set(calls.get() + 1);
+                if wanted.len() > 1 {
+                    Ok(merges("main", "answered", vec![]))
+                } else {
+                    Err("GitHub did not answer within 10s".into())
+                }
+            },
+        );
+        assert!(ask("missing").unwrap_err().contains("did not answer"));
+        assert_eq!(calls.get(), 2, "the batch, then the one it left out");
+        assert!(ask("later").is_err());
+        assert_eq!(calls.get(), 2, "a failure is not repeated");
+        assert!(ask("answered").is_ok());
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// The reuse is of GitHub's record only. A commit made after the lookup
+    /// is work GitHub never saw, and the cached answer must not cover it.
+    #[test]
+    fn a_commit_made_after_the_bulk_lookup_is_still_refused() {
+        let (_t, repo, wt, head) = decayed_squash();
+        let paths = [wt.to_string_lossy().into_owned()];
+        let repo = repo.to_string_lossy().into_owned();
+        assert_eq!(
+            crate::worktrees::scan::branches_of(&repo, &paths),
+            vec!["feature".to_string()]
+        );
+        let calls = std::cell::Cell::new(0);
+        let ask = batched(
+            || crate::worktrees::scan::branches_of(&repo, &paths),
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(merges("main", "feature", vec![pr(7, &head, "main")]))
+            },
+        );
+        assert!(ask("feature").is_ok());
+        run(&wt, &["commit", "-q", "--allow-empty", "-m", "unseen work"]);
+        let after = crate::worktrees::remove_worktrees_with_progress(
+            &repo,
+            &paths,
+            Some(&ask),
+            |_, _, _| {},
+        );
+        assert!(after[0].error.is_some(), "{after:?}");
+        assert!(wt.exists());
+
+        run(&wt, &["reset", "-q", "--hard", &head]);
+        let after = crate::worktrees::remove_worktrees_with_progress(
+            &repo,
+            &paths,
+            Some(&ask),
+            |_, _, _| {},
+        );
+        assert!(after[0].error.is_none(), "{after:?}");
+        assert!(!wt.exists());
+        assert_eq!(calls.get(), 1, "one lookup served every row");
     }
 }

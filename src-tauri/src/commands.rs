@@ -4082,7 +4082,13 @@ pub async fn remove_worktrees(
     // rows the offline gate refuses as unmerged or unpushed.
     let client = app.state::<GhClient>().0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ask = client.map(|c| crate::worktrees::github::blocking_ask(c, repo_path.clone()));
+        let ask = client.map(|c| {
+            crate::worktrees::github::blocking_ask_many(
+                c,
+                repo_path.clone(),
+                worktree_paths.clone(),
+            )
+        });
         let ask_ref = ask.as_ref().map(|a| a as crate::worktrees::github::Ask<'_>);
         let outcomes = crate::worktrees::remove_worktrees_with_progress(
             &repo_path,

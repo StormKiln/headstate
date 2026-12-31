@@ -22,7 +22,7 @@ pub enum ClientError {
     UnconfirmedWrite,
     #[error("{0}")]
     Shared(Arc<ClientError>),
-    #[error("GitHub request failed: {0}")]
+    #[error("GitHub request failed: {}", said_by_github(.0))]
     Api(#[from] octocrab::Error),
     /// GitHub answered with something that is not JSON.
     ///
@@ -159,6 +159,39 @@ impl ClientError {
             // still surfaces on the second consecutive failure.
             ClientError::Local(_) => true,
         }
+    }
+}
+
+/// What went wrong, in GitHub's own words when it used any.
+///
+/// octocrab's `Error::GitHub` has no display text and prints as its variant
+/// name, so every refusal but a 401 reached the user as "GitHub request
+/// failed: GitHub" (#2125): the reason a rerun or a new pull request was
+/// refused was read, and then dropped. `GitHubError`'s own `Display` is not
+/// used because it appends documentation links.
+///
+/// A 422 often says only "Validation Failed" at the top and puts the reason
+/// in `errors`, so each entry that carries a message is kept too.
+fn said_by_github(error: &octocrab::Error) -> String {
+    let octocrab::Error::GitHub { source, .. } = error else {
+        return error.to_string();
+    };
+    let mut said = source.message.trim().to_string();
+    for entry in source.errors.iter().flatten() {
+        let detail = entry["message"].as_str().or_else(|| entry.as_str());
+        if let Some(detail) = detail.map(str::trim).filter(|d| !d.is_empty()) {
+            if !said.contains(detail) {
+                if !said.is_empty() {
+                    said.push_str(": ");
+                }
+                said.push_str(detail);
+            }
+        }
+    }
+    if said.is_empty() {
+        format!("HTTP {}", source.status_code.as_u16())
+    } else {
+        said
     }
 }
 
@@ -2614,6 +2647,54 @@ mod tests {
             .build()
             .unwrap();
         GitHubClient::new(oc)
+    }
+
+    /// #2125: a refusal reaches the user in GitHub's words, not as the name
+    /// of octocrab's error variant, and without its documentation links.
+    #[tokio::test]
+    async fn a_refusal_says_what_github_said() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                if request.url.path().ends_with("/rerun-failed-jobs") {
+                    ResponseTemplate::new(403).set_body_json(json!({
+                        "message": "This workflow run cannot be retried",
+                        "documentation_url": "https://docs.github.com/rest"
+                    }))
+                } else {
+                    ResponseTemplate::new(422).set_body_json(json!({
+                        "message": "Validation Failed",
+                        "errors": [{ "message": "No commits between main and feature" }],
+                        "documentation_url": "https://docs.github.com/rest"
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let client = client_for(&server).await;
+        let rerun = client
+            .rerun_failed_jobs("octocat/hello-world", 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rerun.contains("This workflow run cannot be retried"),
+            "{rerun}"
+        );
+        let open = client
+            .create_pull_request("octocat/hello-world", "feature", "main", "t", "b")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            open.contains("Validation Failed: No commits between main and feature"),
+            "{open}"
+        );
+        for said in [rerun, open] {
+            assert!(!said.contains("docs.github.com"), "{said}");
+        }
     }
 
     #[tokio::test]

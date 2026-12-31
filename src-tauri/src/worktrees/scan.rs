@@ -13556,6 +13556,28 @@ fn known_worktree(repo: &Path, worktree_path: &str) -> Result<Worktree, String> 
         .ok_or_else(|| "not a worktree of this repository".to_string())
 }
 
+/// The distinct branches checked out at `worktree_paths`, by one listing.
+///
+/// For choosing what to ask GitHub about in one request, never for deciding
+/// a removal: `remove_inner` re-reads its own row. A path that is not a
+/// worktree here, or a listing that fails, contributes nothing.
+pub(super) fn branches_of(repo_path: &str, worktree_paths: &[String]) -> Vec<String> {
+    let Ok(list) = git(Path::new(repo_path), &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let wanted: std::collections::HashSet<String> = worktree_paths
+        .iter()
+        .map(|p| canonical_key(Path::new(p)))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    parse_porcelain(&list)
+        .into_iter()
+        .filter(|w| !w.branch.is_empty() && wanted.contains(&canonical_key(Path::new(&w.path))))
+        .filter(|w| seen.insert(w.branch.clone()))
+        .map(|w| w.branch)
+        .collect()
+}
+
 /// The inputs `worktree_safety` takes, probed RIGHT NOW: the default
 /// branch, whether there is an upstream, and the ahead-count.
 ///
