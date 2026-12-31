@@ -4,11 +4,18 @@ import type { DockerBuild, DockerImage, DockerState } from "@/types/pr";
 import { stubViewport } from "@/test-utils";
 
 const state = vi.hoisted(() => ({
-  docker: { kind: "running" } as DockerState,
+  docker: { kind: "running" } as DockerState | undefined,
+  /// The engine-state query itself (#2134): undefined `docker` is pending
+  /// unless this carries a rejection.
+  dockerError: null as string | null,
+  imagesLoading: false,
   images: [] as DockerImage[],
   imagesFailed: false,
+  /// A good read came before the failed one, so its rows are still held.
+  imagesKept: false,
   diskFailed: false,
-  volumes: [] as { name: string; size_bytes: number }[],
+  volumes: [] as { name: string; size_bytes: number }[] | undefined,
+  volumesFailed: false,
   builds: [] as DockerBuild[],
   /// #963: whether the build-history call REJECTED, as opposed to
   /// answering with nothing. The two share the same `[]` and mean
@@ -16,6 +23,8 @@ const state = vi.hoisted(() => ({
   buildsFailed: false,
 }));
 
+const refetchStateFn = vi.hoisted(() => vi.fn());
+const refetchVolumesFn = vi.hoisted(() => vi.fn());
 type Outcome = { id: string; error: string | null };
 const removeImagesFn = vi.hoisted(() =>
   vi.fn<(ids: string[]) => Promise<Outcome[]>>((ids) =>
@@ -26,14 +35,22 @@ const pruneFn = vi.hoisted(() => vi.fn(() => Promise.resolve(4_654_000_000)));
 const removeVolumeFn = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 
 vi.mock("../api/hooks", () => ({
-  useDockerState: () => ({ data: state.docker }),
+  useDockerState: () => ({
+    data: state.docker,
+    isError: state.dockerError !== null,
+    error: state.dockerError,
+    errorUpdateCount: state.dockerError === null ? 0 : 1,
+    refetch: refetchStateFn,
+  }),
   // The image row joins to builds on the commit (#326). Empty is the
   // ordinary case -- a project tagging by version rather than by commit
   // matches nothing here.
   useDockerBuilds: () => ({ data: state.builds ?? [], isError: state.buildsFailed }),
-  useDockerImages: () => ({
-    data: state.images,
-    isLoading: false,
+  useDockerImages: (enabled: boolean) => ({
+    // What the real hook hands back: disabled until the engine is known to
+    // run, and no data while loading or after a rejection.
+    data: enabled && !state.imagesLoading && (!state.imagesFailed || state.imagesKept) ? state.images : undefined,
+    isLoading: enabled && state.imagesLoading,
     isError: state.imagesFailed,
     error: "permission denied while trying to connect to the Docker daemon socket",
     refetch: vi.fn(),
@@ -48,7 +65,12 @@ vi.mock("../api/hooks", () => ({
       volumes_reclaimable_bytes: 4_735_000_000,
     },
   }),
-  useDockerVolumes: () => ({ data: state.volumes }),
+  useDockerVolumes: () => ({
+    data: state.volumes,
+    isError: state.volumesFailed,
+    error: "volume listing timed out",
+    refetch: refetchVolumesFn,
+  }),
   useRemoveImages: () => removeImagesFn,
   useRemoveVolume: () => removeVolumeFn,
   usePruneCache: () => pruneFn,
@@ -92,9 +114,15 @@ const img = (over: Partial<DockerImage> = {}): DockerImage => ({
 beforeEach(() => {
   state.docker = { kind: "running" };
   state.images = [];
+  state.dockerError = null;
+  state.imagesLoading = false;
   state.imagesFailed = false;
+  state.imagesKept = false;
+  refetchStateFn.mockClear();
   state.diskFailed = false;
   state.volumes = [];
+  state.volumesFailed = false;
+  refetchVolumesFn.mockClear();
   state.builds = [];
   // #963. Leaked, this replaces every cache-health assertion on the page
   // with the "could not read" note.
@@ -106,6 +134,93 @@ beforeEach(() => {
   containersFn.mockClear();
   toastSuccess.mockClear();
   toastError.mockClear();
+});
+
+/// #2134: `data` alone was read from the engine query, so while it was
+/// pending or failed the image query never ran and the page said "Images 0 /
+/// No images." The mock above always had a state, which is why nothing saw it.
+describe("DockerPage before the engine has answered", () => {
+  const noZero = () => {
+    expect(screen.queryByText("No images.")).toBeNull();
+    expect(screen.queryByText("0")).toBeNull();
+  };
+
+  it("says it is checking while the engine state is pending", () => {
+    state.docker = undefined;
+    render(<DockerPage />);
+    expect(screen.getByRole("status").textContent).toContain("Checking Docker");
+    noZero();
+  });
+
+  it("reports a failed check with its reason and a working retry", () => {
+    state.docker = undefined;
+    state.dockerError = "the desktop did not answer";
+    render(<DockerPage />);
+    expect(screen.getByRole("alert").textContent).toContain("the desktop did not answer");
+    noZero();
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(refetchStateFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the last answer when a later check fails", () => {
+    state.dockerError = "timed out";
+    state.images = [img()];
+    render(<DockerPage />);
+    expect(screen.queryByText("Could not check Docker")).toBeNull();
+    expect(screen.getByRole("button", { name: /registry\/app:13901886/ })).toBeTruthy();
+  });
+
+  it("shows no count while images are loading or could not be read", () => {
+    state.imagesLoading = true;
+    const { unmount } = render(<DockerPage />);
+    expect(screen.getByText("Reading images…")).toBeTruthy();
+    noZero();
+    unmount();
+    state.imagesLoading = false;
+    state.imagesFailed = true;
+    render(<DockerPage />);
+    expect(screen.getByText("Could not read Docker images")).toBeTruthy();
+    noZero();
+  });
+
+  /// #2149: the bulk removal was offered beside "Could not read Docker
+  /// images", from rows the page was no longer showing.
+  it("keeps an earlier read's rows after a failed refresh, and removes nothing from them", () => {
+    state.images = [img()];
+    const { rerender } = render(<DockerPage />);
+    // Open when the refresh fails: the confirmation closes with it.
+    fireEvent.click(screen.getByRole("button", { name: /remove 1 stale image/i }));
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    state.imagesFailed = true;
+    state.imagesKept = true;
+    rerender(<DockerPage />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("Could not read Docker images");
+    expect(screen.getByText(/from an earlier read/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /registry\/app:13901886/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /stale image/i })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Remove" }).disabled).toBe(true);
+    // Reading again brings the offer back, not the confirmation.
+    state.imagesFailed = false;
+    rerender(<DockerPage />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: /remove 1 stale image/i })).toBeTruthy();
+  });
+
+  it("does not read an earlier empty answer as the current one", () => {
+    state.imagesFailed = true;
+    state.imagesKept = true;
+    render(<DockerPage />);
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.getByText("An earlier read found no images.")).toBeTruthy();
+    noZero();
+  });
+
+  it("still counts a measured empty list as 0", () => {
+    render(<DockerPage />);
+    expect(screen.getByText("0")).toBeTruthy();
+    expect(screen.getByText("No images.")).toBeTruthy();
+  });
 });
 
 describe("DockerPage on a phone", () => {
@@ -626,6 +741,40 @@ describe("DockerPage", () => {
 
     fireEvent.click(screen.getByText("registry/app:13901886"));
     expect(screen.getByText(/build history could not be read/i)).toBeTruthy();
+  });
+});
+
+/// #2157: only `data` was read, so a failure looked like having no volumes.
+describe("a failed volumes read", () => {
+  it("is said with a retry when nothing was read before", () => {
+    state.volumes = undefined;
+    state.volumesFailed = true;
+    render(<DockerPage />);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("Could not read Docker volumes");
+    expect(alert.textContent).toContain("volume listing timed out");
+    expect(screen.queryByText(/earlier read/)).toBeNull();
+    fireEvent.click(within(alert).getByRole("button", { name: /try again/i }));
+    expect(refetchVolumesFn).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the earlier rows, says so, and removes nothing from them", () => {
+    state.volumes = [{ name: "orphan-vol", size_bytes: 1_000_000 }];
+    const { rerender } = render(<DockerPage />);
+    // Open when the refresh fails: the confirmation closes for good.
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(screen.getByText("Delete this volume?")).toBeTruthy();
+    state.volumesFailed = true;
+    rerender(<DockerPage />);
+    expect(screen.queryByText("Delete this volume?")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("Could not read Docker volumes");
+    expect(screen.getByText("orphan-vol")).toBeTruthy();
+    expect(screen.getByText(/volumes below are from an earlier read/)).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Remove" }).disabled).toBe(true);
+    state.volumesFailed = false;
+    rerender(<DockerPage />);
+    expect(screen.queryByText("Delete this volume?")).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Remove" }).disabled).toBe(false);
   });
 });
 

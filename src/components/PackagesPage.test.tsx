@@ -6,6 +6,10 @@ const state = vi.hoisted(() => ({
   repo: "/code/app" as string | undefined,
   reports: [] as ProjectReport[],
   loading: false,
+  error: null as unknown,
+  /// A good check came before the failed one.
+  kept: false,
+  refetch: vi.fn(),
 }));
 const markdownFn = vi.hoisted(() => vi.fn(() => Promise.resolve("# md")));
 // Typed via the mock's signature rather than an unused parameter, so
@@ -18,11 +22,11 @@ const copyFn = vi.hoisted(() =>
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("../api/hooks", () => ({
   usePackages: () => ({
-    data: state.reports,
+    data: state.error === null || state.kept ? state.reports : undefined,
     isLoading: state.loading,
-    isError: false,
-    error: null,
-    refetch: vi.fn(),
+    isError: state.error !== null,
+    error: state.error,
+    refetch: state.refetch,
   }),
 }));
 vi.mock("../api/tauri", () => ({ packagesMarkdown: markdownFn }));
@@ -52,6 +56,9 @@ beforeEach(() => {
   state.repo = "/code/app";
   state.reports = [];
   state.loading = false;
+  state.error = null;
+  state.kept = false;
+  state.refetch.mockClear();
   markdownFn.mockClear();
   copyFn.mockClear();
   copyFn.mockResolvedValue(null);
@@ -62,6 +69,29 @@ describe("PackagesPage", () => {
     state.repo = undefined;
     render(<PackagesPage />);
     expect(screen.getByText(/Choose a repository/)).toBeTruthy();
+  });
+
+  /// #2138: its own error style printed `String(error)`, "Error: ...".
+  it("reports a failed check as an alert, in words, with a working retry", () => {
+    state.error = new Error("the registry did not answer");
+    render(<PackagesPage />);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("the registry did not answer");
+    expect(alert.textContent).not.toContain("Error:");
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(state.refetch).toHaveBeenCalledTimes(1);
+  });
+
+  /// #2149: a refresh that failed threw away the check before it.
+  it("keeps an earlier check's updates under a failed refresh, and says so", () => {
+    state.reports = [report({ outdated: [pkg("kept", "patch")] })];
+    state.kept = true;
+    state.error = "the registry did not answer";
+    render(<PackagesPage />);
+    expect(screen.getByRole("alert").textContent).toContain("the registry did not answer");
+    expect(screen.getByRole("button", { name: /try again/i })).toBeTruthy();
+    expect(screen.getByText("kept")).toBeTruthy();
+    expect(screen.getByText(/from an earlier check/)).toBeTruthy();
   });
 
   /// The filters are the feature. "Patch only" must mean patch.

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Branch, Deletable } from "@/types/pr";
 
@@ -524,24 +524,79 @@ describe("BranchesPage", () => {
     expect(screen.getByText(/reading branches/i)).toBeTruthy();
   });
 
-  /// A failed scan shows the failure, never a half-list reading as
-  /// data. Belt and braces from both ends: every fallible step in
-  /// `scan` — `default_branch` and both `for-each-ref` calls — runs
-  /// BEFORE the listing frame, so rows cannot have been streamed when
-  /// an error arrives; and the page's error branch returns ahead of the
-  /// list regardless. This pins the second half, because the first is
-  /// a property of statement order in another language.
-  it("shows the failure rather than the rows it managed to stream", async () => {
+  /// #2138: a failure used to replace the rows the scan had already
+  /// listed. They stay, under the error, with nothing selectable: a
+  /// deletion has to rest on a scan that finished. The desktop lists only
+  /// after its fallible steps, so this is mostly a phone losing its
+  /// connection mid-scan.
+  it("keeps streamed rows under a failure, unselectable, with a working retry", async () => {
     scanState.current = {
-      branches: [branch({ name: "half", deletable: { kind: "pending" } })],
-      total: 9,
-      classified: 0,
+      branches: [
+        branch({ name: "half", deletable: { kind: "pending" } }),
+        branch({ name: "judged" }),
+      ],
+      total: 2,
+      classified: 1,
     };
+    listFn.mockRejectedValueOnce(new Error("the connection was lost"));
+    show();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("the connection was lost");
+    expect(alert.textContent).not.toContain("Error:");
+    for (const name of ["half", "judged"]) {
+      expect((screen.getByLabelText(name) as HTMLInputElement).disabled).toBe(true);
+    }
+    expect(screen.getByText("Not checked")).toBeTruthy();
+    expect(screen.getByText(/at least 1 merged/)).toBeTruthy();
+    expect(screen.queryByText(/still scanning/i)).toBeNull();
+    expect((screen.getByRole("button", { name: /select all/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    listFn.mockResolvedValue([branch({ name: "judged" })]);
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect((screen.getByLabelText("judged") as HTMLInputElement).disabled).toBe(false);
+  });
+
+  /// Selected mid-scan, before the scan failed: the delete path closes.
+  it("withdraws a selection made before the scan failed", async () => {
+    let fail!: (e: unknown) => void;
+    listFn.mockReturnValueOnce(new Promise((_, no) => { fail = no; }));
+    scanState.current = { branches: [branch({ name: "judged" })], total: 2, classified: 1 };
+    show();
+    fireEvent.click(screen.getByLabelText("judged"));
+    expect(screen.getByRole("button", { name: /^delete 1/i })).toBeTruthy();
+    await act(async () => { fail("lost"); });
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("button", { name: /^delete 1/i })).toBeNull();
+    expect((screen.getByLabelText("judged") as HTMLInputElement).checked).toBe(false);
+    listFn.mockResolvedValue([branch({ name: "judged" })]);
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect((screen.getByLabelText("judged") as HTMLInputElement).checked).toBe(false);
+  });
+
+  /// #2146: held by name, the tick carried to the next repository's branch.
+  it("clears the selection when the repository changes, and does not restore it", async () => {
+    listFn.mockResolvedValue([branch({ name: "feature" })]);
+    const box = () => screen.findByLabelText<HTMLInputElement>("feature");
+    show();
+    fireEvent.click(await box());
+    expect((await box()).checked).toBe(true);
+    act(() => useFilters.getState().setFilter("repo", "/code/other"));
+    await waitFor(() => expect(listFn).toHaveBeenCalledWith("/code/other"));
+    expect((await box()).checked).toBe(false);
+    expect(screen.queryByRole("button", { name: /^delete/i })).toBeNull();
+    act(() => useFilters.getState().setFilter("repo", "/code/app"));
+    expect((await box()).checked).toBe(false);
+  });
+
+  it("shows only the failure and its retry when nothing was listed", async () => {
+    scanState.current = { branches: [], total: null, classified: 0 };
     listFn.mockRejectedValue("this repository has no origin/HEAD to compare against");
     show();
-    expect(await screen.findByText(/no origin\/HEAD/i)).toBeTruthy();
-    expect(screen.queryByText("half")).toBeNull();
-    expect(screen.queryByRole("status")).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toContain("no origin/HEAD");
+    expect(screen.getByRole("button", { name: /try again/i })).toBeTruthy();
+    expect(screen.queryByText(/0 branches/)).toBeNull();
   });
 
   // ---- deletion progress, two phases (#724) --------------------------

@@ -1,6 +1,6 @@
 import { observationLabel } from "@/lib/rowObservation";
 import { useGitLabViewer } from "../api/authAvailability";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { PullRequest } from "../types/pr";
 import type { MergeRequest } from "../types/gitlab";
@@ -25,6 +25,8 @@ import { combinedRows, sourceRepoKey, type Row } from "../lib/sourceRows";
 import { FilterBar } from "./FilterBar";
 import { BulkBar } from "./BulkBar";
 import { useRowCursor } from "../lib/useRowCursor";
+import { useNow } from "../lib/readyAge";
+import { useStableHandlers } from "../lib/useStableHandlers";
 import { GitLabDetail } from "./GitLabDetail";
 import { GitLabBulkActions } from "./GitLabBulkActions";
 import { getGitLabDetail } from "../api/tauri";
@@ -43,7 +45,9 @@ function coverageMessage(provider: string, coverage: SourceCoverage | null, coun
   return null;
 }
 
-export function SourceRepoSidebar({ github, gitlab, selection, viewCounts }: { github: PullRequest[]; gitlab: MergeRequest[]; selection: SourceSelection; viewCounts?: Partial<Record<View, number>> }) {
+/// `known` is whether every selected source has answered (#2134): with no
+/// rows and a source still loading or failed, "0 shown" would read as none.
+export function SourceRepoSidebar({ github, gitlab, selection, known = true, viewCounts }: { github: PullRequest[]; gitlab: MergeRequest[]; selection: SourceSelection; known?: boolean; viewCounts?: Partial<Record<View, number>> }) {
   const repoKey = useSourceSelection((s) => s.repoKey);
   const storeRepoKey = useSourceSelection((s) => s.setRepoKey);
   const setRepoKey = (key: string | null) => {
@@ -66,7 +70,7 @@ export function SourceRepoSidebar({ github, gitlab, selection, viewCounts }: { g
       <ViewSwitcher counts={viewCounts} />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <button type="button" onClick={() => setRepoKey(null)} aria-current={current(repoKey === null)} className="flex w-full justify-between rounded px-3 py-2 text-sm hover:bg-[#161b22]">
-          <span>All repositories</span><span>{rows.length} shown</span>
+          <span>All repositories</span><span>{rows.length === 0 && !known ? "—" : `${rows.length} shown`}</span>
         </button>
         {[...repos].sort((a, b) => b[1].count - a[1].count).map(([key, repo]) => (
           <button type="button" key={key} onClick={() => setRepoKey(key)} aria-current={current(repoKey === key)} className="flex w-full justify-between gap-2 rounded px-3 py-2 text-left text-sm hover:bg-[#161b22]">
@@ -78,10 +82,12 @@ export function SourceRepoSidebar({ github, gitlab, selection, viewCounts }: { g
   );
 }
 
-function GitLabRow({ mr, parent, onOpen, opened, cursored }: { mr: MergeRequest; parent?: number; onOpen: () => void; opened: boolean; cursored: boolean }) {
+/// Memoised for the reason `PrRow` is (#2142). It shows no age, so it takes
+/// no clock.
+const GitLabRow = memo(function GitLabRow({ mr, parent, onOpen, opened, cursored }: { mr: MergeRequest; parent?: number; onOpen: (mr: MergeRequest) => void; opened: boolean; cursored: boolean }) {
   const density = useFilters(s => s.density);
   return (
-    <div role="button" tabIndex={0} aria-current={current(opened)} onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }} className={`cursor-pointer border-b border-[#30363d] px-4 ${density === "dense" ? "py-1.5" : "py-3"} hover:bg-[#161b22] ${cursored ? "ring-2 ring-inset ring-[#1f6feb]" : ""}`}>
+    <div role="button" tabIndex={0} aria-current={current(opened)} onClick={() => onOpen(mr)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(mr); } }} className={`cursor-pointer border-b border-[#30363d] px-4 ${density === "dense" ? "py-1.5" : "py-3"} hover:bg-[#161b22] ${cursored ? "ring-2 ring-inset ring-[#1f6feb]" : ""}`}>
       <div className="text-xs text-[#8b949e]">GitLab · {mr.source.host} · {mr.repo}</div>
       <div className="mt-1 font-semibold">{mr.title} {observationLabel(mr) && <span className="text-xs text-amber-400">{observationLabel(mr)}</span>} <span className="text-xs font-normal text-[#8b949e]">!{mr.number}</span> <NoTicketMarker row={mr} target={{ kind: "gitlab", identity: { source: mr.source, repo: mr.repo, number: mr.number }, viewer: mr.viewer ?? null, head: mr.head_oid }} /></div>
       <div className="mt-1 text-xs text-[#8b949e]">
@@ -99,7 +105,7 @@ function GitLabRow({ mr, parent, onOpen, opened, cursored }: { mr: MergeRequest;
       <ExternalLink href={mr.url} className="mt-1 inline-block text-xs text-[#4493f8] hover:underline">Open on GitLab</ExternalLink>
     </div>
   );
-}
+});
 
 export function GitLabSummary({ identity, mr, onBack }: { identity: PrIdentity; mr?: MergeRequest; onBack: () => void }) {
   // Closing removes the MR from the open queue. Share the detail query with
@@ -183,6 +189,13 @@ export function SourceQueue({
     const a = visibleKeys.indexOf(from), b = visibleKeys.indexOf(to);
     if (a >= 0 && b >= 0) setChecked([...new Set([...checked, ...visibleKeys.slice(Math.min(a, b), Math.max(a, b) + 1)])]);
   };
+  // The rows are memoised, so what they are passed has to keep its
+  // identity, and their ages advance only when `now` does (#2142).
+  const handlers = useStableHandlers({
+    open: (row: PullRequest | MergeRequest) => onOpen(prIdentity(row)),
+    range: selectRange,
+  });
+  const now = useNow(60_000);
   useRowCursor({
     toggle: (index) => {
       const row = rows[index];
@@ -227,10 +240,10 @@ export function SourceQueue({
           ? sources.some((s) => s.error) ? "Some sources could not be checked. No requests are available to show." : "Waiting for a source to answer…"
           : query || repoKey ? "No requests match this search or repository." : "No open requests were returned by the selected sources."}
       </p> : rows.map((row, index) => row.kind === "github"
-        ? <PrRow key={prKey(row.value)} pr={row.value} onOpen={() => onOpen(prIdentity(row.value))} opened={selectedPr !== null && prKey(selectedPr) === prKey(row.value)} cursored={cursor === index} canWrite={canWriteGitHub} selectable={canWriteGitHub} onRange={selectRange} stackedOn={stacked.get(row.value.id)} showSource />
+        ? <PrRow key={prKey(row.value)} pr={row.value} now={now} onOpen={handlers.open} opened={selectedPr !== null && prKey(selectedPr) === prKey(row.value)} cursored={cursor === index} canWrite={canWriteGitHub} selectable={canWriteGitHub} onRange={handlers.range} stackedOn={stacked.get(row.value.id)} showSource />
         : <div key={prKey(row.value)} className="flex items-start">
           <input type="checkbox" className="ml-3 mt-4" aria-label={`Select GitLab ${row.value.source.host} ${row.value.repo} !${row.value.number}`} checked={gitlabSelected.has(prKey(row.value))} disabled={bulkBusy || (!gitlabSelected.has(prKey(row.value)) && gitlabSelected.size >= 10)} onChange={(event) => setGitlabSelected((previous) => { const next = new Set(previous); if (event.target.checked) next.add(prKey(row.value)); else next.delete(prKey(row.value)); return next; })} />
-          <div className="min-w-0 flex-1"><GitLabRow mr={row.value} parent={gitlabStacked.get(prKey(row.value))} onOpen={() => onOpen(prIdentity(row.value))} opened={selectedPr !== null && prKey(selectedPr) === prKey(row.value)} cursored={cursor === index} /></div>
+          <div className="min-w-0 flex-1"><GitLabRow mr={row.value} parent={gitlabStacked.get(prKey(row.value))} onOpen={handlers.open} opened={selectedPr !== null && prKey(selectedPr) === prKey(row.value)} cursored={cursor === index} /></div>
         </div>)}
     </div>
   </div>;

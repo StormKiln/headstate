@@ -70,7 +70,7 @@ const CHIPS: {
 
 export function TriageChips({ prs, now = new Date() }: { prs: PullRequest[]; now?: Date }) {
   const filters = useActiveFilters();
-  const { applyPreset } = useFilters();
+  const applyPreset = useFilters((s) => s.applyPreset);
   const active = CHIPS.filter((c) => c.count(prs, now) > 0);
   if (active.length === 0) return null;
 

@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { toast } from "sonner";
 import type { ReviewThread } from "@/types/pr";
 
@@ -17,6 +18,10 @@ vi.mock("../api/hooks", () => ({
 
 import { ReviewThreads } from "./ReviewThreads";
 import { settle } from "@/test/settle";
+import { usePrDrafts } from "@/store/prDrafts";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 const thread = (over: Partial<ReviewThread> = {}): ReviewThread => ({
   id: "RT_1",
@@ -43,9 +48,11 @@ const thread = (over: Partial<ReviewThread> = {}): ReviewThread => ({
 /// is not about truncation means -- a default of 0 would instead make the
 /// complete case the untested one.
 const view = (threads: ReviewThread[], total = threads.length) =>
-  render(<ReviewThreads threads={threads} total={total} repo="o/r" number={7} />);
+  render(<ReviewThreads account={0} threads={threads} total={total} repo="o/r" number={7} />);
 
 beforeEach(() => {
+  // Drafts outlive the page by design (#2148), so they outlive a test.
+  usePrDrafts.setState(usePrDrafts.getInitialState());
   resolve.mockClear();
   unresolve.mockClear();
   reply.mockClear();
@@ -256,7 +263,7 @@ describe("background conversation continuity", () => {
     fireEvent.change(box, { target: { value: "unsent background draft" } });
     box.focus(); box.setSelectionRange(3, 9, "backward");
     for (const changed of [{ ...edited, [field]: true }, edited]) {
-      rerender(<ReviewThreads threads={[changed, other]} total={2} repo="o/r" number={7} />);
+      rerender(<ReviewThreads account={0} threads={[changed, other]} total={2} repo="o/r" number={7} />);
       const order = screen.getAllByRole("button").filter(button => button.hasAttribute("aria-expanded"));
       expect(order[0].textContent).toContain(changed[field] ? "other.ts" : "edited.ts");
       if (changed[field]) expect(screen.getByText(field === "is_resolved" ? "resolved" : "outdated")).toBeTruthy();
@@ -269,7 +276,7 @@ describe("background conversation continuity", () => {
   it("isolates drafts on a real PR change", () => {
     const { rerender } = view([thread()]);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "private draft" } });
-    rerender(<ReviewThreads threads={[thread()]} total={1} repo="o/r" number={8} />);
+    rerender(<ReviewThreads account={0} threads={[thread()]} total={1} repo="o/r" number={8} />);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
   });
   it.each(["newer", "unchanged", "failure"])("handles pending reply completion with %s text", async mode => {
@@ -298,19 +305,53 @@ it("preserves intentional closed disclosure and never takes focus from another c
   const toggle = screen.getByRole("button", { name: /first.ts/ });
   fireEvent.click(toggle);
   const other = screen.getByRole("textbox", { name: /second.ts/ }); other.focus();
-  rerender(<ReviewThreads threads={[{ ...first, is_resolved: true }, second]} total={2} repo="o/r" number={7} />);
+  rerender(<ReviewThreads account={0} threads={[{ ...first, is_resolved: true }, second]} total={2} repo="o/r" number={7} />);
   expect(screen.getByRole("button", { name: /first.ts/ })).toBe(toggle);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(other);
 });
 
 
+/// #2148: an unsent reply was lost on leaving the page.
+describe("an unsent reply", () => {
+  const box = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+  const type = (value: string) => fireEvent.change(box(), { target: { value } });
+
+  it("survives leaving, and stays off other conversations", () => {
+    const first = view([thread()]);
+    type("half a thought");
+    first.unmount();
+    const other = view([thread({ id: "RT_2" })]);
+    expect(box().value).toBe("");
+    other.unmount();
+    view([thread()]);
+    expect(box().value).toBe("half a thought");
+  });
+
+  it.each([[false, ""], [true, "good catch"]])("sent before leaving (refused: %s), is guarded in flight and reads %j after", async (refused, after) => {
+    let settleSend!: () => void;
+    reply.mockImplementationOnce(() => new Promise<void>((ok, no) => { settleSend = refused ? () => no("refused") : ok; }));
+    const first = view([thread()]);
+    type("good catch");
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    first.unmount();
+    view([thread()]);
+    expect(box().value).toBe("good catch");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Working…" }).disabled).toBe(true);
+    await act(async () => { settleSend(); });
+    expect(box().value).toBe(after);
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("retired conversation actions", () => {
-  it.each(["resolve", "reply", "reopen"])("does not publish a late %s result into the next detail", async action => {
+  // A late success stays silent. A late failure is said, naming the pull
+  // request it was for (#2147), and still changes nothing on the next page.
+  it.each(["resolve", "reply", "reopen"])("reports a late %s only when it failed, and leaves the next detail alone", async action => {
     for (const fail of [false, true]) {
       vi.clearAllMocks();
       let finish!: () => void;
-      let reject!: (error: Error) => void;
+      let reject!: (error: unknown) => void;
       const pending = new Promise<void>((done, failed) => { finish = done; reject = failed; });
       const command = action === "resolve" ? resolve : action === "reply" ? reply : unresolve;
       command.mockImplementationOnce(() => pending);
@@ -320,9 +361,16 @@ describe("retired conversation actions", () => {
       fireEvent.click(screen.getByRole("button", { name: action === "resolve" ? "Resolve conversation" : action === "reply" ? "Reply" : "Reopen" }));
       first.unmount();
       const next = view([thread({ id: "next-thread" })]);
-      await act(async () => { if (fail) reject(new Error("old failure")); else finish(); });
+      await act(async () => { if (fail) reject("old failure"); else finish(); });
       expect(toast.success).not.toHaveBeenCalled();
-      expect(toast.error).not.toHaveBeenCalled();
+      if (fail) {
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          expect.stringMatching(/^Could not .*o\/r#7$/),
+          { description: "old failure" },
+        );
+      } else {
+        expect(toast.error).not.toHaveBeenCalled();
+      }
       expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
       next.unmount();
     }

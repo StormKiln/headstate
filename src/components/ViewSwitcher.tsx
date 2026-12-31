@@ -8,7 +8,8 @@ import { useIsMobile } from "../lib/useIsMobile";
 import { ALWAYS_OFFERED, GROUPS, VIEWS, capabilityOff } from "./viewMenu";
 
 export function ViewSwitcher({ counts }: { counts?: Partial<Record<View, number>> }) {
-  const { view: storedView, setView } = useFilters();
+  const storedView = useFilters((s) => s.view);
+  const setView = useFilters((s) => s.setView);
   const view =
     IS_MOBILE_BUILD && MOBILE_HIDDEN_VIEWS.has(storedView) ? "my-prs" : storedView;
   const [open, setOpen] = useState(false);

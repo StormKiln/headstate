@@ -6,14 +6,21 @@ import { repoCounts } from "@/lib/repos";
 
 export function RepoSidebar({
   prs,
+  known = true,
   viewCounts,
 }: {
   prs: PullRequest[];
+  /// Whether `prs` was measured (#2134). Empty and unmeasured, the total is
+  /// a dash rather than a 0, `WorktreeSidebar`'s rule (#846).
+  known?: boolean;
   /// Badge counts for the switcher, e.g. how many PRs await review.
   viewCounts?: Partial<Record<View, number>>;
 }) {
   const filters = useActiveFilters();
-  const { setFilter, view } = useFilters();
+  // Field by field, as the rest of the list's toolbars read it (#2142): the
+  // whole store re-rendered this column for every cursor move and tick.
+  const setFilter = useFilters((s) => s.setFilter);
+  const view = useFilters((s) => s.view);
   const counts = repoCounts(prs);
 
   const rowClass = (active: boolean) =>
@@ -42,7 +49,7 @@ export function RepoSidebar({
           className={rowClass(repoActive && !filters.repo)}
         >
           <span>All repositories</span>
-          <span>{prs.length}</span>
+          <span>{prs.length === 0 && !known ? "—" : prs.length}</span>
         </button>
         {counts.map(({ repo, count }) => (
           <button

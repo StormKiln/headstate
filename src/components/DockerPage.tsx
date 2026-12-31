@@ -180,10 +180,14 @@ function ImageRow({
   img,
   onRemove,
   removing,
+  outdated,
   builds,
   buildsFailed,
 }: {
   img: DockerImage;
+  /// The row is from an earlier read and the latest one failed (#2149), so
+  /// whether a container has started using it since is not known.
+  outdated: boolean;
   onRemove: (img: DockerImage) => void;
   removing: boolean;
   /// Every known build, for the commit join. Empty is ordinary -- a
@@ -253,17 +257,19 @@ function ImageRow({
   const removeButton = (
       <button
         type="button"
-        disabled={img.in_use !== false || removing}
+        disabled={outdated || img.in_use !== false || removing}
         onClick={() => onRemove(img)}
         title={
-          img.in_use === true
+          outdated
+            ? "Images must be read again before one can be removed"
+            : img.in_use === true
             ? "A running container is using this image"
             : img.in_use === null
               ? "Could not check whether a container is using this image"
               : "Remove this image"
         }
         className={`shrink-0 rounded border px-2 py-0.5 text-xs ${
-          img.in_use !== false || removing
+          outdated || img.in_use !== false || removing
             ? "border-[#30363d] text-[#8b949e] disabled:opacity-50"
             : "border-[#f85149]/40 text-[#ff7b72] hover:bg-[#f85149]/10"
         }`}
@@ -385,10 +391,21 @@ function ImageRow({
 }
 
 export function DockerPage() {
-  const { data: state } = useDockerState();
+  const {
+    data: state,
+    isError: stateFailed,
+    error: stateError,
+    errorUpdateCount: stateFailures,
+    refetch: refetchState,
+  } = useDockerState();
   const up = state?.kind === "running";
   const { data: images, isLoading, isError, error, refetch } = useDockerImages(up);
-  const { data: volumes } = useDockerVolumes(up);
+  const {
+    data: volumes,
+    isError: volumesFailed,
+    error: volumesError,
+    refetch: refetchVolumes,
+  } = useDockerVolumes(up);
   const removeImages = useRemoveImages();
   // For the build join on an expanded row (#326). Fetched with the
   // page rather than per row: one listing serves every image, and the
@@ -453,9 +470,40 @@ export function DockerPage() {
   /// than a missing safety gate -- and the remedy for both is the same.
   const [pruning, setPruning] = useState(false);
 
+  // An image confirmation open when a refresh fails closes for good (#2149):
+  // merely hidden, it would come back by itself once a later read worked.
+  if (isError && (pending !== null || bulkOpen)) {
+    setPending(null);
+    setBulkOpen(false);
+  }
+  // The same for a volume (#2157), whose read fails separately.
+  if (volumesFailed && pendingVolume !== null) setPendingVolume(null);
+
+  // Before anything below, because every query below waits on `up`
+  // (#2134). Unasked, they left the page reading "Images 0 / No images."
+  // for an engine nobody had heard from yet, or could not reach at all.
+  //
+  // `state`, not `isError` alone: a poll that fails after one that
+  // answered keeps the last answer. And the failure stays up while the
+  // next poll runs (`errorUpdateCount`), so a dead engine does not blink
+  // between the two panels every fifteen seconds.
+  if (state === undefined) {
+    return stateFailed || stateFailures > 0 ? (
+      <QueryError
+        title="Could not check Docker"
+        message={errorMessage(stateError)}
+        onRetry={() => void refetchState()}
+      />
+    ) : (
+      <div role="status" className="rounded-md border border-[#30363d] px-4 py-12 text-center text-sm text-[#8b949e]">
+        Checking Docker…
+      </div>
+    );
+  }
+
   // Docker being off is NORMAL, not an error. An empty image list would
   // say "your machine is clean" when the truth is we could not ask.
-  if (state && !up) {
+  if (!up) {
     const notInstalled = state.kind === "not_installed";
     // Unknown carries the REAL message -- a 20s timeout, a broken
     // context -- and used to fall into the "not running" branch,
@@ -556,8 +604,14 @@ export function DockerPage() {
               and the difference was already reported as unreadable. */}
           <HelpButton topic="image-states" />
         </span>
-        <span className="text-[#8b949e]">{shown.length}</span>
-        {stale.length > 0 ? (
+        {/* Only once the list has been read (#2134): a 0 beside "Reading
+            images…" or "Could not read Docker images" is a count of
+            nothing anyone looked at. */}
+        {images !== undefined && !isError ? (
+          <span className="text-[#8b949e]">{shown.length}</span>
+        ) : null}
+        {/* Not from rows a failed refresh left behind (#2149). */}
+        {stale.length > 0 && !isError ? (
           <button
             type="button"
             disabled={busy}
@@ -602,10 +656,28 @@ export function DockerPage() {
           the pruning itself moved into the dialog's confirm button. */}
       <DiskSummary builds={builds} buildsFailed={buildsFailed} onPrune={() => setPruning(true)} />
 
+      {/* A refresh that failed after a good read keeps that read's rows, and
+          says whose they are (#2149). Removal waits for the next one. */}
+      {isError && images !== undefined ? (
+        <>
+          <QueryError
+            title="Could not read Docker images"
+            message={errorMessage(error)}
+            onRetry={() => void refetch()}
+          />
+          <p className="text-xs text-[#8b949e]">
+            {shown.length === 0
+              ? "An earlier read found no images."
+              : "The images below are from an earlier read. Removing is unavailable until they can be read again."}
+          </p>
+        </>
+      ) : null}
+
+      {isError && shown.length === 0 && images !== undefined ? null : (
       <div className="rounded-md border border-[#30363d]">
         {isLoading ? (
           <div className="px-4 py-12 text-center text-sm text-[#8b949e]">Reading images…</div>
-        ) : isError ? (
+        ) : isError && images === undefined ? (
           // NOT an empty list. On a disk-cleanup tool "No images." reads
           // as "your machine is clean" when the truth is we could not
           // ask -- the exact pattern this codebase forbids.
@@ -614,13 +686,14 @@ export function DockerPage() {
             message={errorMessage(error)}
             onRetry={() => void refetch()}
           />
-        ) : shown.length === 0 ? (
+        ) : shown.length === 0 && !isError ? (
           <div className="px-4 py-12 text-center text-sm text-[#8b949e]">No images.</div>
         ) : (
           shown.map((img) => (
             <ImageRow
               key={img.id}
               img={img}
+              outdated={isError}
               removing={removing === img.id}
               onRemove={setPending}
               builds={builds}
@@ -629,7 +702,26 @@ export function DockerPage() {
           ))
         )}
       </div>
+      )}
 
+      {/* Read on its own, so it fails on its own (#2157). An absent list
+          means "no unattached volumes", which a failure must not claim. */}
+      {volumesFailed ? (
+        <>
+          <QueryError
+            title="Could not read Docker volumes"
+            message={errorMessage(volumesError)}
+            onRetry={() => void refetchVolumes()}
+          />
+          {volumes !== undefined ? (
+            <p className="text-xs text-[#8b949e]">
+              {volumes.length === 0
+                ? "An earlier read found no unattached volumes."
+                : "The volumes below are from an earlier read. Removing is unavailable until they can be read again."}
+            </p>
+          ) : null}
+        </>
+      ) : null}
       {volumes && volumes.length > 0 ? (
         <div className="rounded-md border border-[#30363d] p-3 text-xs">
           <p className="mb-2 font-semibold text-[#e6edf3]">Volumes attached to nothing</p>
@@ -642,8 +734,14 @@ export function DockerPage() {
               <span className="tabular-nums text-[#8b949e]">{formatDockerSize(v.size_bytes || null)}</span>
               <button
                 type="button"
+                disabled={volumesFailed}
+                title={volumesFailed ? "Volumes must be read again before one can be removed" : undefined}
                 onClick={() => setPendingVolume(v)}
-                className="rounded border border-[#f85149]/40 px-2 py-0.5 text-[#ff7b72] hover:bg-[#f85149]/10"
+                className={`rounded border px-2 py-0.5 ${
+                  volumesFailed
+                    ? "border-[#30363d] text-[#8b949e] disabled:opacity-50"
+                    : "border-[#f85149]/40 text-[#ff7b72] hover:bg-[#f85149]/10"
+                }`}
               >
                 Remove
               </button>

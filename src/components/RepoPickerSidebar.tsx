@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { useWorktreeDirs, useWorktrees } from "@/api/hooks";
 import { current } from "@/lib/ariaCurrent";
-import { notBrowsableReason } from "@/lib/repoOverview";
 import { useActiveFilters, useFilters } from "@/store/filters";
+import type { WorktreeRepo } from "@/types/pr";
 import { NarrowQueryError } from "./QueryError";
 import { errorMessage } from "@/lib/queryErrorMessage";
 import { PartialScanNotice } from "./PartialScanNotice";
@@ -19,11 +19,11 @@ import { ViewSwitcher } from "./ViewSwitcher";
 ///
 /// # `allLabel`, and why it is opt-in (#1043)
 ///
-/// Three views share this list -- Packages, CLAUDE.md and Repositories --
-/// and only one of them has a landing state worth a row. The Repositories
+/// Four views share this list -- Packages, CLAUDE.md, Branches (#2132) and
+/// Repositories -- and only one of them has a landing state worth a row. The Repositories
 /// view renders the All Repositories overview when no repository is
 /// chosen, so that state is a DESTINATION and needs an entry to click;
-/// Packages and CLAUDE.md render a one-line prompt there ("Choose a
+/// the others render a one-line prompt there ("Choose a
 /// repository to see what is out of date"), which is a prompt rather than
 /// a page, and giving it a permanent selected row would announce an
 /// empty view as somewhere you are.
@@ -37,15 +37,17 @@ import { ViewSwitcher } from "./ViewSwitcher";
 export function RepoPickerSidebar({
   reviewingCount,
   allLabel,
-  browsing = false,
+  unavailable,
 }: {
   reviewingCount: number;
   /// The label for a pinned row above the repository list that clears
   /// the selection, or `undefined` for no such row. See above.
   allLabel?: string;
-  /// The rows open the FILE BROWSER (#1953): a repository it cannot
-  /// open -- bare, or orphaned -- is listed disabled, with the reason.
-  browsing?: boolean;
+  /// Why this view can do nothing with a repository, or `null` when it
+  /// can. Such a repository is listed disabled, with the reason (#1953):
+  /// the file browser cannot open a bare one or an orphan, and Branches
+  /// (#2132) cannot read an orphan's. Omitted, every row is selectable.
+  unavailable?: (repo: WorktreeRepo) => string | null;
 }) {
   const filters = useActiveFilters();
   const { setFilter } = useFilters();
@@ -283,11 +285,9 @@ export function RepoPickerSidebar({
           </button>
         ) : null}
         {repos.map((r) => {
-          // On the Repositories view a bare repository or an orphan has
-          // nothing for the file browser to open, and the table beside
-          // this list leaves it out (#1953). Listed, so the sidebar does
-          // not hide what the scan found, but disabled with the reason.
-          const why = browsing ? notBrowsableReason(r) : null;
+          // Listed, so the sidebar does not hide what the scan found, but
+          // disabled with the reason (#1953).
+          const why = unavailable?.(r) ?? null;
           if (why !== null) {
             return (
               <button

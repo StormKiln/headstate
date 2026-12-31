@@ -2,7 +2,7 @@
 	mobile-frontend lint-mobile test-mobile check-mobile-ios check-mobile-android check-native-ios check-native-android \
 	deny-mobile deny-stepup ios-init android-init icons-mobile ios-device android-device \
 	deny test-race check-intel doctor bench-transcript bench-transcript-browser bench-worktrees-browser \
-	check-shell-scroll shadcn-add
+	check-shell-scroll check-launch-size shadcn-add
 
 # ---- Mobile companion (src-mobile) ---------------------------------------
 #
@@ -527,12 +527,22 @@ lint-ui: check-wire-contract
 	# applies no stylesheets, `?raw` on a .css file returns empty because
 	# @tailwindcss/vite claims it, and tests avoid node:fs. Deleting the
 	# rule un-fixes every button in the app with a green suite (#694).
+	# The same script keeps the reduced-motion rule (#2140).
+	python3 scripts/check-focus-css.test.py
 	./scripts/check-focus-css.sh
 	# The document scroll lock is CSS the suite cannot see either, for the
 	# same reasons. Without it the status bar could sit below the window's
 	# edge (#1583); `make check-shell-scroll` is the in-browser half.
 	python3 scripts/check-shell-lock.test.py
 	python3 scripts/check-shell-lock.py
+	# The launch budget itself needs a build, so CI measures it where it
+	# builds the app; `make check-launch-size` does the same here (#2143).
+	python3 scripts/check-launch-size.test.py
+
+# The JavaScript the built app loads at launch, against its budget (#2143).
+check-launch-size:
+	yarn build
+	python3 scripts/check-launch-size.py
 
 fmt:
 	cd crates/headstate-stepup && cargo fmt

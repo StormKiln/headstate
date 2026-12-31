@@ -1,14 +1,17 @@
 import { commandError } from "../lib/errorKind";
 import { useWritesPaused } from "../lib/useWritesPaused";
 import { useGitLabViewer } from "../api/authAvailability";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { useQuery } from "@tanstack/react-query";
 import { getGitLabActionCapabilities, getGitLabDetail, gitLabAction } from "../api/tauri";
 import type { PrIdentity } from "../types/identity";
 import type { GitLabAction, GitLabActionRequest, GitLabCapabilities, GitLabDiscussion, GitLabReceipt } from "../types/gitlabActions";
 import { prKey } from "../lib/prIdentity";
+import { gitLabDraftKey, usePrDrafts } from "../store/prDrafts";
 import { GitLabClaudify } from "./GitLabClaudify";
 import { Markdown } from "./Markdown";
+import { loadMarkdown } from "../lib/markdownLoader";
 import { ExternalLink } from "./ExternalLink";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 
@@ -26,11 +29,12 @@ function permitted(capabilities: GitLabCapabilities | undefined, action: GitLabA
   return capabilities?.actions.some((c) => c.action === action && c.allowed) === true;
 }
 
-function Discussion({ discussion, capabilities, busy, act }: {
-  discussion: GitLabDiscussion; capabilities: GitLabCapabilities | undefined; busy: boolean;
+function Discussion({ draftKey, discussion, capabilities, busy, act }: {
+  draftKey: string; discussion: GitLabDiscussion; capabilities: GitLabCapabilities | undefined; busy: boolean;
   act: (action: GitLabAction, body?: string, discussion?: string) => void;
 }) {
-  const [reply, setReply] = useState("");
+  const reply = usePrDrafts((s) => s.text[draftKey] ?? "");
+  const { setText } = usePrDrafts.getState();
   const permission = capabilities?.discussions.find((d) => d.id === discussion.id);
   return <section className="space-y-2 rounded border border-[#30363d] p-3">
     {discussion.notes.map(({ comment, resolvable, resolved }) => <div key={comment.id}>
@@ -39,24 +43,39 @@ function Discussion({ discussion, capabilities, busy, act }: {
     </div>)}
     {permission?.can_resolve ? <button className={BUTTON} type="button" disabled={busy} onClick={() => act(permission.resolved ? "unresolve" : "resolve", undefined, discussion.id)}>{permission.resolved ? "Reopen discussion" : "Resolve discussion"}</button> : null}
     {permission?.can_reply && permitted(capabilities, "reply") ? <div>
-      <textarea aria-label="Discussion reply" value={reply} onChange={(e) => setReply(e.target.value)} maxLength={32768} className="w-full rounded border border-[#30363d] bg-[#0d1117] p-2 text-sm" />
+      <textarea aria-label="Discussion reply" value={reply} onChange={(e) => setText(draftKey, e.target.value)} maxLength={32768} className="w-full rounded border border-[#30363d] bg-[#0d1117] p-2 text-sm" />
       <button className={BUTTON} type="button" disabled={busy || !reply.trim()} onClick={() => act("reply", reply, discussion.id)}>Reply</button>
     </div> : null}
   </section>;
 }
 
 export function GitLabDetail({ identity }: { identity: PrIdentity }) {
+  // While the detail is being fetched, as `PrDetailView` does (#2143).
+  useEffect(() => { void loadMarkdown(); }, []);
   const viewer = useGitLabViewer();
   const paused = useWritesPaused();
   const key = prKey(identity);
+  const draftKey = gitLabDraftKey(viewer, identity);
   const detail = useQuery({ queryKey: ["gitlab-detail", key, viewer], queryFn: async () => { const result = await getGitLabDetail(identity); if (viewer !== undefined && result.viewer !== viewer) throw new Error("GitLab account changed. Refresh account status."); return result; }, enabled: viewer !== null, staleTime: 60_000, retry: false });
   const caps = useQuery({ queryKey: ["gitlab-actions", key, viewer], queryFn: async () => { const result = await getGitLabActionCapabilities(identity); if (viewer !== undefined && result.viewer !== viewer) throw new Error("GitLab account changed. Refresh account status."); return result; }, enabled: viewer !== null, staleTime: 30_000, retry: false });
   const [pending, setPending] = useState<GitLabActionRequest | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
+  // Held with the drafts, not in the page (#2148). Leaving used to forget
+  // that a write was running or had not been confirmed; with the text now
+  // restored, that would offer to post it a second time.
+  const busy = usePrDrafts((s) => s.sending[draftKey] !== undefined);
+  const uncertain = usePrDrafts((s) => s.unverified[draftKey] === true);
+  const comment = usePrDrafts((s) => s.text[draftKey] ?? "");
+  const { setText, startSend, settleGitLab, setChecked } = usePrDrafts.getState();
   const [receipt, setReceipt] = useState<GitLabReceipt | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [comment, setComment] = useState("");
+  // The page reports its own outcomes. Once it is left there is nothing to
+  // report on, so one that did not succeed is said as a toast (#2147),
+  // naming the merge request because another may be on screen.
+  const active = useRef(true);
+  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const sayIfLeft = (what: string, action: GitLabAction, why: string) => {
+    if (!active.current) toast.error(`${what} “${LABEL[action]}” on ${identity.repo}!${identity.number}`, { description: why });
+  };
   const refresh = () => { void detail.refetch(); void caps.refetch(); };
   // Permission and detail reads must describe the same commit the user sees.
   const capabilities = !caps.error && !detail.error && caps.data && detail.data && prKey(caps.data.identity) === key && caps.data.head_oid === detail.data.core.head_oid ? caps.data : undefined;
@@ -67,18 +86,20 @@ export function GitLabDetail({ identity }: { identity: PrIdentity }) {
   const run = async () => {
     if (!pending || busy || uncertain || paused) return;
     const request = pending;
-    setBusy(true); setPending(null); setError(null); setReceipt(null);
+    const settle = (outcome: "posted" | "unsent" | "unverified") =>
+      settleGitLab(draftKey, gitLabDraftKey(viewer, identity, request.discussion_id), request.body, outcome);
+    startSend(draftKey, request.action); setPending(null); setError(null); setReceipt(null);
     try {
       const result = await gitLabAction(request);
       setReceipt(result);
-      setUncertain(result.outcome === "unverified");
-      if (result.outcome === "verified" && request.action === "comment") setComment("");
+      settle(result.outcome === "verified" ? "posted" : "unverified");
+      if (result.outcome === "unverified") sayIfLeft("Could not confirm", request.action, result.message);
     } catch (e) {
       const failure = commandError(e);
       setError(failure.kind === "not-asked" ? failure.message : `${failure.message} Refresh the MR before trying again.`);
-      setUncertain(failure.kind !== "not-asked");
-    } finally {
-      setBusy(false);
+      settle(failure.kind === "not-asked" ? "unsent" : "unverified");
+      if (failure.kind === "not-asked") sayIfLeft("Did not send", request.action, failure.message);
+      else sayIfLeft("Could not confirm", request.action, `${failure.message} Check the merge request on GitLab before trying again.`);
     }
   };
   if (!detail.data) return <div className="mt-3 text-sm" role={detail.error ? "alert" : "status"}>
@@ -100,7 +121,7 @@ export function GitLabDetail({ identity }: { identity: PrIdentity }) {
     {error ? <p role="alert">{error}</p> : null}
     {paused ? <p role="status">Writes paused: {paused}.</p> : null}
     {uncertain ? <div role="status">This write may already have completed. Inspect the MR on GitLab before allowing another write.
-      <button type="button" className={`${BUTTON} ml-2`} onClick={() => { setUncertain(false); refresh(); }}>I checked GitLab; allow another action</button>
+      <button type="button" className={`${BUTTON} ml-2`} onClick={() => { setChecked(draftKey); refresh(); }}>I checked GitLab; allow another action</button>
     </div> : null}
     <div className="flex flex-wrap gap-2">{PRIMARY.filter((a) => permitted(capabilities, a)).map((a) => <button key={a} type="button" className={BUTTON} disabled={busy || uncertain || !!paused || caps.isFetching || detail.isFetching} onClick={() => act(a)}>{LABEL[a]}</button>)}</div>
     <details className="text-xs text-[#8b949e]"><summary>Action availability</summary>
@@ -109,7 +130,7 @@ export function GitLabDetail({ identity }: { identity: PrIdentity }) {
       {caps.data && !caps.data.discussions_complete ? <p>Permissions were checked for the first 100 discussions. Later discussions can be acted on in GitLab.</p> : null}
     </details>
     {permitted(caps.data, "comment") ? <div>
-      <label className="text-sm">Comment<textarea aria-label="MR comment" value={comment} onChange={(e) => setComment(e.target.value)} maxLength={32768} className="mt-1 w-full rounded border border-[#30363d] bg-[#0d1117] p-2" /></label>
+      <label className="text-sm">Comment<textarea aria-label="MR comment" value={comment} onChange={(e) => setText(draftKey, e.target.value)} maxLength={32768} className="mt-1 w-full rounded border border-[#30363d] bg-[#0d1117] p-2" /></label>
       <button type="button" className={BUTTON} disabled={busy || !capabilities || detail.isFetching || caps.isFetching || !comment.trim()} onClick={() => act("comment", comment)}>Post comment</button>
     </div> : null}
     <section className="space-y-1 text-sm"><h3 className="font-semibold">Approvals</h3>
@@ -133,7 +154,7 @@ export function GitLabDetail({ identity }: { identity: PrIdentity }) {
     <section className="space-y-3"><h3 className="font-semibold">Discussions</h3>
       {d.discussions.state === "unavailable" ? <p>Discussions unavailable ({d.discussions.issue}).</p> : <>
         <p className="text-sm">Unresolved threads: {d.discussions.value.unresolved_resolvable ?? "unknown"}{d.discussions.value.discussions.coverage !== "complete" ? " · Discussion list is incomplete" : ""}</p>
-        {discussions.map((discussion) => <Discussion key={discussion.id} discussion={discussion} capabilities={caps.data} busy={busy || uncertain || !!paused || !capabilities || detail.isFetching || caps.isFetching} act={act} />)}
+        {discussions.map((discussion) => <Discussion key={discussion.id} draftKey={gitLabDraftKey(viewer, identity, discussion.id)} discussion={discussion} capabilities={caps.data} busy={busy || uncertain || !!paused || !capabilities || detail.isFetching || caps.isFetching} act={act} />)}
       </>}
       {d.comments.state === "unavailable" ? <p>Comments unavailable ({d.comments.issue}).</p> : <>
         {d.comments.value.coverage !== "complete" ? <p>Comment list is incomplete.</p> : null}

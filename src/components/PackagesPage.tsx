@@ -11,6 +11,8 @@ import type {
 import { usePackages } from "@/api/hooks";
 import { packagesMarkdown } from "@/api/tauri";
 import { copyText } from "@/lib/clipboard";
+import { QueryError } from "./QueryError";
+import { errorMessage } from "@/lib/queryErrorMessage";
 import { useActiveFilters } from "@/store/filters";
 import { HelpButton } from "./HelpButton";
 import { UpdateWizard } from "./UpdateWizard";
@@ -59,7 +61,8 @@ const BUMP_RANK: Record<Bump, number> = { major: 0, minor: 1, patch: 2, unknown:
 export function PackagesPage() {
   const filters = useActiveFilters();
   const repo = filters.repo;
-  const { data: projects = [], isLoading, isError, error, refetch } = usePackages(repo);
+  const { data, isLoading, isError, error, refetch } = usePackages(repo);
+  const projects = data ?? [];
   const [filter, setFilter] = useState<UpdateFilter>("minor");
   const [sort, setSort] = useState<Sort>("size");
   const [query, setQuery] = useState("");
@@ -87,22 +90,16 @@ export function PackagesPage() {
   if (isLoading) {
     return <p className="p-4 text-sm text-[#8b949e]">Asking each package manager…</p>;
   }
-  if (isError) {
-    return (
-      <div className="p-4">
-        <p className="text-sm text-[#f85149]">
-          Could not check this repository: {String(error)}
-        </p>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          className="tap-target mt-2 rounded border border-[#30363d] px-2 py-1 text-xs text-[#e6edf3] hover:bg-[#161b22]"
-        >
-          Try again
-        </button>
-      </div>
-    );
-  }
+  const failure = isError ? (
+    <QueryError
+      title="Could not check this repository"
+      message={errorMessage(error)}
+      onRetry={() => void refetch()}
+    />
+  ) : null;
+  // Only with nothing to show. A refresh that fails after a good check keeps
+  // that check's rows below, labelled as its own (#2149).
+  if (failure && data === undefined) return <div className="p-4">{failure}</div>;
 
   const shown = (r: EcosystemReport) =>
     [...r.outdated.filter(admits)].sort((a, b) =>
@@ -148,6 +145,12 @@ export function PackagesPage() {
 
   return (
     <div className="p-4">
+      {failure ? (
+        <div className="mb-3 space-y-2">
+          {failure}
+          <p className="text-xs text-[#8b949e]">The results below are from an earlier check.</p>
+        </div>
+      ) : null}
       <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
         <Package className="h-4 w-4 shrink-0 text-[#8b949e]" aria-hidden="true" />
         <span className="font-semibold text-[#e6edf3]">

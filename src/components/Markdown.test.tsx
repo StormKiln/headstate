@@ -3,7 +3,7 @@ const openUrl = vi.fn<(url: string) => Promise<void>>(() => Promise.resolve());
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: (u: string) => openUrl(u) }));
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { Markdown } from "./Markdown";
+import { MarkdownRenderer as Markdown } from "./MarkdownRenderer";
 
 describe("Markdown", () => {
   it("renders formatting", () => {

@@ -46,6 +46,28 @@ const wrapper = (qc: QueryClient) =>
 /// wrong: "a failed repository leaves `pending` and never comes back: a
 /// caller that only watches `pending` sees the number fall to zero and
 /// concludes everything was measured."
+describe("useArtifactSizes identity (#2144)", () => {
+  it("returns the same maps across a render that changed no measurement", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const list = artifacts(3);
+    const { result, rerender } = renderHook(({ rows }) => useArtifactSizes(rows, true), {
+      wrapper: wrapper(qc),
+      initialProps: { rows: list },
+    });
+    await waitFor(() => expect(result.current.sizes.size).toBe(3));
+    const before = result.current;
+    rerender({ rows: list });
+    expect(result.current).toBe(before);
+    expect(result.current.sizes).toBe(before.sizes);
+    expect(result.current.ages).toBe(before.ages);
+
+    // And it still follows its input: a shorter list drops the rest.
+    rerender({ rows: list.slice(0, 1) });
+    await waitFor(() => expect(result.current.sizes.size).toBe(1));
+    expect(result.current.total).toBe(1);
+  });
+});
+
 describe("useArtifactSizes failure counting", () => {
   beforeEach(() => invoke.mockClear());
 

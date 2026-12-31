@@ -8,6 +8,7 @@ import { IS_MOBILE_BUILD } from "@/lib/target";
 import type { ReviewThread } from "@/types/pr";
 import { Markdown } from "./Markdown";
 import { relativeTime } from "@/lib/time";
+import { threadDraftKey, usePrDrafts } from "@/store/prDrafts";
 import { useReplyToThread, useResolveThread, useUnresolveThread } from "@/api/hooks";
 
 /// Whether a thread still wants an answer.
@@ -38,7 +39,9 @@ function location(t: ReviewThread): string {
 /// object: inline threads anchored to a file and line, and the only ones
 /// that can be resolved. Merging them into the comment list would imply a
 /// Resolve button on comments that have no such concept.
-export function ReviewThreads({ threads, total, repo, number, actionsDisabled = false }: {
+export function ReviewThreads({ account, threads, total, repo, number, actionsDisabled = false }: {
+  /// Scopes unsent replies to the signed-in account. See `prDraftKey`.
+  account: number;
   threads: ReviewThread[];
   /// GitHub's own count, which `threads` can be short of. See
   /// `PrDetail.review_threads_total`.
@@ -78,6 +81,7 @@ export function ReviewThreads({ threads, total, repo, number, actionsDisabled = 
         {[...actionable, ...settled].map((t) => (
           <ThreadCard
             key={JSON.stringify([repo.toLowerCase(), number, t.id])}
+            account={account}
             thread={t}
             repo={repo}
             number={number}
@@ -108,7 +112,8 @@ export function ReviewThreads({ threads, total, repo, number, actionsDisabled = 
   );
 }
 
-function ThreadCard({ thread, repo, number, forceOpen = false, actionsDisabled = false }: {
+function ThreadCard({ account, thread, repo, number, forceOpen = false, actionsDisabled = false }: {
+  account: number;
   thread: ReviewThread;
   repo: string;
   number: number;
@@ -129,8 +134,14 @@ function ThreadCard({ thread, repo, number, forceOpen = false, actionsDisabled =
   const findExpanded = usePrFindExpanded();
   const [manualOpen, setOpen] = useState(actionable || forceOpen);
   const open = manualOpen || findExpanded;
-  const [reply, setReply] = useState("");
-  const [busy, setBusy] = useState(false);
+  // Kept when the page is left, with its send (#2148): `ReviewBox`'s rule,
+  // so a reply reopened mid-send cannot be posted twice.
+  const draftKey = threadDraftKey(account, repo, number, thread.id);
+  const reply = usePrDrafts((s) => s.text[draftKey] ?? "");
+  const sending = usePrDrafts((s) => s.sending[draftKey] !== undefined);
+  const { setText, startSend, endSend } = usePrDrafts.getState();
+  const [acting, setBusy] = useState(false);
+  const busy = acting || sending;
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
 
@@ -140,15 +151,22 @@ function ThreadCard({ thread, repo, number, forceOpen = false, actionsDisabled =
 
   const run = (p: Promise<void>, ok: string, bad: string, submitted?: string) => {
     setBusy(true);
+    if (submitted !== undefined) startSend(draftKey, "reply");
     p.then(
       () => {
+        // Before the `active` check: a reply confirmed after leaving is
+        // posted all the same, and its draft has to go.
+        if (submitted !== undefined) endSend(draftKey, submitted, true);
+        // Silent after leaving: "Replied" over another pull request would
+        // read as being about that one.
         if (!active.current) return;
         setBusy(false);
-        if (submitted !== undefined) setReply(current => current === submitted ? "" : current);
         toast.success(ok);
       },
       (e: unknown) => {
-        if (!active.current) return;
+        // Always said, even after leaving (#2147): `bad` names the pull
+        // request, and unsaid it looked as though it had worked.
+        if (submitted !== undefined) endSend(draftKey, submitted, false);
         setBusy(false);
         // GitHub's own refusal is the useful part -- a generic message
         // hides which permission was missing.
@@ -229,7 +247,7 @@ function ThreadCard({ thread, repo, number, forceOpen = false, actionsDisabled =
               <textarea
                 id={`reply-${thread.id}`}
                 value={reply}
-                onChange={(e) => setReply(e.target.value)}
+                onChange={(e) => setText(draftKey, e.target.value)}
                 rows={2}
                 placeholder="Reply…"
                 className="w-full rounded border border-[#30363d] bg-[#0d1117] p-2 text-sm text-[#e6edf3] placeholder:text-[#8b949e]"

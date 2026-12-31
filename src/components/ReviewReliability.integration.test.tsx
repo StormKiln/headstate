@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import type { PrDetail, PullRequest, PusherAsk, RowPusher } from "@/types/pr";
 import { stubViewport } from "@/test-utils";
 import publications from "../../src-tauri/tests/fixtures/review-reliability-publications.json";
@@ -32,6 +33,9 @@ import { remoteEventError } from "@/api/wireContract";
 import { ReadyStrip } from "./ReadyStrip";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { PrDetailView } from "./PrDetailView";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 const cleanupClients: QueryClient[] = [];
 function Observer({ name }: { name: string }) {

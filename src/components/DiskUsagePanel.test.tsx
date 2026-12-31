@@ -159,3 +159,39 @@ describe("home scan card in the panel", () => {
         expect(api.homeCapabilities).not.toHaveBeenCalled();
     });
 });
+
+/// #2135: the actions were unstyled text in one run with "Units GiB", and
+/// `break-all` on the prose cut "archives" and "do not" mid-word.
+describe("the panel reads as controls and prose (#2135)", () => {
+    // Everything on at once: a failed folder read, additional locations, a
+    // resumable run and a revealable location.
+    async function everything(running: boolean) {
+        const o = sample();
+        o.volume.limitation = "Shared container";
+        api.diskSettings.mockResolvedValue({ external_roots: ["/fixture/cache"], additional_locations: true });
+        api.diskStatus.mockResolvedValue({ run_id: "run", running, resumable: true, visited: 4, current_path: "/fixture/projects/a", observations: [o], error: null });
+        dirs.current = { dirs: undefined, dirsError: new Error("unreadable"), isError: true, retryDirs: vi.fn() };
+        await show();
+        const panel = screen.getByText("Scan scope").closest("section")!;
+        // The home scan is a card of its own, with its own tests.
+        screen.getByTestId("disk-scan-card").remove();
+        return panel;
+    }
+    afterEach(() => { dirs.current = { dirs: ["/fixture/projects"] }; });
+
+    it.each([false, true])("every action is the shared button (running: %s)", async (running) => {
+        const panel = await everything(running);
+        const actions = [...panel.querySelectorAll("button:not([aria-expanded])")];
+        expect(actions.map(b => b.textContent)).toEqual([
+            "Retry reading folders", "Change in Settings", "Continue disk measurement", "Scan additional build locations",
+            "Exclude additional locations from future scans", ...(running ? ["Cancel scan"] : []), "Reveal",
+        ]);
+        expect(actions.filter(b => b.getAttribute("data-slot") !== "button")).toEqual([]);
+    });
+
+    it("breaks inside a word only where the text is a path and nothing else", async () => {
+        const panel = await everything(true);
+        const broken = [...panel.querySelectorAll('[class*="break-all"]')].map(e => e.textContent);
+        expect(broken).toEqual(["/fixture/output"]);
+    });
+});

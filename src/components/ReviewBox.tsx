@@ -1,5 +1,5 @@
-import { useState } from "react";
 import type { ReviewVerdictName } from "../api/tauri";
+import { usePrDrafts } from "../store/prDrafts";
 
 /// Approve, request changes, or comment on a pull request.
 ///
@@ -12,6 +12,7 @@ import type { ReviewVerdictName } from "../api/tauri";
 /// tested without a Tauri IPC mock and the detail view keeps one place
 /// where writes happen.
 export function ReviewBox({
+  draftKey,
   onSubmit,
   busy,
   viewer,
@@ -22,7 +23,12 @@ export function ReviewBox({
   commentDisabled = false,
   reviewDisabled = false,
 }: {
-  onSubmit: (verdict: ReviewVerdictName, body: string) => void;
+  /// Which pull request's draft this box edits, from `prDraftKey` (#2141).
+  draftKey: string;
+  /// Send a verdict. Resolves `true` only when GitHub confirmed it, and
+  /// anything else leaves the text alone (#2133): a refusal, or a send
+  /// that was never made.
+  onSubmit: (verdict: ReviewVerdictName, body: string) => Promise<boolean>;
   /// Which verdict is in flight, or null. All three disable together:
   /// they are alternatives, not a queue.
   busy: ReviewVerdictName | null;
@@ -41,7 +47,29 @@ export function ReviewBox({
   commentDisabled?: boolean;
   reviewDisabled?: boolean;
 }) {
-  const [body, setBody] = useState("");
+  // Read here rather than passed down, so a keystroke re-renders this box
+  // and not the whole pull request.
+  const body = usePrDrafts((s) => s.text[draftKey] ?? "");
+  // This draft's own send, which can outlive the page it was made from.
+  const sending = usePrDrafts((s) => s.sending[draftKey] ?? null);
+  const { setText, startSend, endSend } = usePrDrafts.getState();
+  const inFlight = busy ?? sending;
+
+  // Posted text leaves the box (#2133). Left in it, it read as unsent and
+  // the still-enabled button posted a public duplicate.
+  //
+  // `endSend` compares with what was SENT, `ReviewThreads`' rule: text
+  // typed while the request was in flight is a new comment, not the one
+  // that posted. It writes to the store, so a send confirmed after the
+  // user went back to the list still clears its draft (#2141).
+  const submit = (verdict: ReviewVerdictName) => {
+    const sent = body;
+    startSend(draftKey, verdict);
+    void onSubmit(verdict, sent).then(
+      (posted) => endSend(draftKey, sent, posted),
+      () => endSend(draftKey, sent, false),
+    );
+  };
 
   // What the VIEWER already decided, which is why the button can say
   // "Approved" rather than resetting to "Approve" and leaving the user
@@ -89,7 +117,7 @@ export function ReviewBox({
     <div className="rounded-md border border-[#30363d] p-3">
       <textarea
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => setText(draftKey, e.target.value)}
         placeholder={
           isOwn
             ? "Comment on your pull request…"
@@ -105,8 +133,8 @@ export function ReviewBox({
             <button
               key={v.name}
               type="button"
-              disabled={!v.enabled || busy !== null}
-              onClick={() => onSubmit(v.name, body)}
+              disabled={!v.enabled || inFlight !== null}
+              onClick={() => submit(v.name)}
               title={v.name === "approve" && approveWontCount ? approveWontCount : undefined}
               className={`rounded px-3 py-1.5 text-sm ${
                 v.name === "approve"
@@ -114,7 +142,7 @@ export function ReviewBox({
                   : "border border-[#30363d] text-[#e6edf3] hover:bg-[#161b22] disabled:opacity-50"
               }`}
             >
-              {busy === v.name ? "Working…" : v.label}
+              {inFlight === v.name ? "Working…" : v.label}
             </button>
           ))}
         {isOwn ? (

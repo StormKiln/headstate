@@ -1,4 +1,5 @@
 import type { Upstream, WorktreeRepo } from "@/types/pr";
+import { isOrphaned } from "./worktrees";
 
 /// One row of the All Repositories table: a repository, and how its main
 /// checkout stands against the ref it tracks (#1015).
@@ -95,6 +96,16 @@ export function notBrowsableReason(repo: WorktreeRepo): string | null {
   if (repo.bare ?? false) return "bare repository, no files to browse";
   if (!mainCheckout(repo)) return "orphaned, its repository is gone";
   return null;
+}
+
+/// Why a scanned repository has no branches to read, or `null` when it
+/// has (#2132).
+///
+/// Not `notBrowsableReason`: a bare repository has no files to browse but
+/// does have branches. Only an orphan has neither, because the repository
+/// its checkout pointed at is gone.
+export function noBranchesReason(repo: WorktreeRepo): string | null {
+  return repo.worktrees.some((w) => isOrphaned(w.safety)) ? "orphaned, its repository is gone" : null;
 }
 
 /// Project the worktree scan into one row per repository (#1029).

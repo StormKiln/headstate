@@ -362,6 +362,8 @@ describe("App — priorities strip scoping", () => {
     expect(screen.getByText("Needs your attention (275)")).toBeTruthy();
     await act(() => useFilters.setState({ filtersByView: { ...useFilters.getState().filtersByView, "my-prs": { repo: "synthetic/repo-0" } } }));
     const selected = screen.getByText("Needs your attention (7)").closest("section")!;
+    // Seven, behind the strip's first five (#2139).
+    fireEvent.click(within(selected).getByRole("button", { name: "Show all 7" }));
     expect(selected.textContent).toContain("Enterprise row 265");
     expect(within(selected).queryByText("Enterprise row 2", { exact: true })).toBeNull();
     await act(() => useFilters.setState({ filtersByView: { ...useFilters.getState().filtersByView, "my-prs": {} } }));
@@ -434,6 +436,20 @@ describe("keyboard triage", () => {
     expect(useFilters.getState().cursor).toBe(1);
     press("k");
     expect(useFilters.getState().cursor).toBe(0);
+  });
+
+  // The shell reads the authored list once per render, so a call means it
+  // rendered. The list and its rows react to the cursor; the shell does not.
+  it("does not re-render the shell for a cursor move or a ticked row (#2142)", async () => {
+    renderApp();
+    await settle();
+    press("j");
+    mockPrs.mockClear();
+    press("j");
+    press("x");
+    expect(useFilters.getState().cursor).toBe(1);
+    expect(useFilters.getState().checked).toHaveLength(1);
+    expect(mockPrs).not.toHaveBeenCalled();
   });
 
   // Clamped, not wrapped: wrapping from the bottom back to the top

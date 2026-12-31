@@ -42,7 +42,7 @@ const CHIPS: {
 
 export function ReviewChips({ prs }: { prs: PullRequest[] }) {
   const filters = useActiveFilters();
-  const { applyPreset } = useFilters();
+  const applyPreset = useFilters((s) => s.applyPreset);
   const active = CHIPS.filter((c) => c.count(prs) > 0);
   if (active.length === 0) return null;
 

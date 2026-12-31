@@ -30,6 +30,12 @@ pub enum AuthError {
     GhNotFound { searched: String },
     #[error("gh is installed but not logged in: {0}")]
     GhNotLoggedIn(String),
+    /// WE stopped waiting. Not "logged out": `gh` never said.
+    #[error(
+        "gh did not answer within {0}s, so Headstate could not read your login. Run \
+         `gh auth token` in a terminal to see what it is waiting for, then reopen Headstate."
+    )]
+    GhNoAnswer(u64),
     #[error("failed to run gh: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to build the GitHub client: {0}")]
@@ -516,19 +522,29 @@ pub fn read_token() -> Result<String, AuthError> {
     let gh = find_gh().ok_or_else(|| AuthError::GhNotFound {
         searched: searched_locations(),
     })?;
-    let out = crate::subprocess::background(&gh)
-        .args(["auth", "token"])
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                AuthError::GhNotFound {
-                    searched: searched_locations(),
-                }
-            } else {
-                AuthError::Io(e)
-            }
-        })?;
-    read_token_from(out)
+    let mut cmd = crate::subprocess::background(&gh);
+    cmd.args(["auth", "token"]);
+    ask_gh(cmd, GH_LIMIT)
+}
+
+/// How long `gh auth token` may take. It makes no network call, so this is
+/// far past a slow disk or a keychain; what it stops is a `gh` that hangs.
+const GH_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Bounded, because this runs on the main thread before the window opens: a
+/// `gh` that never finished left the app never appearing at all (#2160).
+fn ask_gh(cmd: std::process::Command, limit: std::time::Duration) -> Result<String, AuthError> {
+    use crate::subprocess::{self, Failure, OnExpiry};
+    match subprocess::run(cmd, None, limit, OnExpiry::KillTree) {
+        Ok(out) => read_token_from(out),
+        Err(Failure::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(AuthError::GhNotFound {
+                searched: searched_locations(),
+            })
+        }
+        Err(Failure::Io(e)) => Err(AuthError::Io(e)),
+        Err(Failure::Expired(d) | Failure::Silent(d)) => Err(AuthError::GhNoAnswer(d.as_secs())),
+    }
 }
 
 pub fn build_client(token: &str) -> Result<octocrab::Octocrab, AuthError> {
@@ -829,6 +845,27 @@ mod tests {
             msg.contains("GITHUB_TOKEN"),
             "must name the env-var route: {msg}"
         );
+    }
+
+    /// A `gh` that hangs is given up on, and is not called logged out
+    /// (#2160).
+    #[cfg(unix)]
+    #[test]
+    fn a_gh_that_hangs_is_given_up_on() {
+        use std::time::{Duration, Instant};
+        let sh = |script: &str| {
+            let mut cmd = crate::subprocess::background("/bin/sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let token = ask_gh(sh("echo tok"), Duration::from_secs(30)).unwrap();
+        assert_eq!(token, "tok");
+
+        let started = Instant::now();
+        let err = ask_gh(sh("sleep 60"), Duration::from_secs(1)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(matches!(err, AuthError::GhNoAnswer(1)), "{err}");
+        assert!(!err.to_string().contains("not logged in"), "{err}");
     }
 
     #[cfg(unix)]

@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { useCleanupLog } from "@/api/hooks";
 import { formatSize } from "@/lib/worktrees";
 import { relativeTime } from "@/lib/time";
+import { useIsMobile } from "@/lib/useIsMobile";
 
 /// How many ledger rows render at once (#852).
 ///
@@ -41,6 +42,7 @@ export function CleanupLog() {
   // broken."
   const { entries, isLoading, isError, refetch, run } = useCleanupLog(true);
   const [busy, setBusy] = useState(false);
+  const isMobile = useIsMobile();
 
   const proposed = entries.filter((e) => e.action === "proposed");
   const bytes = proposed.reduce((n, e) => n + (e.bytes ?? 0), 0);
@@ -144,7 +146,15 @@ export function CleanupLog() {
               // straight through the bordered box, so even a correctly
               // shrinking neighbour cannot stop the row spilling -- and
               // the box stops describing what is in it.
-              className="flex items-center gap-3 overflow-hidden rounded border border-[#30363d] px-3 py-2 text-sm"
+              //
+              // On the phone the row WRAPS (#2151): the pill, the age and
+              // the size fill a 390px line by themselves, which left the
+              // target and the reason no width at all. Each gets a line
+              // of its own beneath, in full, because a `title` is
+              // reachable by nothing on a touch screen.
+              className={`flex items-center gap-3 overflow-hidden rounded border border-[#30363d] px-3 py-2 text-sm ${
+                isMobile ? "flex-wrap gap-y-1" : ""
+              }`}
             >
               <span
                 className={`shrink-0 rounded-full px-2 py-0.5 text-xs ${
@@ -153,15 +163,22 @@ export function CleanupLog() {
               >
                 {e.action}
               </span>
-              {/* The TARGET keeps its `flex-1`, and the `title` is new.
-                  It is the row's IDENTIFIER -- which item the ledger is
-                  discussing -- and a path means nothing partially, so it
-                  is the cell that must not be the one squeezed. The
-                  tooltip is the only place the truncated tail survives,
-                  exactly as #818 concluded for the worktree row. */}
+              {/* The TARGET is the row's IDENTIFIER -- which item the
+                  ledger is discussing -- and a path means nothing
+                  partially, so it is the cell that must not be the one
+                  squeezed. It keeps its `flex-1`, so all the row's spare
+                  width is its.
+
+                  The 12rem FLOOR is what `flex-1` cannot give (#2151):
+                  its basis is 0, so a reason longer than the row left it
+                  exactly 0px. The same floor as the worktree row's name.
+                  The tooltip is the only place the truncated tail
+                  survives, as #818 concluded there. */}
               <span
                 title={e.target}
-                className="min-w-0 flex-1 truncate font-mono text-xs text-[#e6edf3]"
+                className={`font-mono text-xs text-[#e6edf3] ${
+                  isMobile ? "order-1 basis-full break-all" : "min-w-48 flex-1 truncate"
+                }`}
               >
                 {e.target}
               </span>
@@ -180,14 +197,14 @@ export function CleanupLog() {
                   item the ledger was discussing -- on the surface that
                   exists to audit what cleanup deleted.
 
-                  `flex-auto` rather than `flex-1` for the basis, for
-                  `WorktreesPage`'s reason: `flex-1` is `flex: 1 1 0%` and
-                  would give the reason an equal share of the row however
-                  short it is, leaving a two-word refusal sitting in a
-                  half-row of whitespace. `flex-auto` is `flex: 1 1 auto`
-                  -- sized from its content, as it effectively was while
-                  `shrink-0`, and the only change is that it can now give
-                  width back under pressure.
+                  `flex-initial` (`0 1 auto`): sized from its content,
+                  gives width back under pressure, and never takes more
+                  than it needs. Not `flex-1`, which would give a two-word
+                  refusal an equal share of the row. And not `flex-auto`
+                  (`1 1 auto`), which this was until #2151: that also
+                  GROWS, so at 1280px "written to recently" took half the
+                  spare width as whitespace while the path beside it was
+                  cut -- the worktree row's #2136.
 
                   The priority is deliberate: of the two variable cells
                   the reason is the more expendable, because it is a
@@ -202,12 +219,14 @@ export function CleanupLog() {
               {e.error ? (
                 <span
                   title={e.error}
-                  className="min-w-0 flex-auto truncate text-xs text-[#8b949e]"
+                  className={`text-xs text-[#8b949e] ${
+                    isMobile ? "order-2 basis-full break-words" : "min-w-0 flex-initial truncate"
+                  }`}
                 >
                   {e.error}
                 </span>
               ) : null}
-              <span className="shrink-0 text-xs text-[#8b949e]">
+              <span className={`shrink-0 text-xs text-[#8b949e] ${isMobile ? "ml-auto" : ""}`}>
                 {relativeTime(e.at)}
               </span>
               <span className="w-20 shrink-0 text-right text-xs tabular-nums text-[#8b949e]">

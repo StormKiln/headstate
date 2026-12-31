@@ -19,7 +19,7 @@ import { describe, expect, it } from "vitest";
 /// recharts-reachable routes are `lazy`, and nothing imports them eagerly.
 ///
 /// The measured consequence of getting this wrong, from #838's own
-/// measurements on this tree: the launch chunk goes from 945,919 bytes back
+/// measurements at the time: the launch chunk went from 945,919 bytes back
 /// to 1,378,820, and the median time to React's first commit from ~25ms
 /// back to ~33ms (21 interleaved loads per side, headless Chrome, cache
 /// disabled). Small in absolute terms and the whole point of the app: a
@@ -44,9 +44,9 @@ const LAZY_ROUTES: [name: string, specifier: string][] = [
   // #921. The entry that this guard's own design makes easy to forget: it
   // reads `App.tsx?raw` and checks SOURCE SHAPE, so a new charting route
   // absent from this table is not merely untested -- it passes, while the
-  // launch chunk silently grows by the charting library. There is no
-  // bundle-size gate behind this one (`vite.config.ts` has no
-  // `manualChunks`, by documented choice), so this list IS the gate.
+  // launch chunk grows by the charting library. `check-launch-size.py`
+  // measures the built bundle in CI (#2143); this list says WHICH route,
+  // and says it without a build.
   //
   // `ClaudeOverviewPage` reaches `recharts` through `stats/SessionsChart`
   // -> `ui/chart`, which is the same path `StatsPage` reaches it by.
@@ -104,6 +104,18 @@ describe("the launch chunk", () => {
       "each lazy route needs its own Suspense boundary; a lazy component " +
         "with none above it throws when that view is first opened",
     ).toBeGreaterThanOrEqual(LAZY_ROUTES.length);
+  });
+
+  /// The Markdown renderer carries an HTML parser, and `HelpButton` is on
+  /// most pages (#2143). One static import of it anywhere brings the parser
+  /// back; the loader's dynamic one is the only way in.
+  it("reaches the Markdown renderer only through its loader", () => {
+    const sources = import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,tsx}"], {
+      query: "?raw", import: "default", eager: true,
+    });
+    const importers = Object.keys(sources).filter((file) => /["'][^"']*\/MarkdownRenderer["']/.test(sources[file]));
+    expect(importers).toEqual(["./lib/markdownLoader.ts"]);
+    expect(sources[importers[0]]).not.toMatch(/from\s*"[^"]*MarkdownRenderer"/);
   });
 
   /// `recharts` must not be reachable from `App.tsx` except through the

@@ -29,6 +29,7 @@ import { useFilters } from "../store/filters";
 import { rerunnableRun } from "../lib/rerun";
 import { useIsMobile } from "../lib/useIsMobile";
 import { Markdown } from "./Markdown";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { PrClaudifyButton } from "./PrClaudify";
 import { CommentRow } from "./CommentRow";
 import { SupersededGroup } from "./SupersededComments";
@@ -39,6 +40,7 @@ import { Section } from "./Section";
 import { PrActions } from "./PrActions";
 import { StackBadge } from "./StackBadge";
 import { ReviewBox } from "./ReviewBox";
+import { prDraftKey } from "../store/prDrafts";
 import { QueryError } from "./QueryError";
 import { errorMessage } from "@/lib/queryErrorMessage";
 import { scopeEffect } from "../lib/branchDelete";
@@ -226,15 +228,17 @@ type PrDetailViewProps = { repo: string; number: number; onBack: () => void; loc
 
 export function PrDetailView(props: PrDetailViewProps) {
   const generation = useReviewAccountGeneration();
-  return <PrDetailIdentity key={JSON.stringify([props.repo.toLowerCase(), props.number, generation])} {...props} />;
+  return <PrDetailIdentity key={JSON.stringify([props.repo.toLowerCase(), props.number, generation])} account={generation} {...props} />;
 }
 
 function PrDetailIdentity({
+  account,
   localTools = true,
   repo,
   number,
   onBack,
 }: {
+  account: number;
   repo: string;
   number: number;
   onBack: () => void;
@@ -242,6 +246,9 @@ function PrDetailIdentity({
 }) {
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  // While the detail is being fetched, so the description is formatted when
+  // it is first drawn (#2143).
+  useEffect(() => { void loadMarkdown(); }, []);
   // `isPlaceholderData` is true while this is the clicked row's own data
   // standing in for the fetch (#790). `isLoading` is false in that state
   // -- TanStack reports `success` on placeholder data -- which is exactly
@@ -326,8 +333,12 @@ function PrDetailIdentity({
   /// `pr` is non-null at every call site (both are inside the loaded
   /// branch), but this closure is defined above the guard, so the guard
   /// is restated rather than asserted away.
-  const submitReview = (verdict: ReviewVerdictName, body: string) => {
-    if (!pr || (verdict === "comment" ? isError : reviewBlocked)) return;
+  ///
+  /// Resolves whether GitHub confirmed it, never rejects: `ReviewBox`
+  /// clears its text on `true` alone (#2133). The header's Approve sends
+  /// no text and ignores the answer, so it cannot clear a draft.
+  const submitReview = async (verdict: ReviewVerdictName, body: string): Promise<boolean> => {
+    if (!pr || (verdict === "comment" ? isError : reviewBlocked)) return false;
     setReviewing(verdict);
     const done = () => setReviewing(null);
     const label =
@@ -346,9 +357,11 @@ function PrDetailIdentity({
       verdict === "comment"
         ? comment(pr.id, pr.repo, pr.number, body)
         : review(pr.id, pr.repo, pr.number, verdict, body, pr.head_oid, viewer);
-    submit.then(
+    return submit.then(
       (receipt) => {
-        if (!active.current) return;
+        // Said only on the page it happened on: a failure is always said
+        // below, so silence after leaving means it posted.
+        if (!active.current) return true;
         done();
         // The after-approve state: an approval that will not count toward
         // merging still reads "Approved", so the toast says what it means
@@ -359,16 +372,20 @@ function PrDetailIdentity({
           description:
             verdict === "approve" && gate.approveWontCount ? gate.approveWontCount : undefined,
         });
+        return true;
       },
       (e: unknown) => {
-        if (!active.current) return;
+        // Reported whether or not the page is still open (#2147). Left
+        // unsaid, a refused comment looked posted. The title names the pull
+        // request, because another may be on screen by now.
         done();
         // GitHub's refusal is the useful part -- "Can not approve
         // your own pull request" tells the user exactly what
         // happened where a generic message would not.
-        toast.error(`Could not review #${pr.number}`, {
+        toast.error(`Could not ${verdict === "comment" ? "comment on" : "review"} ${pr.repo}#${pr.number}`, {
           description: actionFailure(e instanceof Error ? e.message : String(e), IS_MOBILE_BUILD),
         });
+        return false;
       },
     );
   };
@@ -441,7 +458,7 @@ function PrDetailIdentity({
         <button
           type="button"
           disabled={reviewBlocked || approvedByViewer || reviewing !== null}
-          onClick={() => submitReview("approve", "")}
+          onClick={() => void submitReview("approve", "")}
           title={
             reviewBlocked
               ? "Check the account, viewed head and review state before reviewing"
@@ -670,6 +687,7 @@ function PrDetailIdentity({
           ReviewBox handles that itself. */}
       <fieldset className="min-w-0">
         <ReviewBox
+          draftKey={prDraftKey(account, pr.repo, pr.number)}
           viewer={viewer}
           author={pr.author}
           latestReviews={pr.latest_reviews}
@@ -737,12 +755,13 @@ function PrDetailIdentity({
                       toast.success(`Re-running failed checks on #${pr.number}`);
                     },
                     (e: unknown) => {
-                      if (!active.current) return;
+                      // Said even after leaving (#2156), as a failed
+                      // comment is (#2147).
                       setRerunning(false);
                       // GitHub's refusal is the useful part: "This
                       // workflow run cannot be retried" says exactly why
                       // where a generic message would not.
-                      toast.error(`Could not re-run checks on #${pr.number}`, {
+                      toast.error(`Could not re-run checks on ${pr.repo}#${pr.number}`, {
                         description: actionFailure(e instanceof Error ? e.message : String(e), IS_MOBILE_BUILD),
                       });
                     },
@@ -794,6 +813,7 @@ function PrDetailIdentity({
           both live inside `ReviewThreads` -- the notice belongs next to
           the rows it qualifies. */}
       <ReviewThreads
+        account={account}
         threads={pr.review_threads}
         total={pr.review_threads_total}
         repo={pr.repo}
@@ -962,8 +982,9 @@ function PrDetailIdentity({
                   deleteBranch(refId, pr.repo, pr.number, pr.head_ref, true).then(
                     () => { if (active.current) toast.success(`Deleted ${pr.head_ref}`); },
                     (e: unknown) => {
-                      if (!active.current) return;
-                      toast.error(`Could not delete ${pr.head_ref}`, {
+                      // Said even after leaving (#2156): the branch is still
+                      // there, and nothing else would say so.
+                      toast.error(`Could not delete ${pr.head_ref} (${pr.repo}#${pr.number})`, {
                         description: actionFailure(e instanceof Error ? e.message : String(e), IS_MOBILE_BUILD),
                       });
                     },

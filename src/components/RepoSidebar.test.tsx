@@ -1,17 +1,38 @@
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { Profiler } from "react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 // The sidebar renders ViewSwitcher, which reads `useUiPrefs`.
 import { renderWithQuery as render } from "@/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PR_FIXTURES } from "@/fixtures/prs";
 import { useFilters } from "@/store/filters";
 import { stubViewport } from "@/test-utils";
+import { settle } from "@/test/settle";
 import { RepoSidebar } from "./RepoSidebar";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
   stubViewport(null);
+  // `reset` clears the filters of a view, not which view is open.
+  useFilters.setState({ view: "my-prs" });
   useFilters.getState().reset();
+});
+
+/// #2142: the cursor and the ticked rows are not this column's business.
+it("does not render again when the cursor moves, and does when the view changes", async () => {
+  const onRender = vi.fn();
+  render(
+    <Profiler id="sidebar" onRender={onRender}>
+      <RepoSidebar prs={PR_FIXTURES} />
+    </Profiler>,
+  );
+  await settle();
+  onRender.mockClear();
+  act(() => useFilters.getState().setCursor(3));
+  act(() => useFilters.getState().setCursor(4));
+  expect(onRender).not.toHaveBeenCalled();
+  act(() => useFilters.getState().setView("to-review"));
+  expect(onRender).toHaveBeenCalled();
 });
 
 describe("RepoSidebar on the companion", () => {

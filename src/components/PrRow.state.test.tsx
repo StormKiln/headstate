@@ -13,7 +13,7 @@ function show(over: Partial<PullRequest>) {
   const wrap = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
-  return render(<PrRow pr={{ ...PR_FIXTURES[0], ...over }} />, { wrapper: wrap });
+  return render(<PrRow now={new Date()} pr={{ ...PR_FIXTURES[0], ...over }} />, { wrapper: wrap });
 }
 
 /// `prState` has six states and conveyed them through a coloured icon

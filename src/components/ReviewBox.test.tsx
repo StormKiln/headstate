@@ -1,11 +1,22 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReviewBox } from "./ReviewBox";
+import { settle } from "../test/settle";
+import { prDraftKey, usePrDrafts } from "../store/prDrafts";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // The draft outlives the box by design (#2141), so it would outlive a test.
+  usePrDrafts.setState(usePrDrafts.getInitialState());
+});
+
+/// A send that never confirms: these tests are about the click, not about
+/// what the box does with a confirmation (#2133).
+const posts = () => vi.fn(() => Promise.resolve(false));
 
 const base = {
-  onSubmit: vi.fn(),
+  draftKey: prDraftKey(0, "octocat/hello-world", 42),
+  onSubmit: posts(),
   busy: null,
   viewer: "octocat",
   author: "someone-else",
@@ -13,7 +24,7 @@ const base = {
 
 describe("ReviewBox", () => {
   it("offers all three verdicts on someone else's pull request", () => {
-    render(<ReviewBox {...base} onSubmit={vi.fn()} />);
+    render(<ReviewBox {...base} onSubmit={posts()} />);
     expect(screen.getByRole("button", { name: /approve/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /request changes/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^comment$/i })).toBeTruthy();
@@ -23,7 +34,7 @@ describe("ReviewBox", () => {
   // surfacing a GraphQL refusal after the click is strictly worse than
   // saying so up front.
   it("does not offer to approve your own pull request", () => {
-    render(<ReviewBox {...base} onSubmit={vi.fn()} viewer="octocat" author="octocat" />);
+    render(<ReviewBox {...base} onSubmit={posts()} viewer="octocat" author="octocat" />);
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     // Commenting on your own PR is fine, so that stays.
     expect(screen.getByRole("button", { name: /^comment$/i })).toBeTruthy();
@@ -32,21 +43,22 @@ describe("ReviewBox", () => {
   // "We could not ask" is not "it is yours". If the viewer is unknown the
   // safe reading is that it might not be, so the button stays.
   it("still offers approve when the viewer is unknown", () => {
-    render(<ReviewBox {...base} onSubmit={vi.fn()} viewer={undefined} author="octocat" />);
+    render(<ReviewBox {...base} onSubmit={posts()} viewer={undefined} author="octocat" />);
     expect(screen.getByRole("button", { name: /approve/i })).toBeTruthy();
   });
 
-  it("approves with no body, which GitHub allows", () => {
-    const onSubmit = vi.fn();
+  it("approves with no body, which GitHub allows", async () => {
+    const onSubmit = posts();
     render(<ReviewBox {...base} onSubmit={onSubmit} />);
     fireEvent.click(screen.getByRole("button", { name: /approve/i }));
     expect(onSubmit).toHaveBeenCalledWith("approve", "");
+    await settle();
   });
 
   // GitHub refuses these two without a body. Blocking here means the
   // user learns it before a round-trip, not after.
   it("blocks request-changes until there is a comment", () => {
-    const onSubmit = vi.fn();
+    const onSubmit = posts();
     render(<ReviewBox {...base} onSubmit={onSubmit} />);
     const btn = screen.getByRole("button", { name: /request changes/i });
     expect(btn).toHaveProperty("disabled", true);
@@ -54,17 +66,18 @@ describe("ReviewBox", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it("enables request-changes once a comment is typed", () => {
-    const onSubmit = vi.fn();
+  it("enables request-changes once a comment is typed", async () => {
+    const onSubmit = posts();
     render(<ReviewBox {...base} onSubmit={onSubmit} />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "needs work" } });
     fireEvent.click(screen.getByRole("button", { name: /request changes/i }));
     expect(onSubmit).toHaveBeenCalledWith("request_changes", "needs work");
+    await settle();
   });
 
   // Whitespace is not a comment.
   it("treats a whitespace-only comment as empty", () => {
-    const onSubmit = vi.fn();
+    const onSubmit = posts();
     render(<ReviewBox {...base} onSubmit={onSubmit} />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "   \n  " } });
     expect(screen.getByRole("button", { name: /request changes/i })).toHaveProperty(
@@ -75,7 +88,7 @@ describe("ReviewBox", () => {
   });
 
   it("disables every verdict while one is in flight", () => {
-    render(<ReviewBox {...base} onSubmit={vi.fn()} busy="approve" />);
+    render(<ReviewBox {...base} onSubmit={posts()} busy="approve" />);
     expect(screen.getByRole("button", { name: /request changes/i })).toHaveProperty(
       "disabled",
       true,

@@ -57,6 +57,7 @@ import { ClaudeMdPage } from "./components/ClaudeMdPage";
 import { ClaudeCodePage } from "./components/ClaudeCodePage";
 import { ClaudeCodeSidebar } from "./components/ClaudeCodeSidebar";
 import { RepoPickerSidebar } from "./components/RepoPickerSidebar";
+import { noBranchesReason, notBrowsableReason } from "./lib/repoOverview";
 import { RepositoriesPage } from "./components/RepositoriesPage";
 import { DockerPage } from "./components/DockerPage";
 import { DockerSidebar } from "./components/DockerSidebar";
@@ -108,12 +109,11 @@ const SystemHealthPage = lazy(() =>
 /// The trap #921 names, restated because it is what makes this line easy to
 /// get wrong: `App.lazy.test.tsx` reads `App.tsx?raw` and checks the SOURCE
 /// SHAPE of this table, so a new charting route omitted from its `it.each`
-/// list sails through CI while silently regressing the bundle. There is no
-/// bundle-size gate to catch it -- `vite.config.ts` has no `manualChunks`,
-/// by documented choice. The entry was added in the same change as this
-/// line, and the claim was verified on the build output rather than
-/// inferred: `VITE_TARGET=mobile yarn build`, then `grep -c recharts` over
-/// each chunk.
+/// list passes here while regressing the bundle, until
+/// `scripts/check-launch-size.py` measures the build in CI (#2143). The
+/// entry was added in the same change as this line, and the claim was
+/// verified on the build output rather than inferred: `VITE_TARGET=mobile
+/// yarn build`, then `grep -c recharts` over each chunk.
 ///
 /// Note that the SESSIONS page (#917) is deliberately NOT lazy while this
 /// one is. They are different destinations behind one view id, and the
@@ -206,6 +206,8 @@ export default function App() {
   }, [gitlabViewer]);
   const {
     data: prs = [],
+    // The same field without the default: absent is not empty (#2134).
+    data: authoredRows,
     staleSecs: authoredStaleSecs,
     savedOwner: authoredSavedOwner,
     isLoading,
@@ -215,17 +217,17 @@ export default function App() {
     dataUpdatedAt,
   } = usePullRequests(githubEnabled);
   const filters = useActiveFilters();
-  const {
-    view: storedView,
-    selectedPr,
-    selectPr,
-    clearChecked,
-    applyPreset,
-    // Which of the Claude Code view's two pages is showing. Read here
-    // rather than inside a page because the SPLIT is the route: sessions
-    // and overview get different wrappers and only one of them is lazy.
-    claudePage,
-  } = useFilters();
+  // Field by field, never the whole store: the shell re-rendered for every
+  // cursor move and every ticked row (#2142).
+  const storedView = useFilters((s) => s.view);
+  const selectedPr = useFilters((s) => s.selectedPr);
+  const selectPr = useFilters((s) => s.selectPr);
+  const clearChecked = useFilters((s) => s.clearChecked);
+  const applyPreset = useFilters((s) => s.applyPreset);
+  // Which of the Claude Code view's two pages is showing. Read here
+  // rather than inside a page because the SPLIT is the route: sessions
+  // and overview get different wrappers and only one of them is lazy.
+  const claudePage = useFilters((s) => s.claudePage);
   const isMobile = useIsMobile();
   const { prefs } = useUiPrefs();
   const measurementEnabled = useMeasurementsEnabled();
@@ -383,6 +385,13 @@ export default function App() {
     ? (reviewingError ? sourceBanner(errorMessage(reviewingErr), reviewingNotAsked, reviewingTokenRejected) : null)
     : isError ? sourceBanner(authoredErrorText, authoredNotAsked)
     : pollError !== null ? sourceBanner(pollError, false) : null;
+  // Whether the GitHub list on screen was MEASURED (#2134). Loading or
+  // failed, it is an empty array all the same, and the strip and sidebar
+  // read that as "Nothing blocked on you" and "All repositories 0". A poll
+  // failure over an empty list counts too, as it does for `unreachable`.
+  const githubKnown = view === "to-review"
+    ? reviewingQuery.data !== undefined && !reviewingError && !(reviewingReceipt.phase === "failed" && reviewing.length === 0)
+    : authoredRows !== undefined && !isError && !(pollError !== null && prs.length === 0);
   const githubCoverage = githubReceipt.coverage ?? "unknown";
   // "No ticket" (#2046) needs the Jira index, so it is applied here rather
   // than in `applyFilters`, to My PRs only, and only while Settings › Jira
@@ -396,7 +405,11 @@ export default function App() {
   // A cursor past the end of a newly-filtered list points at nothing.
   // Clamping here rather than in the key handler means it is correct for
   // rendering too, not just for the next key press.
-  const { cursor, setCursor } = useFilters();
+  //
+  // Subscribes to whether it IS past the end, not to where it is, so
+  // `j`/`k` does not re-render the shell (#2142).
+  const cursorPastEnd = useFilters((s) => s.cursor !== null && s.cursor >= visible.length);
+  const setCursor = useFilters((s) => s.setCursor);
   useEffect(() => {
     // Only while My PRs owns the cursor (#953). Another view's list is
     // a different length, and clamping its cursor against `visible` --
@@ -405,10 +418,10 @@ export default function App() {
     // when there are none. The owning view does its own clamping;
     // `nextCursor` is the shared rule.
     if (selection !== "github" || activeRowCursor() !== null) return;
-    if (cursor !== null && cursor >= visible.length) {
+    if (cursorPastEnd) {
       setCursor(visible.length > 0 ? visible.length - 1 : null);
     }
-  }, [cursor, visible.length, setCursor, selection]);
+  }, [cursorPastEnd, visible.length, setCursor, selection]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -566,7 +579,7 @@ export default function App() {
       // What it holds instead is the view's own two pages, exactly as
       // `SystemHealthSidebar` holds the machine's classes.
       <ClaudeCodeSidebar viewCounts={{ "to-review": reviewingCount }} />
-    ) : view === "packages" || view === "claude-md" || view === "repositories" ? (
+    ) : view === "packages" || view === "claude-md" || view === "repositories" || view === "branches" ? (
       // The SAME list, not a second one (#1030). `RepoPickerSidebar` is
       // already "a plain repository list, for views whose only axis is
       // 'which repo'", and the browser's only axis is which repo -- the
@@ -581,11 +594,15 @@ export default function App() {
       // one that drifts -- and it would re-ship #846 with a component
       // whose empty copy is a diagnosis naming the user's settings.
       //
-      // `allLabel` for the Repositories view ALONE (#1043). All three
+      // Branches uses it too (#2132). It had `WorktreeSidebar`, which lists
+      // only repositories with a removable worktree, so one with just a
+      // main checkout had no row and its branches could not be reached.
+      //
+      // `allLabel` for the Repositories view ALONE (#1043). All of these
       // views render something when no repository is selected, but only
       // this one renders a page there -- the All Repositories overview,
       // which answers "which of my repositories is behind its remote"
-      // before any repository is chosen. Packages and CLAUDE.md render a
+      // before any repository is chosen. The others render a
       // one-line prompt, and a permanently selected row leading to a
       // prompt would announce an empty view as somewhere the user is.
       //
@@ -595,7 +612,9 @@ export default function App() {
       <RepoPickerSidebar
         reviewingCount={reviewingCount}
         allLabel={view === "repositories" ? "All Repositories" : undefined}
-        browsing={view === "repositories"}
+        unavailable={
+          view === "repositories" ? notBrowsableReason : view === "branches" ? noBranchesReason : undefined
+        }
       />
     ) : view === "artifacts" ? (
       <ArtifactSidebar reviewingCount={reviewingCount} />
@@ -603,17 +622,14 @@ export default function App() {
       <JiraSidebar viewCounts={{ "to-review": reviewingCount }} />
     ) : view === "docker" ? (
       <DockerSidebar viewCounts={{ "to-review": reviewingCount }} />
-    ) : view === "worktrees" || view === "branches" ? (
-      // Same repository list: Branches acts on the same checkouts
-      // Worktrees does, so a second sidebar would be the same rows
-      // under a different name.
+    ) : view === "worktrees" ? (
       <WorktreeSidebar viewCounts={{ "to-review": reviewingCount }} />
     ) : (
       // My PRs, and any future view that falls through. The repo rows
       // are a live filter here -- this is the view they were always
       // about.
-      selection === "github" ? <RepoSidebar prs={source} viewCounts={{ "to-review": reviewingCount }} />
-        : <SourceRepoSidebar github={source} gitlab={gitlabQueue.rows ?? []} selection={selection} viewCounts={{ "to-review": reviewingCount }} />
+      selection === "github" ? <RepoSidebar prs={source} known={githubKnown} viewCounts={{ "to-review": reviewingCount }} />
+        : <SourceRepoSidebar github={source} gitlab={gitlabQueue.rows ?? []} selection={selection} known={(selection === "gitlab" || githubKnown) && gitlabQueue.rows != null && !gitlabQueue.error} viewCounts={{ "to-review": reviewingCount }} />
     );
 
   const githubOverview = <>
@@ -652,6 +668,7 @@ export default function App() {
             {view === "my-prs" ? (
               <PrioritiesStrip
                 prs={scopedForStrip}
+                known={githubKnown}
                 onOpen={(pr) => selectPr(prIdentity(pr))}
               />
             ) : null}

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { useRepoUpstreams, useWorktrees } from "@/api/hooks";
 import { QueryError } from "@/components/QueryError";
 import { errorMessage } from "@/lib/queryErrorMessage";
@@ -7,6 +7,7 @@ import type { RepoCurrency, RepoOverviewRow } from "@/lib/repoOverview";
 import { upstreamReasonAged, upstreamToneAged } from "@/lib/worktrees";
 import { UpdateAllButton } from "@/components/UpdateAllButton";
 import { SavedScanNotice } from "@/components/SavedScanNotice";
+import { useIsMobile } from "@/lib/useIsMobile";
 import type { WorktreeRepo } from "@/types/pr";
 
 /// The All Repositories overview: one row per repository, each saying how
@@ -76,7 +77,13 @@ import type { WorktreeRepo } from "@/types/pr";
 /// without the network call this table is not making. Polling a
 /// multi-second scan to observe changes it cannot see is cost with no
 /// information behind it.
+///
+/// # On a phone it is a list, not a table (#2137)
+///
+/// Four columns do not fit 390px: the page scrolled sideways and cut the
+/// Status column, the reason to open it. Each row stacks there instead.
 export function AllRepositoriesTable() {
+  const isMobile = useIsMobile();
   // `isError` and `refetch` as well as the data (#846). A partial scan is
   // stated once, by the sidebar's `PartialScanNotice` beside this table
   // (#1028), not repeated above it.
@@ -195,6 +202,20 @@ export function AllRepositoriesTable() {
           time the button is pressed, and it is a reason to OFFER the
           action, never the basis for performing it. */}
       <UpdateAllButton count={rows.length} expectedPaths={rows.map((row) => row.path)} />
+      {isMobile ? (
+        <ul aria-label="Repositories" className="text-sm">
+          {rows.map((row) => (
+            <StackedRow key={row.path} name={row.name} branch={row.branch}>
+              <div>
+                <UpstreamCell row={row} />
+              </div>
+              <div className="break-words text-xs text-[#8b949e]">
+                Compared against <DefaultRef row={row} />
+              </div>
+            </StackedRow>
+          ))}
+        </ul>
+      ) : (
       <table className="w-full border-collapse text-sm">
         <caption className="sr-only">
           Every repository found in the scanned folders, and how its main checkout stands against
@@ -222,6 +243,7 @@ export function AllRepositoriesTable() {
           ))}
         </tbody>
       </table>
+      )}
     </div>
   );
 }
@@ -241,6 +263,19 @@ function SavedRepositories({
   stale: boolean;
 }) {
   const rows = repoOverviewRows(repos);
+  const isMobile = useIsMobile();
+  if (isMobile) {
+    return (
+      <div className="py-4">
+        <SavedScanNotice ageSecs={ageSecs} stale={stale} />
+        <ul aria-label="Repositories from the last scan" className="mt-3 text-sm">
+          {rows.map((row) => (
+            <StackedRow key={row.path} name={row.name} branch={row.branch} />
+          ))}
+        </ul>
+      </div>
+    );
+  }
   return (
     <div className="p-4">
       <SavedScanNotice ageSecs={ageSecs} stale={stale} />
@@ -302,6 +337,47 @@ function RepoCurrencySummary({ currency }: { currency: RepoCurrency }) {
   );
 }
 
+/// One repository on a phone (#2137): name and branch, then whatever the
+/// caller knows about it, each on its own line.
+///
+/// The name wraps rather than truncating, because a phone has no hover to
+/// read the rest from; the branch, which can be far longer, gives way first.
+function StackedRow({
+  name,
+  branch,
+  children,
+}: {
+  name: string;
+  branch: string | null;
+  children?: ReactNode;
+}) {
+  return (
+    <li className="flex flex-col gap-1 border-b border-[#21262d] py-2">
+      <div className="flex items-baseline gap-3">
+        <span className="max-w-[70%] shrink-0 break-words font-mono text-[#e6edf3]">{name}</span>
+        <span className="ml-auto min-w-0 truncate text-xs text-[#8b949e]">
+          {branch ?? <span className="italic">detached</span>}
+        </span>
+      </div>
+      {children}
+    </li>
+  );
+}
+
+/// The ref a row was compared against, shared by both layouts.
+///
+/// Never the string `origin/main` when the field is absent. That hardcode
+/// is wrong for over 10% of the repositories on the reporting machine, and
+/// inventing it here would be a confident answer about which branch was
+/// compared (#1026).
+function DefaultRef({ row }: { row: RepoOverviewRow }) {
+  return row.defaultRef !== null ? (
+    <span className="font-mono">{row.defaultRef}</span>
+  ) : (
+    <span className="italic">could not resolve</span>
+  );
+}
+
 /// One repository.
 ///
 /// The Worktrees first row renders seven things and this summarises three
@@ -320,12 +396,8 @@ function RepoRow({ row }: { row: RepoOverviewRow }) {
             there is nothing to name. */}
         {row.branch ?? <span className="italic">detached</span>}
       </td>
-      <td className="px-4 py-2 font-mono text-xs text-[#8b949e]">
-        {/* Never the string `origin/main` when the field is absent. That
-            hardcode is wrong for over 10% of the repositories on the
-            reporting machine, and inventing it here would be a confident
-            answer about which branch was compared (#1026). */}
-        {row.defaultRef ?? <span className="font-sans italic">could not resolve</span>}
+      <td className="px-4 py-2 text-xs text-[#8b949e]">
+        <DefaultRef row={row} />
       </td>
       <td className="px-4 py-2">
         <UpstreamCell row={row} />

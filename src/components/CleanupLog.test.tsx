@@ -6,9 +6,10 @@ const runFn = vi.hoisted(() => vi.fn(() => Promise.resolve([] as LedgerEntry[]))
 // `loading` is new (#852): the component exposed `isLoading` from the hook
 // and never destructured it, so the initial load rendered the empty state's
 // DIAGNOSIS -- and this harness had no way to reach that render at all.
-const state = vi.hoisted(() => ({ entries: [] as LedgerEntry[], loading: false }));
+const state = vi.hoisted(() => ({ entries: [] as LedgerEntry[], loading: false, mobile: false }));
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("../lib/useIsMobile", () => ({ useIsMobile: () => state.mobile }));
 vi.mock("../api/hooks", () => ({
   useCleanupLog: () => ({
     entries: state.entries,
@@ -34,6 +35,7 @@ beforeEach(() => {
   runFn.mockClear();
   state.entries = [];
   state.loading = false;
+  state.mobile = false;
 });
 
 describe("CleanupLog", () => {
@@ -164,7 +166,7 @@ describe("CleanupLog", () => {
   /// Asserted on the CLASSES and the `title`, not on geometry: jsdom applies
   /// no stylesheets, so a layout assertion here could only ever check what
   /// the markup declares. `WorktreesPage:238`'s three-part remedy is the
-  /// model -- `min-w-0 flex-auto truncate` on the advisory, the full text in
+  /// model -- `min-w-0 flex-initial truncate` on the advisory, the full text in
   /// `title`, and `overflow-hidden` on the container.
   describe("a row whose reason is long", () => {
     /// `acme/` is one of the synthetic owners `scripts/check-privacy.sh`
@@ -190,16 +192,41 @@ describe("CleanupLog", () => {
       expect(reason.className).not.toContain("shrink-0");
     });
 
-    /// `flex-auto`, not `flex-1`, for `WorktreesPage`'s reason: `flex-1` is
-    /// `flex: 1 1 0%` and would give the reason an equal share of the row
-    /// however short it is, leaving a two-word refusal in a half-row of
-    /// whitespace.
-    it("sizes the reason from its content rather than claiming half the row", () => {
+    /// `flex-initial`: it may shrink but not GROW. `flex-1` would give the
+    /// reason an equal share of the row however short it is, and `flex-auto`
+    /// took half the row's spare width while the path was cut (#2151, the
+    /// worktree row's #2136).
+    it("sizes the reason from its content and takes no spare width", () => {
       state.entries = [refused()];
       render(<CleanupLog />);
       const reason = screen.getByText(/Device or resource busy/);
-      expect(reason.className).toContain("flex-auto");
-      expect(reason.className).not.toMatch(/\bflex-1\b/);
+      expect(reason.classList.contains("flex-initial")).toBe(true);
+      expect(reason.className).not.toMatch(/\bflex-(1|auto)\b/);
+    });
+
+    /// `flex-1` has a basis of 0, so under a reason longer than the row the
+    /// target measured exactly 0px at 1280px (#2151).
+    it("gives the target a floor the reason cannot take", () => {
+      state.entries = [refused()];
+      render(<CleanupLog />);
+      const target = screen.getByText(refused().target);
+      expect(target.classList.contains("min-w-48")).toBe(true);
+      expect(target.classList.contains("flex-1")).toBe(true);
+    });
+
+    /// At 390px the pill, age and size fill the line, so both variable cells
+    /// measured 0px. A touch screen has no tooltip, so neither may clip.
+    it("gives the target and the reason a full line each on the phone", () => {
+      state.mobile = true;
+      state.entries = [refused()];
+      render(<CleanupLog />);
+      const target = screen.getByText(refused().target);
+      const reason = screen.getByText(/Device or resource busy/);
+      expect(target.closest("li")?.classList.contains("flex-wrap")).toBe(true);
+      for (const cell of [target, reason]) {
+        expect(cell.classList.contains("basis-full")).toBe(true);
+        expect(cell.classList.contains("truncate")).toBe(false);
+      }
     });
 
     /// The tooltip is the ONLY place the truncated tail survives, so it has

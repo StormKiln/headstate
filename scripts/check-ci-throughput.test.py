@@ -51,6 +51,19 @@ class Throughput(unittest.TestCase):
         for command in ['make deny','cargo deny check','yarn npm audit']:
             self.assertIn(command,self.jobs['supply-chain'])
 
+    def test_source_guards_and_their_tests_run_in_lint_static(self):
+        # Whole lines, so a commented-out command does not count (#2150,
+        # #2155).
+        lines = {line.strip() for line in self.jobs['lint-static'].splitlines()}
+        for command in ['python3 scripts/check-privacy.test.py','./scripts/check-privacy.sh',
+                        'python3 scripts/check-mobile-gate.test.py','python3 scripts/check-mobile-gate.py',
+                        'python3 scripts/check-focus-css.test.py','./scripts/check-focus-css.sh',
+                        'python3 scripts/check-shell-lock.test.py','python3 scripts/check-shell-lock.py',
+                        'python3 scripts/check-toolchain-pins.test.py','python3 scripts/check-toolchain-pins.py',
+                        'python3 scripts/check-lockfile-agreement.test.py','python3 scripts/check-lockfile-agreement.py',
+                        'python3 scripts/check-issue-templates.test.py','python3 scripts/check-issue-templates.py']:
+            self.assertIn(command,lines)
+
     def test_setup_defaults_preserve_existing_consumers(self):
         setup = (ROOT / '.github/actions/setup/action.yml').read_text()
         self.assertIn("  node:\n    description: Install pinned Node and immutable Yarn dependencies\n    default: 'true'",setup)

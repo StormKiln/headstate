@@ -8,7 +8,7 @@ import { useDetailSourceGeneration, detailSourceGeneration, beginDetailRead, det
 import { reconcileReviewDetail, submitBoundReview, reviewReadGeneration, reviewAccountGeneration } from "./reviewOperations";
 import { useTranscriptWatch } from "./useTranscriptWatch";
 import { DetailPollBackoff } from "./detailPolling";
-import { type QueryClient, QueryClientContext, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, type UseQueryResult, QueryClientContext, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { type View, useFilters } from "../store/filters";
 import { listen, type UnlistenFn } from "./transport";
@@ -1121,14 +1121,16 @@ function artifactMeasurements(qc: QueryClient, repo: string, allowStale = false)
 
 export function useArtifactSizes(artifacts: Artifact[], enabled: boolean) {
   const qc = useQueryClient();
-  const byRepo = new Map<string, string[]>();
-  for (const a of artifacts) {
-    const list = byRepo.get(a.repo_path) ?? [];
-    list.push(a.path);
-    byRepo.set(a.repo_path, list);
-  }
-  const groups = [...byRepo.entries()].sort(([a], [b]) => a.localeCompare(b));
-  const results = useQueries({
+  const groups = useMemo(() => {
+    const byRepo = new Map<string, string[]>();
+    for (const a of artifacts) {
+      const list = byRepo.get(a.repo_path) ?? [];
+      list.push(a.path);
+      byRepo.set(a.repo_path, list);
+    }
+    return [...byRepo.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [artifacts]);
+  return useQueries({
     queries: groups.map(([repo, members], i) => {
       const paths = [...new Set(members)].sort();
       const key = ["artifact-sizes", repo, paths];
@@ -1168,40 +1170,44 @@ export function useArtifactSizes(artifacts: Artifact[], enabled: boolean) {
         retry: false,
       };
     }),
+    // `combine` with a stable identity, so the maps are rebuilt only when a
+    // measurement changes. Built in the render body they were new on every
+    // render, and the page's sort over them never hit its memo (#2144).
+    combine: useCallback((results: UseQueryResult<ArtifactMeasurement[]>[]) => {
+      const sizes = new Map<string, number>();
+      const ages = new Map<string, number>();
+      for (const [index, result] of results.entries()) {
+        const [repo, paths] = groups[index];
+        const retained = artifactMeasurements(qc, repo, true);
+        const rows = result.data ?? paths.flatMap((path) => retained.has(path) ? [retained.get(path)!] : []);
+        for (const [path, bytes, age] of rows) {
+          if (bytes !== null) sizes.set(path, bytes);
+          if (age !== null) ages.set(path, age);
+        }
+      }
+      return {
+        sizes,
+        ages,
+        /// How many repositories have not answered yet -- the number that
+        /// makes a partially-filled page legible rather than broken.
+        pending: results.filter((r) => r.isFetching).length,
+        total: results.length,
+        /// How many batches FAILED outright (#956).
+        ///
+        /// Counted separately from `pending`, because a failed batch leaves
+        /// `pending` and never comes back: a caller that only watches
+        /// `pending` sees the number fall to zero and concludes everything was
+        /// measured. #769 is the shape of that mistake -- silence read as
+        /// success. Copied from `useAllWorktreeSizes`, whose comment has said
+        /// exactly this for longer than this hook has been wrong.
+        ///
+        /// `size_artifacts` genuinely rejects: it `map_err`s a semaphore
+        /// acquire and then runs inside `spawn_blocking`, whose join can fail.
+        /// With `retry: false` reasoning nearby, one rejection is final.
+        failed: results.filter((r) => r.isError || r.data?.some(([, bytes, , incomplete]) => bytes === null || incomplete)).length,
+      };
+    }, [groups, qc]),
   });
-
-  const sizes = new Map<string, number>();
-  const ages = new Map<string, number>();
-  for (const [index, result] of results.entries()) {
-    const [repo, paths] = groups[index];
-    const retained = artifactMeasurements(qc, repo, true);
-    const rows = result.data ?? paths.flatMap((path) => retained.has(path) ? [retained.get(path)!] : []);
-    for (const [path, bytes, age] of rows) {
-      if (bytes !== null) sizes.set(path, bytes);
-      if (age !== null) ages.set(path, age);
-    }
-  }
-  return {
-    sizes,
-    ages,
-    /// How many repositories have not answered yet -- the number that
-    /// makes a partially-filled page legible rather than broken.
-    pending: results.filter((r) => r.isFetching).length,
-    total: results.length,
-    /// How many batches FAILED outright (#956).
-    ///
-    /// Counted separately from `pending`, because a failed batch leaves
-    /// `pending` and never comes back: a caller that only watches
-    /// `pending` sees the number fall to zero and concludes everything was
-    /// measured. #769 is the shape of that mistake -- silence read as
-    /// success. Copied from `useAllWorktreeSizes`, whose comment has said
-    /// exactly this for longer than this hook has been wrong.
-    ///
-    /// `size_artifacts` genuinely rejects: it `map_err`s a semaphore
-    /// acquire and then runs inside `spawn_blocking`, whose join can fail.
-    /// With `retry: false` reasoning nearby, one rejection is final.
-    failed: results.filter((r) => r.isError || r.data?.some(([, bytes, , incomplete]) => bytes === null || incomplete)).length,
-  };
 }
 
 /// Remove artifact directories.
@@ -2158,12 +2164,18 @@ export function useClaudeSessionsForPrQuery(query: string, enabled: boolean): Pr
 
   // Derived during render rather than stored, so there is no effect
   // writing state and no frame where the two disagree.
-  // Disabled is "off", not "loading": nothing was asked, and a lookup
-  // that will never run must not render as one in flight (#1042).
-  if (live === null || !enabled) return { state: "off" };
-  if (lookup.isError) return { state: "failed", ref, error: prLookupError(lookup.error) };
-  if (lookup.data === undefined) return { state: "loading", ref };
-  return { state: "done", ref, ...matchPrLinks(lookup.data, live) };
+  //
+  // Memoised on what it is derived from (#2144): a fresh object each render
+  // re-ran the page's filter over every session, on every scroll event.
+  const { isError, error, data } = lookup;
+  return useMemo((): PrQueryState => {
+    // Disabled is "off", not "loading": nothing was asked, and a lookup
+    // that will never run must not render as one in flight (#1042).
+    if (live === null || !enabled) return { state: "off" };
+    if (isError) return { state: "failed", ref, error: prLookupError(error) };
+    if (data === undefined) return { state: "loading", ref };
+    return { state: "done", ref, ...matchPrLinks(data, live) };
+  }, [live, enabled, ref, isError, error, data]);
 }
 
 export function useClaudeSessions(enabled: boolean) {

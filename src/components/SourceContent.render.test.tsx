@@ -1,6 +1,7 @@
 import { memo, useSyncExternalStore } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { SourceRefreshState, type SourceStatus } from "../api/sourceRefresh";
 import type { PullRequest } from "../types/pr";
 const counts = vi.hoisted(() => ({ markdown: 0 }));
@@ -10,6 +11,9 @@ vi.mock("react-markdown", async original => {
 });
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 import { Markdown } from "./Markdown";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 afterEach(cleanup);
 it("updates source status while stable loaded prose renders once", () => {
   counts.markdown = 0;

@@ -81,7 +81,7 @@ export function CourtStrip({
         onClick={() => onSelect("mine")}
         className="text-sm font-semibold text-[#ff7b72] hover:underline"
       >
-        {mine.length} needs you
+        {mine.length} {mine.length === 1 ? "needs" : "need"} you
       </button>
       {theirs.length > 0 ? (
         <button

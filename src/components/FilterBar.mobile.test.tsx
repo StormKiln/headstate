@@ -1,7 +1,8 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stubViewport } from "@/test-utils";
 import { activeFilterCount } from "@/lib/derive";
+import { useFilters } from "@/store/filters";
 import { FilterBar } from "./FilterBar";
 
 /// The bar holds nine controls. On a desktop that is one `flex-wrap`
@@ -12,6 +13,13 @@ import { FilterBar } from "./FilterBar";
 
 afterEach(() => {
   stubViewport(null);
+});
+
+// A filter set, so "Clear filters" is among the controls (#2139).
+beforeEach(() => useFilters.getState().setFilter("draftsOnly", true));
+afterEach(() => {
+  cleanup();
+  useFilters.getState().reset();
 });
 
 function renderBar() {
