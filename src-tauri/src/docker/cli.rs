@@ -6,14 +6,22 @@
 //! `--format '{{json .}}'` gives structured output with no dependency.
 
 use super::model::DockerState;
+use crate::subprocess::{self, OnExpiry};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 /// Docker calls are bounded, like every other subprocess here. A daemon
 /// mid-restart can leave the CLI waiting indefinitely, and a wedged view
 /// is exactly what this feature exists to help with.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The ceiling for a command that CHANGES something.
+///
+/// Removing a large image, clearing months of build cache and restarting
+/// the engine all legitimately outlast a read. Giving up on one does not
+/// undo it: the daemon carries on, so stopping early only loses the
+/// answer.
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Where Docker installs beyond `PATH`.
 ///
@@ -94,14 +102,23 @@ pub fn find_docker_with(
     None
 }
 
-/// Run a docker subcommand, bounded.
+/// Run a docker subcommand that READS, bounded.
 ///
 /// Returns stderr on failure rather than a summary: `docker rmi`'s
 /// refusal names the container holding the image, which is the useful
 /// part.
 pub fn docker(args: &[&str]) -> Result<String, String> {
-    let bin = find_docker().ok_or_else(|| "docker was not found".to_string())?;
-    run_bounded(&bin, args)
+    run_bounded(&binary()?, args, Kind::Read, CALL_TIMEOUT)
+}
+
+/// Run a docker subcommand that CHANGES something, under the longer
+/// [`CHANGE_TIMEOUT`].
+pub fn docker_change(args: &[&str]) -> Result<String, String> {
+    run_bounded(&binary()?, args, Kind::Change, CHANGE_TIMEOUT)
+}
+
+fn binary() -> Result<PathBuf, String> {
+    find_docker().ok_or_else(|| "docker was not found".to_string())
 }
 
 /// Run a specific docker binary, bounded.
@@ -113,45 +130,43 @@ pub fn docker(args: &[&str]) -> Result<String, String> {
 /// fail on ubuntu CI while passing locally.
 #[cfg(all(test, unix))]
 pub(crate) fn docker_at(bin: &Path, args: &[&str]) -> Result<String, String> {
-    run_bounded(bin, args)
+    run_bounded(bin, args, Kind::Read, CALL_TIMEOUT)
 }
 
-fn run_bounded(bin: &Path, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new(bin)
-        .args(args)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Read,
+    Change,
+}
+
+fn run_bounded(bin: &Path, args: &[&str], kind: Kind, limit: Duration) -> Result<String, String> {
+    let mut cmd = subprocess::background(bin);
+    cmd.args(args)
         // `docker` is a real binary in the installs seen here, but it is
         // a wrapper SCRIPT in others (Docker Desktop's shim, Rancher,
         // Colima), and a script has to find its own interpreter from the
         // child's PATH. Applied for the same reason as the package
         // tools, so this does not have to be rediscovered per installer.
-        .env("PATH", crate::packages::tools::child_path(bin))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    // Poll rather than block: `wait_timeout` would be another dependency
-    // for one call site, and the granularity here is irrelevant against a
-    // 20s ceiling.
-    let deadline = std::time::Instant::now() + CALL_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                return Err(format!(
-                    "docker did not respond within {}s",
-                    CALL_TIMEOUT.as_secs()
-                ));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        .env("PATH", crate::packages::tools::child_path(bin));
+    // `desktop start` starts the engine the user asked for: stopping
+    // everything the command started would stop that too.
+    let on_expiry = match kind {
+        Kind::Read => OnExpiry::KillTree,
+        Kind::Change => OnExpiry::KillChild,
+    };
+    let out = subprocess::run(cmd, None, limit, on_expiry).map_err(|e| match e {
+        // WE stopped waiting (#1050). For a change, the daemon may well
+        // finish it, so neither "failed" nor "did not respond" is known.
+        subprocess::Failure::Expired(d) => match kind {
+            Kind::Read => format!("docker did not finish within {}s", d.as_secs()),
+            Kind::Change => format!(
+                "Headstate stopped waiting for docker after {}s. Docker may still \
+                 finish this; refresh to check before trying again.",
+                d.as_secs()
+            ),
+        },
+        subprocess::Failure::Io(e) => e.to_string(),
+    })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -249,6 +264,35 @@ mod tests {
             find_docker_with(&[], a.to_str(), want.to_str()),
             Some(want.clone())
         );
+    }
+
+    /// A long image list is more than a pipe holds. Unread, it blocked
+    /// docker on the write until the ceiling killed it, and the page said
+    /// Docker had not responded (#2119).
+    #[cfg(unix)]
+    #[test]
+    fn output_longer_than_a_pipe_is_read_whole() {
+        let t = tempfile::TempDir::new().unwrap();
+        let bin = fake_docker(t.path());
+        std::fs::write(&bin, "#!/bin/sh\nhead -c 400000 /dev/zero | tr '\\0' a\n").unwrap();
+        assert_eq!(docker_at(&bin, &["images"]).unwrap().len(), 400_000);
+    }
+
+    /// Giving up is OUR decision, and for a change it is not a failure:
+    /// the daemon may finish it.
+    #[cfg(unix)]
+    #[test]
+    fn giving_up_says_who_stopped_waiting() {
+        let t = tempfile::TempDir::new().unwrap();
+        let bin = fake_docker(t.path());
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let limit = Duration::from_millis(300);
+        let read = run_bounded(&bin, &["images"], Kind::Read, limit).unwrap_err();
+        assert!(read.contains("did not finish"), "{read}");
+        let change = run_bounded(&bin, &["builder", "prune"], Kind::Change, limit).unwrap_err();
+        assert!(change.contains("stopped waiting"), "{change}");
+        assert!(change.contains("may still"), "{change}");
+        assert!(!change.contains("did not respond"), "{change}");
     }
 
     /// Fallback paths must belong to this platform: searching a Windows

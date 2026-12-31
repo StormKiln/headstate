@@ -5,7 +5,7 @@
 //! have shown a 3.48GB opportunity while more than double that sat
 //! untouched.
 
-use super::cli::docker;
+use super::cli::{docker, docker_change};
 use super::parse::parse_size;
 
 /// An orphaned volume: attached to nothing, holding space.
@@ -85,7 +85,7 @@ fn parse_volume_table(out: &str) -> std::collections::HashMap<String, u64> {
 
 /// Remove one volume by name. Never a bulk path.
 pub fn remove_volume(name: &str) -> Result<(), String> {
-    docker(&["volume", "rm", name]).map(|_| ())
+    docker_change(&["volume", "rm", name]).map(|_| ())
 }
 
 /// Clear build cache older than the given duration.
@@ -105,7 +105,7 @@ pub fn prune_build_cache(until: Option<&str>) -> Result<u64, String> {
         args.push("--filter");
         args.push(&filter);
     }
-    let out = docker(&args)?;
+    let out = docker_change(&args)?;
     Ok(parse_reclaimed(&out))
 }
 
@@ -148,7 +148,7 @@ pub fn has_desktop_cli() -> bool {
 /// Start or restart the engine, however this machine runs it.
 fn engine_command(action: &str) -> Result<(), String> {
     if has_desktop_cli() {
-        return docker(&["desktop", action]).map(|_| ());
+        return docker_change(&["desktop", action]).map(|_| ());
     }
 
     // No Desktop CLI. Rather than firing a command that cannot work,

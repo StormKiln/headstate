@@ -157,9 +157,9 @@ async fn signed_in_hosts(program: &std::path::Path, timeout: Duration) -> Option
     use tokio::io::AsyncReadExt;
     #[cfg(all(test, unix))]
     let mut command = super::test_support::command(program)
-        .unwrap_or_else(|| tokio::process::Command::new(program));
+        .unwrap_or_else(|| crate::subprocess::background_async(program));
     #[cfg(not(all(test, unix)))]
-    let mut command = tokio::process::Command::new(program);
+    let mut command = crate::subprocess::background_async(program);
     command
         .args(["auth", "status"])
         .env_remove("GITLAB_HOST")

@@ -4,7 +4,7 @@
 //! a `docker ps`. The listing is fast and should paint immediately, the
 //! way the worktrees view lists first and classifies after (#176).
 
-use super::cli::docker;
+use super::cli::{docker, docker_change};
 use super::model::Image;
 use super::origin::{images_in_use, looks_like_sha, resolve_in_repo};
 use super::parse::images;
@@ -80,7 +80,7 @@ fn resolve_tag(repos: &[PathBuf], tag: &str) -> Option<super::model::Origin> {
 /// answer deletes an image whose work is not actually landed.
 fn default_branch(repo: &Path) -> String {
     let git = |args: &[&str]| -> Option<String> {
-        let o = std::process::Command::new(crate::auth::git_program())
+        let o = crate::subprocess::background(crate::auth::git_program())
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -167,7 +167,7 @@ pub fn remove_image(id: &str) -> Result<(), String> {
     }
     // No `--force`. A refusal means something depends on it, and forcing
     // past that is how a running stack loses its image mid-session.
-    match docker(&["rmi", id]) {
+    match docker_change(&["rmi", id]) {
         Ok(_) => Ok(()),
         // An image carrying several references refuses removal by ID.
         // Remove the REFERENCES instead: the image goes when the last
@@ -209,7 +209,7 @@ fn is_multi_reference(err: &str) -> bool {
 /// sufficient -- the daemon drops the image, and its digests with it,
 /// when the last tag goes.
 fn remove_by_references(id: &str, original: &str) -> Result<(), String> {
-    remove_by_references_with(id, original, &|args| docker(args))
+    remove_by_references_with(id, original, &|args| docker_change(args))
 }
 
 /// The untag path with the docker invocation injected.

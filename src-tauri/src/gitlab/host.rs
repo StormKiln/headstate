@@ -94,9 +94,9 @@ pub fn constrained_command(
 ) -> Result<tokio::process::Command, HostError> {
     #[cfg(all(test, unix))]
     let mut command = super::test_support::command(program)
-        .unwrap_or_else(|| tokio::process::Command::new(program));
+        .unwrap_or_else(|| crate::subprocess::background_async(program));
     #[cfg(not(all(test, unix)))]
-    let mut command = tokio::process::Command::new(program);
+    let mut command = crate::subprocess::background_async(program);
     constrain_command(&mut command, expected_host)?;
     Ok(command)
 }

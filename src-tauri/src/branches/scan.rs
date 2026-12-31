@@ -31,8 +31,11 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::model::{Branch, Deletable, Location, MergedHow};
+use crate::subprocess::{self, OnExpiry};
 use crate::worktrees::scan::git;
 
 /// Matches the worktree classifier. Measured 18.0s serial against
@@ -49,27 +52,49 @@ const WORKERS: usize = 8;
 /// pass.
 const REF_FORMAT: &str = "%(refname:short)\t%(upstream:short)\t%(committerdate:iso8601)\t%(authorname)\t%(objectname:short)\t%(upstream:track)";
 
-/// Spawn a git command, retrying only the SPAWN.
+/// How long one of the calls below may take.
+///
+/// Longer than the 30 s the worktree scan gives a git call: `log -p` over
+/// 5,000 commits is the most expensive thing asked of git here, and one
+/// that merely took a while must still answer.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Run a git command whose output or input is a stream, bounded, retrying
+/// only the SPAWN, and answer its stdout.
 ///
 /// Same reason as `git()`: spawning git intermittently fails with
-/// ENOENT under load. It matters more here than anywhere else, because the
-/// callers below treat a spawn failure as "no patch-ids" -- which
-/// reports every branch as unmerged, quietly, as "nothing is
-/// deletable" rather than as an error.
-fn spawn_git(dir: &Path, args: &[&str], stdin: bool) -> Option<std::process::Child> {
-    use std::process::Stdio;
-    retrying(|| {
-        let mut cmd = std::process::Command::new(crate::auth::git_program());
-        cmd.arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if stdin {
-            cmd.stdin(Stdio::piped());
+/// ENOENT under load. It matters more here than anywhere else, because
+/// "no patch-ids" reads as every branch being unmerged, quietly, as
+/// "nothing is deletable" rather than as an error.
+///
+/// A git that ran and FAILED is that same trap one step later (#2122): a
+/// `log` that dies part-way has still written the patches before it, and
+/// accepting them reports the rest of the mainline as never merged. So
+/// anything but success is an `Err`, whatever was written.
+fn git_stream(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let name = args.first().copied().unwrap_or_default();
+    let input = input.map(Arc::new);
+    #[cfg(test)]
+    let fake = crate::worktrees::scan::fake_git::for_dir(dir);
+    #[cfg(test)]
+    let program = fake.as_deref().unwrap_or(crate::auth::git_program());
+    #[cfg(not(test))]
+    let program = crate::auth::git_program();
+    let out = retrying(|| {
+        let mut cmd = subprocess::background(program);
+        cmd.arg("-C").arg(dir).args(args);
+        match subprocess::run(cmd, input.clone(), STREAM_TIMEOUT, OnExpiry::KillTree) {
+            Err(subprocess::Failure::Io(e)) => Err(e),
+            ran => Ok(ran),
         }
-        cmd.spawn()
     })
+    .ok_or_else(|| format!("could not run git {name} in {}", dir.display()))?
+    .map_err(|e| format!("git {name} {e}"))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {name} failed: {}", said.trim()));
+    }
+    Ok(out.stdout)
 }
 
 /// How many times a spawn is attempted before giving up.
@@ -81,7 +106,7 @@ const SPAWN_ATTEMPTS: usize = 3;
 
 /// Run `attempt` until it succeeds, up to `SPAWN_ATTEMPTS` times.
 ///
-/// Split out from `spawn_git` so the retry itself is testable without
+/// Split out from `git_stream` so the retry itself is testable without
 /// having to provoke a real ENOENT from the kernel, which is exactly
 /// the thing that cannot be summoned on demand.
 fn retrying<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> Option<T> {
@@ -304,105 +329,48 @@ type Mainline = Result<HashSet<String>, String>;
 /// 4.2s for 1729 commits; doing it per branch is what made the naive
 /// version take minutes.
 fn mainline_patch_ids(dir: &Path, default: &str) -> Mainline {
-    use std::io::Write;
-
-    let mut set = HashSet::new();
     let shas = git(dir, &["rev-list", default, "-n", "5000"])
         .map_err(|e| format!("could not list commits on {default}: {e}"))?;
     // A genuinely empty history IS an empty set -- the check ran and
     // found nothing, which is a real answer and not a failure.
     if shas.trim().is_empty() {
-        return Ok(set);
+        return Ok(HashSet::new());
     }
 
-    let Some(mut log) = spawn_git(
+    let patches = git_stream(
         dir,
         &["log", "--stdin", "--no-walk", "-p", "--format=commit %H"],
-        true,
-    ) else {
-        return Err(format!("could not run git log in {}", dir.display()));
-    };
-    if let Some(mut stdin) = log.stdin.take() {
-        let _ = stdin.write_all(shas.as_bytes());
-    }
-    let log_out = log
-        .wait_with_output()
-        .map_err(|e| format!("git log did not complete: {e}"))?;
-
-    let Some(mut pid) = spawn_git(dir, &["patch-id", "--stable"], true) else {
-        return Err(format!("could not run git patch-id in {}", dir.display()));
-    };
-    // Feed stdin from ITS OWN THREAD.
-    //
-    // The obvious form -- `write_all` into stdin, THEN
-    // `wait_with_output` -- deadlocks on a real repository. Verified by
-    // A/B on a 1779-commit history whose `git log -p` is 60MB: the
-    // simple form hung past 90s with no output and no error, the form
-    // below completes the same work in 4.5s. Isolated to this function;
-    // no concurrency involved.
-    //
-    // The mechanism is the classic one: both processes block, us on
-    // writing input and `patch-id` on writing output that nobody is
-    // reading. What I could NOT establish is a byte threshold -- a
-    // synthetic fixture pushing 58MB through the same pipeline does not
-    // reproduce it, so rate and diff shape matter, not volume alone.
-    // That is why there is no unit test here: a fixture that passes
-    // against the broken code would assert nothing. The guard is this
-    // comment plus the shape of the code.
-    //
-    // `batch_contains_patch` in `worktrees::scan` has the simple form
-    // and is fine, because its input is bounded by a merge-base --
-    // measured around 300 commits. Do not copy it here.
-    let writer = {
-        let mut stdin = pid.stdin.take();
-        std::thread::spawn(move || {
-            if let Some(stdin) = stdin.as_mut() {
-                let _ = stdin.write_all(&log_out.stdout);
-            }
-            // Dropping stdin closes the pipe, which is what tells
-            // patch-id there is no more input.
-            drop(stdin);
-        })
-    };
-    let out = pid
-        .wait_with_output()
-        .map_err(|e| format!("git patch-id did not complete: {e}"))?;
-    let _ = writer.join();
-
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(id) = line.split_whitespace().next() {
-            set.insert(id.to_string());
-        }
-    }
-    Ok(set)
+        Some(shas.into_bytes()),
+    )?;
+    // The input is written from its own thread (`subprocess::run`), and
+    // that is load-bearing. Writing it all and THEN reading deadlocks on a
+    // real repository: verified by A/B on a 1779-commit history whose
+    // `git log -p` is 60MB, where the simple form hung past 90s with no
+    // output and no error and the threaded one took 4.5s.
+    let ids = git_stream(dir, &["patch-id", "--stable"], Some(patches))?;
+    Ok(String::from_utf8_lossy(&ids)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect())
 }
 
 /// The patch-id of everything `branch` adds on top of the default.
 fn branch_patch_id(dir: &Path, branch: &str, default: &str) -> Option<String> {
-    use std::io::Write;
-
     let base = git(dir, &["merge-base", branch, default]).ok()?;
     let base = base.trim();
     if base.is_empty() {
         return None;
     }
 
-    let diff = spawn_git(dir, &["diff", base, branch], false)?
-        .wait_with_output()
-        .ok()?;
+    let diff = git_stream(dir, &["diff", base, branch], None).ok()?;
     // An empty diff means there is nothing to compare. Claiming merged
     // on that would greenlight a deletion nothing established.
-    if !diff.status.success() || diff.stdout.is_empty() {
+    if diff.is_empty() {
         return None;
     }
-
-    let mut child = spawn_git(dir, &["patch-id", "--stable"], true)?;
-    child.stdin.take()?.write_all(&diff.stdout).ok()?;
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+    let id = git_stream(dir, &["patch-id", "--stable"], Some(diff)).ok()?;
+    String::from_utf8_lossy(&id)
         .split_whitespace()
         .next()
         .map(str::to_string)
@@ -1207,6 +1175,33 @@ mod tests {
         assert_eq!(b.upstream.as_deref(), Some("origin/shared"));
         // And it is listed once, not twice.
         assert_eq!(out.iter().filter(|x| x.name == "origin/shared").count(), 0);
+    }
+
+    /// A `log` that dies part-way has still written some patches. Taken as
+    /// the whole set, it reported every other squash-merged branch as
+    /// Unmerged (#2122) -- a confident verdict from a failed read.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_dies_part_way_is_not_a_short_mainline() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, repo) = fixture();
+        let real = crate::auth::git_program();
+        let fake = tmp.path().join("fake-git");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n*' log '*) '{0}' \"$@\"; echo 'fatal: bad object' >&2; exit 128;;\nesac\nexec '{0}' \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let default = default_branch(&repo).unwrap();
+        assert!(!mainline_patch_ids(&repo, &default).unwrap().is_empty());
+
+        let _fake = crate::worktrees::scan::fake_git::install(&repo, &fake);
+        let err = mainline_patch_ids(&repo, &default).unwrap_err();
+        assert!(err.contains("bad object"), "{err}");
     }
 
     /// The retry is the fix for the CI failure that stopped v4.6.0,

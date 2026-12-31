@@ -115,14 +115,10 @@ impl Acli {
     }
 
     async fn run(&self, args: &[&str]) -> Result<Output, JiraError> {
-        let mut cmd = tokio::process::Command::new(&self.bin);
+        let mut cmd = crate::subprocess::background_async(&self.bin);
         cmd.args(args)
             .env("PATH", crate::packages::tools::child_path(&self.bin))
-            .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
-        // A background read must not flash a console window on Windows (#1603).
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
         let out = tokio::time::timeout(self.timeout, cmd.output())
             .await
             .map_err(|_| JiraError::TimedOut {

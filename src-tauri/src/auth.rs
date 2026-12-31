@@ -12,7 +12,7 @@
 //! invisible to the `gh` subprocess and the user is told they are not
 //! logged in when they are.
 
-use std::process::{Command, Output};
+use std::process::Output;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -516,7 +516,7 @@ pub fn read_token() -> Result<String, AuthError> {
     let gh = find_gh().ok_or_else(|| AuthError::GhNotFound {
         searched: searched_locations(),
     })?;
-    let out = Command::new(&gh)
+    let out = crate::subprocess::background(&gh)
         .args(["auth", "token"])
         .output()
         .map_err(|e| {

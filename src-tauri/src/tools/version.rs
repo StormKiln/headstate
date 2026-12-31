@@ -202,7 +202,7 @@ pub fn report_all() -> Vec<ToolReport> {
                 return (None, None);
             };
             let path = p.to_string_lossy().to_string();
-            let out = std::process::Command::new(&p).args(args).output().ok();
+            let out = crate::subprocess::background(&p).args(args).output().ok();
             let line = out.and_then(|o| {
                 // Some tools print the version on stderr. Both are read
                 // rather than assuming stdout, because a tool that answers

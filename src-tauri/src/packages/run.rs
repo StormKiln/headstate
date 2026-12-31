@@ -1,6 +1,16 @@
 use super::model::{Ecosystem, EcosystemReport, Outdated, ProjectReport};
 use super::{cargo, detect, swift, terraform, tools, version};
 use std::path::Path;
+use std::time::Duration;
+
+use crate::subprocess::{self, OnExpiry};
+
+/// How long one tool may take to say what is outdated.
+///
+/// These reach a registry, so a slow one is ordinary and a stalled one is
+/// indistinguishable from it until somebody stops waiting. Without a
+/// ceiling nobody did, and the page loaded until quit (#2120).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Whether this project's Yarn is version 1.
 ///
@@ -19,11 +29,12 @@ use std::path::Path;
 /// Unknown counts as NOT version 1: Berry is the default for anything
 /// new, and guessing v1 restores the silent-empty-list failure.
 fn yarn_is_v1(bin: &Path, repo: &Path) -> bool {
-    std::process::Command::new(bin)
+    let mut command = subprocess::background(bin);
+    command
         .arg("--version")
         .current_dir(repo)
-        .env("PATH", tools::child_path(bin))
-        .output()
+        .env("PATH", tools::child_path(bin));
+    subprocess::run(command, None, CHECK_TIMEOUT, OnExpiry::KillTree)
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| {
@@ -150,7 +161,7 @@ pub fn check(repo: &Path, eco: Ecosystem) -> EcosystemReport {
         Ecosystem::Cargo => &["--version"],
     };
 
-    let mut command = std::process::Command::new(&bin);
+    let mut command = subprocess::background(&bin);
     command
         .args(args)
         // The tool's own directory goes on the child's PATH: `npm` and
@@ -164,13 +175,13 @@ pub fn check(repo: &Path, eco: Ecosystem) -> EcosystemReport {
         command.env("LC_ALL", locale).env("LANG", locale);
     }
 
-    let out = match command.output() {
+    let out = match run_check(command, eco, CHECK_TIMEOUT) {
         Ok(o) => o,
-        Err(e) => {
+        Err(error) => {
             return EcosystemReport {
                 ecosystem: eco,
                 outdated: Vec::new(),
-                error: Some(format!("could not run {}: {e}", eco.program())),
+                error: Some(error),
             }
         }
     };
@@ -202,6 +213,19 @@ pub fn check(repo: &Path, eco: Ecosystem) -> EcosystemReport {
         outdated: parsed,
         error: None,
     }
+}
+
+/// Run a check, saying which of "it would not start" and "we stopped
+/// waiting" happened. `limit` is a parameter so a test need not wait it out.
+fn run_check(
+    command: std::process::Command,
+    eco: Ecosystem,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    subprocess::run(command, None, limit, OnExpiry::KillTree).map_err(|e| match e {
+        subprocess::Failure::Expired(_) => format!("{} {e}, so it was stopped", eco.program()),
+        subprocess::Failure::Io(e) => format!("could not run {}: {e}", eco.program()),
+    })
 }
 
 /// The report for an ecosystem that answers from FILES.
@@ -656,6 +680,18 @@ fn parse_dotnet(stdout: &str, repo: &Path) -> Vec<Outdated> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stalled registry is an error naming the tool, never an empty list,
+    /// which would read as "up to date" (#2120).
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_never_finishes_says_so() {
+        let mut stuck = subprocess::background("/bin/sh");
+        stuck.args(["-c", "exec sleep 30"]);
+        let err = run_check(stuck, Ecosystem::Npm, Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("did not finish within"), "{err}");
+        assert!(err.contains(Ecosystem::Npm.program()), "{err}");
+    }
     use crate::packages::model::Bump;
 
     fn nowhere() -> &'static Path {

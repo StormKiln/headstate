@@ -70,7 +70,10 @@ fn ask_login_shell(program: &str) -> Option<PathBuf> {
         }
     }
 
-    let found = run_login_shell(program);
+    // Only an ANSWER is kept. A shell that was stopped or would not start
+    // said nothing about the tool, and caching that as "not installed"
+    // would report it missing until the app restarts (#2120).
+    let found = run_login_shell(program, SHELL_TIMEOUT)?;
 
     if let Ok(mut map) = cache.lock() {
         map.insert(program.to_string(), found.clone());
@@ -78,13 +81,27 @@ fn ask_login_shell(program: &str) -> Option<PathBuf> {
     found
 }
 
-fn run_login_shell(program: &str) -> Option<PathBuf> {
+/// How long the user's profile may take. ~1.3 s measured; one that stops to
+/// ask a question never finishes.
+const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `None` when the shell gave no answer at all; `Some(None)` when it ran and
+/// the program is not there.
+fn run_login_shell(program: &str, limit: std::time::Duration) -> Option<Option<PathBuf>> {
     // Windows has no login-shell equivalent, and no version manager that
     // hides binaries the way nvm does on unix.
     if cfg!(windows) {
-        return None;
+        return Some(None);
     }
-    let shell = std::env::var("SHELL").ok()?;
+    let Ok(shell) = std::env::var("SHELL") else {
+        return Some(None);
+    };
+    ask_shell(&shell, program, limit)
+}
+
+/// [`run_login_shell`] with the shell named, so a test need not edit the
+/// process-wide `SHELL`.
+fn ask_shell(shell: &str, program: &str, limit: std::time::Duration) -> Option<Option<PathBuf>> {
     // The program name is passed as an ARGUMENT to `command -v`, not
     // interpolated into the script, so a name containing shell
     // metacharacters cannot become a command. The names are ours
@@ -107,20 +124,26 @@ fn run_login_shell(program: &str) -> Option<PathBuf> {
     // Markers a profile will not emit by accident, printed with no
     // newline of their own so nothing downstream can split them.
     let script = "printf '<<<headstate:%s>>>' \"$(command -v \"$1\")\"";
-    let out = std::process::Command::new(shell)
-        .args(["-lic", script, "--", program])
-        .output()
-        .ok()?;
+    let mut cmd = crate::subprocess::background(shell);
+    cmd.args(["-lic", script, "--", program]);
+    let out = match crate::subprocess::run(cmd, None, limit, crate::subprocess::OnExpiry::KillTree)
+    {
+        Ok(out) => out,
+        Err(e) => {
+            log::warn!("looking up {program} in the login shell: {e}");
+            return None;
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let path = between_markers(&stdout)?;
     // An empty result means `command -v` found nothing: the markers are
     // still printed, which is how "asked and it is absent" is told apart
     // from "the shell never ran".
     if path.is_empty() {
-        return None;
+        return Some(None);
     }
     let p = PathBuf::from(path);
-    p.is_file().then_some(p)
+    Some(p.is_file().then_some(p))
 }
 
 /// The text between the sentinels, or `None` if they are not both there.
@@ -495,6 +518,28 @@ mod tests {
     #[test]
     fn a_missing_program_is_none_not_a_guess() {
         assert!(find("headstate-nonexistent-tool", &[]).is_none());
+    }
+
+    /// A profile that stops to ask something never answers. That is "we do
+    /// not know", which the caller must not cache as "not installed"
+    /// (#2120); a shell that ran and found nothing is the other answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_never_answers_is_not_a_missing_tool() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::TempDir::new().unwrap();
+        let script = |name: &str, body: &str| {
+            let p = t.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let stuck = script("stuck", "exec sleep 30");
+        let short = std::time::Duration::from_millis(300);
+        assert_eq!(ask_shell(&stuck, "npm", short), None);
+        let absent = script("absent", "printf '<<<headstate:>>>'");
+        let long = std::time::Duration::from_secs(20);
+        assert_eq!(ask_shell(&absent, "npm", long), Some(None));
     }
 
     #[test]

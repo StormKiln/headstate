@@ -293,7 +293,7 @@ pub fn apply_one_in(
     // Read from and run in the PROJECT: the manifest whose style
     // `was_pinned` inspects is that project's, not the worktree root's.
     let args = update_args(project, eco, name, version);
-    let out = std::process::Command::new(&bin)
+    let out = crate::subprocess::background(&bin)
         .args(&args)
         // Same reason as the update check: an interpreted tool starts a
         // second lookup for its interpreter inside the child.
@@ -356,7 +356,7 @@ fn read_constraint(dir: &Path, eco: Ecosystem, name: &str) -> Option<String> {
 /// resolver that rewrites something unexpected shows up instead of
 /// being filtered out.
 fn changed_files(dir: &Path) -> Vec<String> {
-    let Ok(out) = std::process::Command::new(crate::auth::git_program())
+    let Ok(out) = crate::subprocess::background(crate::auth::git_program())
         .args(["status", "--porcelain"])
         .current_dir(dir)
         .output()
@@ -386,7 +386,7 @@ fn changed_files(dir: &Path) -> Vec<String> {
 /// have no git identity configured, and the commit must not fail for
 /// that.
 pub fn commit_all(dir: &Path, message: &str) -> Result<(), String> {
-    let add = std::process::Command::new(crate::auth::git_program())
+    let add = crate::subprocess::background(crate::auth::git_program())
         .args(["add", "-A"])
         .current_dir(dir)
         .output()
@@ -395,7 +395,7 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
     }
 
-    let out = std::process::Command::new(crate::auth::git_program())
+    let out = crate::subprocess::background(crate::auth::git_program())
         .args([
             "-c",
             "user.name=Headstate",
@@ -435,7 +435,7 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<(), String> {
 /// remote branch of that name somehow exists, git's refusal is the right
 /// outcome and is returned verbatim.
 pub fn push_branch(dir: &Path, branch: &str) -> Result<(), String> {
-    let out = std::process::Command::new(crate::auth::git_program())
+    let out = crate::subprocess::background(crate::auth::git_program())
         .args(["push", "--set-upstream", "origin", branch])
         .current_dir(dir)
         .output()
@@ -456,7 +456,7 @@ pub fn push_branch(dir: &Path, branch: &str) -> Result<(), String> {
 /// `master`, and opening a pull request against a branch that does not
 /// exist fails after the push has already happened.
 pub fn default_branch(dir: &Path) -> Option<String> {
-    let out = std::process::Command::new(crate::auth::git_program())
+    let out = crate::subprocess::background(crate::auth::git_program())
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .current_dir(dir)
         .output()
@@ -500,7 +500,7 @@ pub fn create_worktree(repo: &Path, branch: &str, dir: &Path) -> Result<(), Stri
     }
     // Ask git, rather than testing for a directory under .git: a branch
     // can exist without a worktree and packed refs have no file.
-    let exists = std::process::Command::new(crate::auth::git_program())
+    let exists = crate::subprocess::background(crate::auth::git_program())
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"))
         .current_dir(repo)
@@ -511,7 +511,7 @@ pub fn create_worktree(repo: &Path, branch: &str, dir: &Path) -> Result<(), Stri
         return Err(format!("branch {branch} already exists"));
     }
 
-    let out = std::process::Command::new(crate::auth::git_program())
+    let out = crate::subprocess::background(crate::auth::git_program())
         .args(["worktree", "add", "-b", branch])
         .arg(dir)
         .current_dir(repo)
