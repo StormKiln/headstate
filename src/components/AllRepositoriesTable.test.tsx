@@ -1,6 +1,7 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, within } from "@testing-library/react";
 import type { Upstream, Worktree, WorktreeRepo } from "@/types/pr";
+import { stubViewport } from "@/test-utils";
 
 /// The hook is mocked rather than the Tauri boundary, because the
 /// property under test is what the TABLE does with a scan -- including
@@ -404,5 +405,47 @@ describe("AllRepositoriesTable", () => {
       render(<AllRepositoriesTable />);
       expect(useRepoUpstreams).toHaveBeenCalledWith(["/a", "/b"]);
     });
+  });
+});
+
+/// #2137: at 390px the table was wider than the screen, so the page
+/// scrolled sideways and cut Status mid-word.
+describe("AllRepositoriesTable on a phone", () => {
+  beforeEach(() => void stubViewport(390));
+  afterEach(() => void stubViewport(null));
+
+  it("stacks each repository, name and branch then status, and renders no table", () => {
+    useWorktrees.mockReturnValue(
+      scan({ data: [repo({ fetched_at: justNow() }), repo({ name: "b", path: "/code/b", worktrees: [wt({ path: "/code/b", branch: "", upstream: null })] })] }),
+    );
+    useRepoUpstreams.mockReturnValue(verdicts({ "/code/a": { kind: "behind", n: 3 } }));
+    render(<AllRepositoriesTable />);
+    expect(screen.queryByRole("table")).toBeNull();
+    const [first, second] = within(screen.getByRole("list", { name: "Repositories" })).getAllByRole("listitem");
+    const at = (text: string) => first.textContent.indexOf(text);
+    expect(first.textContent).toMatch(/^amain/);
+    expect(at("behind")).toBeGreaterThan(at("main"));
+    expect(first.textContent).toContain("Compared against origin/main");
+    // Everything the table says is still said: a detached HEAD, and a
+    // verdict that has not arrived.
+    expect(second.textContent).toContain("detached");
+    expect(second.textContent).toContain("Checking");
+  });
+
+  it("stacks the previous scan's rows too", () => {
+    useWorktrees.mockReturnValue(
+      scan({ data: undefined, isLoading: true, cached: { data: { repos: [repo()] }, ageSecs: 60, stale: false } }),
+    );
+    render(<AllRepositoriesTable />);
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(within(screen.getByRole("list", { name: "Repositories from the last scan" })).getByText("a")).toBeTruthy();
+  });
+
+  it("keeps the table on a desktop width", () => {
+    stubViewport(1280);
+    useWorktrees.mockReturnValue(scan());
+    render(<AllRepositoriesTable />);
+    expect(screen.getByRole("table")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Repositories" })).toBeNull();
   });
 });

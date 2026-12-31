@@ -1,9 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { PrFind } from "./PrFind";
 import { Markdown } from "./Markdown";
 import { Section } from "./Section";
 import { CommentRow } from "./CommentRow";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 afterEach(cleanup);
 it("finds sanitized format-spanning text through collapsed comments and nested disclosures, then restores them", async () => {
@@ -104,7 +108,7 @@ it("disables auto-open disclosure toggles and retains their manual state after F
   const view = render(<QueryClientProvider client={new QueryClient()}><PrFind>
     <Section title="Collapsed section" defaultOpen={false}><CommentRow author="bot" createdAt="2026-10-17" body="needle" /></Section>
     <SupersededGroup truncated={false} comments={[{ id: "old", author: "robot", author_is_bot: true, created_at: "2026-10-17", body: "needle" }]} />
-    <ReviewThreads repo="o/r" number={1} total={1} threads={[{ id: "thread", path: "a.ts", line: 1, is_resolved: true, is_outdated: false, viewer_can_reply: false, viewer_can_resolve: false, viewer_can_unresolve: false, comment_count: 1, comments: [{ author: "bot", author_is_bot: true, created_at: "2026-10-17", body: "needle" }] }]} />
+    <ReviewThreads account={0} repo="o/r" number={1} total={1} threads={[{ id: "thread", path: "a.ts", line: 1, is_resolved: true, is_outdated: false, viewer_can_reply: false, viewer_can_resolve: false, viewer_can_unresolve: false, comment_count: 1, comments: [{ author: "bot", author_is_bot: true, created_at: "2026-10-17", body: "needle" }] }]} />
   </PrFind></QueryClientProvider>);
   fireEvent.click(screen.getByRole("button", { name: "Find in pull request" }));
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "needle" } });

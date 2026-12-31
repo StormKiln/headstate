@@ -126,6 +126,58 @@ describe("App — failed PR query", () => {
   });
 });
 
+/// #2134: a list that was never read rendered as an all-clear and a zero,
+/// directly above "Could not load your pull requests".
+describe("App — an unread list is neither all-clear nor zero", () => {
+  afterEach(() => {
+    cleanup();
+    useFilters.setState({ view: "my-prs" });
+    useSourceSelection.setState({ selection: "github", repoKey: null, query: "" });
+    mockReviewing.mockImplementation(() => ({ data: [], isLoading: false }));
+  });
+  const base = { data: undefined, isLoading: false, isError: false, error: null, refetch: vi.fn() };
+  const unread = [
+    ["pending", { ...base, isLoading: true }],
+    ["rejected", { ...base, isError: true, error: "network down" }],
+  ] as const;
+  const total = () => screen.getByRole("button", { name: /^All repositories/ }).textContent;
+
+  it.each(unread)("on My pull requests, while %s", async (_, query) => {
+    mockQuery.mockReturnValue(query);
+    renderApp();
+    await settle();
+    expect(screen.queryByText(/nothing blocked on you/i)).toBeNull();
+    expect(total()).toBe("All repositories—");
+  });
+
+  it.each(unread)("on To review, while %s", async (_, query) => {
+    mockQuery.mockReturnValue({ ...base, data: [] });
+    mockReviewing.mockReturnValue(query);
+    useFilters.setState({ view: "to-review" });
+    renderApp();
+    await settle();
+    expect(total()).toBe("All repositories—");
+  });
+
+  /// The Both and GitLab sidebar counts rows across sources. GitLab never
+  /// answers in this suite, so nothing here has been read.
+  it.each(unread)("in the combined sidebar, while GitHub is %s", async (_, query) => {
+    mockQuery.mockReturnValue(query);
+    useSourceSelection.setState({ selection: "both", repoKey: null, query: "" });
+    renderApp();
+    await settle();
+    expect(total()).toBe("All repositories—");
+  });
+
+  it("gives both once the list was read and is empty", async () => {
+    mockQuery.mockReturnValue({ ...base, data: [] });
+    renderApp();
+    await settle();
+    expect(screen.getByText(/nothing blocked on you/i)).toBeTruthy();
+    expect(total()).toBe("All repositories0");
+  });
+});
+
 /// #1994: a request Headstate DECLINED to send is "not checked", not a
 /// failed load. The message line already said why (#1979); the title still
 /// read "Could not load…", which is "they did not answer" for "we did not

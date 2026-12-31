@@ -1,7 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { HelpButton } from "./HelpButton";
 import { HELP_TOPICS } from "@/help/topics";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 afterEach(cleanup);
 

@@ -81,7 +81,8 @@ function skipReason(
 /// a batch is a different act -- the count is the whole risk, and the
 /// dialog is where the user sees which rows they actually picked up.
 export function BulkBar({ prs }: { prs: PullRequest[] }) {
-  const { checked, clearChecked } = useFilters();
+  const checked = useFilters((s) => s.checked);
+  const clearChecked = useFilters((s) => s.clearChecked);
   const actOnPrs = useActOnPrs();
   const [pending, setPending] = useState<PrActionName | null>(null);
   const [busy, setBusy] = useState(false);

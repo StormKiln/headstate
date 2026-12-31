@@ -184,6 +184,26 @@
     color-scheme: dark;
     }
 }
+/* Reduced motion stops every CSS animation (#2140).
+ *
+ * Most skeletons say `motion-safe:animate-pulse`; the Jira ones and every
+ * spinner said a bare `animate-*` and kept moving. One rule rather than a
+ * prefix on each, so the next one added is covered too.
+ *
+ * One near-instant pass rather than `animation: none`: an element that is
+ * waited on until its animation ends still ends. A looping animation then
+ * rests on its own styles, so a skeleton stays at full opacity and a
+ * spinner stays drawn. `!important` because the rule has to beat a
+ * utility of any specificity. `scripts/check-focus-css.sh` keeps it. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
 /* The document never scrolls (#1583).
  *
  * The app shell is one screen tall and `main` is its scroller. Nothing

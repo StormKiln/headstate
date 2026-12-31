@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import type {
   ClaudeMdEffectiveScan, ClaudeFile, ClaudeMdScan, ImportNode } from "@/types/pr";
 
@@ -75,6 +76,9 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("../lib/clipboard", () => ({ copyText: copyFn }));
 
 import { ClaudeMdPage } from "./ClaudeMdPage";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 const node = (over: Partial<ImportNode> = {}): ImportNode => ({
   raw: "@shared.md",

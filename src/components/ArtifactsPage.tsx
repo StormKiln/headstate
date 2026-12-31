@@ -217,10 +217,15 @@ function ArtifactInventory() {
   const venvsAnswered = !venvsLoading && !venvsFailed;
   // Filtered BEFORE sizing, so a group page measures only what it shows
   // rather than paying for the whole machine to render one section.
-  const artifacts =
-    group === undefined || group === VENV_GROUP
-      ? allArtifacts
-      : allArtifacts.filter((a) => a.kind === group);
+  // Memoised because the sizes and the sort below are keyed on it: a
+  // group page filtered a new array every render, so both missed (#2144).
+  const artifacts = useMemo(
+    () =>
+      group === undefined || group === VENV_GROUP
+        ? allArtifacts
+        : allArtifacts.filter((a) => a.kind === group),
+    [allArtifacts, group],
+  );
   const { sizes, ages, pending, total, failed } = useArtifactSizes(artifacts, artifacts.length > 0);
   /// Whether the byte figures on this page are the whole answer (#956).
   ///

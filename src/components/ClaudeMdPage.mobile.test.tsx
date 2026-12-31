@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { stubViewport } from "@/test-utils";
 
 /// The page was a hard two-pane split: a `w-96 shrink-0` file browser
@@ -69,6 +70,9 @@ vi.mock("@/store/filters", async (orig) => ({
 }));
 
 const { ClaudeMdPage } = await import("./ClaudeMdPage");
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 afterEach(() => {
   stubViewport(null);

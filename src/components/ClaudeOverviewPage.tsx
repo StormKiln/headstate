@@ -304,8 +304,8 @@ function Tile({
 /// to the `it.each` table in `App.lazy.test.tsx` in the same change --
 /// that guard reads `App.tsx?raw` and is SOURCE-SHAPE ONLY, so a new
 /// charting route nobody added to the table sails through CI while
-/// silently regressing the bundle. There is no bundle-size gate to catch
-/// it (`vite.config.ts` has no `manualChunks`, by documented choice).
+/// regressing the bundle, until `scripts/check-launch-size.py` measures the
+/// build in CI (#2143).
 ///
 /// Verified on the build rather than inferred -- `VITE_TARGET=mobile yarn
 /// build` then `grep -c recharts` over each chunk, with the counts recorded

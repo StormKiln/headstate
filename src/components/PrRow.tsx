@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { observationLabel } from "@/lib/rowObservation";
 import { PrRowTicketChips } from "./jira/TicketChips";
 import { NoTicketMarker } from "./jira/NoTicket";
@@ -204,8 +205,14 @@ function prState(pr: PullRequest): { className: string; label: string; chip: boo
 /// exact density this mode reclaims.
 const DENSE_LABELS = 2;
 
-export function PrRow({
+/// Memoised (#2142): a list of 100 re-rendered every row, each with its own
+/// menu, on every `j`/`k` and every character of search. The memo only
+/// holds while every prop keeps its identity, so handlers take the pull
+/// request rather than closing over it, and the lists pass them through
+/// `useStableHandlers`.
+export const PrRow = memo(function PrRow({
   pr,
+  now,
   onOpen,
   canWrite = true,
   onRange,
@@ -216,7 +223,11 @@ export function PrRow({
   stackedOn,
 }: {
   pr: PullRequest;
-  onOpen?: () => void;
+  /// What "updated 5 minutes ago" is measured against. Required, and a
+  /// ticking `useNow` in the lists: a memoised row that read the clock
+  /// itself would keep the age it was first drawn with (#2142).
+  now: Date;
+  onOpen?: (pr: PullRequest) => void;
   /// False on the review view: merging or closing someone else's pull
   /// request is usually not yours to do.
   canWrite?: boolean;
@@ -268,7 +279,10 @@ export function PrRow({
 }) {
   const state = prState(pr);
   const pending = pendingReview(pr);
-  const { checked, toggleChecked, anchor, setAnchor, density } = useFilters();
+  // Only what THIS row shows. Subscribing to the whole store re-rendered
+  // every row for a change to any one of them (#2142).
+  const density = useFilters((s) => s.density);
+  const checked = useFilters((s) => s.checked.includes(prKey(pr)));
   const dense = density === "dense";
   // What the row is NOT showing, against GitHub's own count rather than
   // against the length of a list the query already capped.
@@ -295,11 +309,11 @@ export function PrRow({
       // cannot be the open one, and claiming otherwise would be a location
       // the user has no way to have reached.
       aria-current={onOpen ? current(opened) : undefined}
-      onClick={onOpen}
+      onClick={onOpen ? () => onOpen(pr) : undefined}
       onKeyDown={(e) => {
         if (onOpen && (e.key === "Enter" || e.key === " ")) {
           e.preventDefault();
-          onOpen();
+          onOpen(pr);
         }
       }}
       className={`flex gap-3 border-b border-[#30363d] px-4 ${
@@ -324,7 +338,7 @@ export function PrRow({
           <span className="sr-only">Select #{pr.number}</span>
           <input
             type="checkbox"
-            checked={checked.includes(key)}
+            checked={checked}
             // One handler, not an onClick/onChange pair. A pair fires
             // BOTH for a mouse click, so a shift-click computed the
             // range and then the change handler re-added just the
@@ -336,6 +350,9 @@ export function PrRow({
             // ranges at all.
             onChange={(e) => {
               const shift = (e.nativeEvent as MouseEvent).shiftKey === true;
+              // Read at click time: only a click needs the anchor, and
+              // subscribing to it re-rendered every row when it moved.
+              const { anchor, setAnchor, toggleChecked } = useFilters.getState();
               if (shift && anchor && onRange) {
                 onRange(anchor, key);
               } else {
@@ -448,8 +465,8 @@ export function PrRow({
               the creation date could not explain its own position in the
               list: two PRs both "opened 2 months ago", one touched an hour
               ago and one dead six weeks. */}
-          #{pr.number} opened {relativeTime(pr.created_at)} by {pr.author} · updated{" "}
-          {relativeTime(pr.updated_at)}
+          #{pr.number} opened {relativeTime(pr.created_at, now)} by {pr.author} · updated{" "}
+          {relativeTime(pr.updated_at, now)}
           {/* Kept, and NOT redundant with the state chip. `prState`
               returns exactly one state, so a draft whose CI is also red
               reports as "Blocked" -- dropping these lost the fact that
@@ -545,4 +562,4 @@ export function PrRow({
       <PrKebab pr={pr} canWrite={canWrite} stackedOn={stackedOn} />
     </div>
   );
-}
+});

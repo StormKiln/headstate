@@ -16,7 +16,7 @@ function show(pr = PR_FIXTURES[0]) {
   const wrap = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
-  return render(<PrRow pr={pr} />, { wrapper: wrap });
+  return render(<PrRow now={new Date()} pr={pr} />, { wrapper: wrap });
 }
 
 const manyLabels = {

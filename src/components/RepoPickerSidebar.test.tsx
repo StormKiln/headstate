@@ -54,6 +54,7 @@ vi.mock("@/store/filters", () => ({
 }));
 
 import { RepoPickerSidebar } from "./RepoPickerSidebar";
+import { notBrowsableReason } from "@/lib/repoOverview";
 
 /// One report entry, in the `<path>: <why>` shape the Rust side sends.
 /// Synthetic per `CONTRIBUTING.md`: the real ones name a real machine.
@@ -82,14 +83,14 @@ describe("RepoPickerSidebar", () => {
   /// a bare repository or an orphan has nothing for it to open. They used
   /// to be ordinary rows the table beside them did not have; now they are
   /// listed disabled, with the reason.
-  it("lists bare and orphaned repositories disabled, with the reason, when browsing", () => {
+  it("lists bare and orphaned repositories disabled, with the reason, when the view cannot open them", () => {
     const main = { path: "/code/app", branch: "main", is_main: true };
     repos.mockReturnValue([
       { ...repo("app"), worktrees: [main] },
       { ...repo("mirror"), bare: true, worktrees: [] },
       { ...repo("orphan"), worktrees: [{ path: "/code/orphan", branch: "", is_main: false }] },
     ]);
-    render(<RepoPickerSidebar reviewingCount={0} browsing />);
+    render(<RepoPickerSidebar reviewingCount={0} unavailable={notBrowsableReason} />);
     const enabled = screen
       .getAllByRole("button")
       .filter((b) => !(b as HTMLButtonElement).disabled)

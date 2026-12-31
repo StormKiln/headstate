@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import type { PrDetail } from "@/types/pr";
 import { stubViewport } from "@/test-utils";
 const boundary = vi.hoisted(() => ({ invoke: vi.fn(), listener: undefined as undefined | ((event: { payload: unknown }) => void) }));
@@ -16,6 +17,9 @@ vi.mock("../api/hooks", async original => ({ ...await original<object>(),
 import { useSourceRefresh } from "@/api/sourceRefreshHooks";
 import { PrDetailView } from "./PrDetailView";
 import { useReadyStacks } from "@/api/useReadyStacks";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 function Selected() { useSourceRefresh("reviewing"); return <PrDetailView repo="octocat/repo-1" number={1} onBack={() => {}} />; }
 const clients: QueryClient[] = [];
 afterEach(() => { cleanup(); clients.splice(0).forEach(qc => qc.clear()); vi.clearAllMocks(); boundary.listener = undefined; stubViewport(null); });

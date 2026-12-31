@@ -4,6 +4,8 @@ import { HelpButton } from "@/components/HelpButton";
 import { useFilters } from "@/store/filters";
 import { prKey } from "@/lib/prIdentity";
 import { deriveStacked } from "@/lib/derive";
+import { useNow } from "@/lib/readyAge";
+import { useStableHandlers } from "@/lib/useStableHandlers";
 
 /// Renders PRs in whatever order it is given -- sorting is the caller's
 /// responsibility (see `sortPrs` in `@/lib/derive`), so this component has
@@ -59,7 +61,13 @@ export function PrList({
   /// the user opened (#1929).
   list?: "authored" | "reviewing";
 }) {
-  const { checked, setChecked, cursor, selectedPr } = useFilters();
+  const checked = useFilters((s) => s.checked);
+  const setChecked = useFilters((s) => s.setChecked);
+  const cursor = useFilters((s) => s.cursor);
+  const selectedPr = useFilters((s) => s.selectedPr);
+  // The rows' clock. They are memoised, so their ages advance only when
+  // this does (#2142).
+  const now = useNow(60_000);
 
   // What the poll got, not what survived the filters.
   const shown = fetched ?? prs.length;
@@ -84,6 +92,12 @@ export function PrList({
     const [lo, hi] = a <= b ? [a, b] : [b, a];
     setChecked([...new Set([...checked, ...visibleKeys.slice(lo, hi + 1)])]);
   };
+
+  // One identity for every render, or each row's memo misses (#2142).
+  const row = useStableHandlers({
+    open: (pr: PullRequest) => onOpen?.(pr),
+    range: selectRange,
+  });
 
   // Resolved HERE for the same reason `selectRange` is: a stack is a
   // relationship between two rows, and only the list can see both of
@@ -188,10 +202,11 @@ export function PrList({
           <PrRow
             key={prKey(pr)}
             pr={pr}
-            onOpen={onOpen ? () => onOpen(pr) : undefined}
+            now={now}
+            onOpen={onOpen ? row.open : undefined}
             canWrite={canWrite}
             selectable={selectable}
-            onRange={selectRange}
+            onRange={row.range}
             cursored={cursor === i}
             // Which row the detail panel is showing (#977). Read here
             // rather than in the row for the same reason `cursored` is:

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import type { PrDetail, PullRequest } from "@/types/pr";
 import { stubViewport } from "@/test-utils";
 
@@ -19,6 +20,9 @@ vi.mock("../api/hooks", async (original) => ({
 }));
 import { PrDetailView } from "./PrDetailView";
 import { settle } from "@/test/settle";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 function detail(number = 7, merge_status: PrDetail["merge_status"] = "clean"): PrDetail {
   return {
@@ -566,6 +570,16 @@ it("preserves a thread draft across a new head but isolates a known account chan
   expect(box.isConnected).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: /synthetic.ts/ }));
   expect((screen.getByRole("textbox", { name: /Reply to the conversation/ }) as HTMLTextAreaElement).value).toBe("");
+});
+
+/// #2148: drafts outlive the page, so remounting it is no longer enough.
+it("does not show an unsent comment to another account", async () => {
+  qc.setQueryData(key, detail()); qc.setQueryData(["viewer"], "reviewer");
+  mount();
+  const box = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+  fireEvent.change(box(), { target: { value: "written as reviewer" } });
+  await act(async () => qc.setQueryData(["viewer"], "another-reviewer"));
+  expect(box().value).toBe("");
 });
 
 it.each(["manual", "automatic"])("distinguishes acknowledged approval recovery from provider computation and recovers by %s refresh", async recovery => {

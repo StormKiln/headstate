@@ -22,7 +22,7 @@ function pr(over: Partial<PullRequest> = {}): PullRequest {
 describe("PrRow open-row announcement", () => {
   it("marks the open row as current", () => {
     const { container } = render(
-      <PrRow pr={pr()} onOpen={() => {}} opened />,
+      <PrRow now={new Date()} pr={pr()} onOpen={() => {}} opened />,
     );
     expect(
       container.querySelector('[role="button"]')?.getAttribute("aria-current"),
@@ -32,7 +32,7 @@ describe("PrRow open-row announcement", () => {
   /// Absence, not `"false"` -- `aria-current="false"` is announced by
   /// some readers.
   it("leaves the attribute off a row that is not open", () => {
-    const { container } = render(<PrRow pr={pr()} onOpen={() => {}} />);
+    const { container } = render(<PrRow now={new Date()} pr={pr()} onOpen={() => {}} />);
     const row = container.querySelector('[role="button"]');
     expect(row?.hasAttribute("aria-current")).toBe(false);
   });
@@ -42,7 +42,7 @@ describe("PrRow open-row announcement", () => {
   /// un-pressed -- the defect on the two Claude lists.
   it("never announces pressed", () => {
     const { container } = render(
-      <PrRow pr={pr()} onOpen={() => {}} opened />,
+      <PrRow now={new Date()} pr={pr()} onOpen={() => {}} opened />,
     );
     expect(
       container.querySelector('[role="button"]')?.hasAttribute("aria-pressed"),
@@ -52,7 +52,7 @@ describe("PrRow open-row announcement", () => {
   /// A row that opens nothing cannot be the open one, and has no
   /// `role="button"` to hang the attribute on either.
   it("says nothing on a row that does not open anything", () => {
-    const { container } = render(<PrRow pr={pr()} opened />);
+    const { container } = render(<PrRow now={new Date()} pr={pr()} opened />);
     expect(container.querySelector("[aria-current]")).toBeNull();
   });
 });
@@ -61,37 +61,37 @@ describe("PrRow", () => {
   // The app fetched `review` for every PR and rendered it nowhere: ten
   // green PRs looked identical whether one was approved or none were.
   it("shows an approved chip", () => {
-    render(<PrRow pr={pr({ review: "approved" })} />);
+    render(<PrRow now={new Date()} pr={pr({ review: "approved" })} />);
     expect(screen.getByText("Approved")).toBeTruthy();
   });
 
   it("shows a changes-requested chip", () => {
-    render(<PrRow pr={pr({ review: "changes_requested" })} />);
+    render(<PrRow now={new Date()} pr={pr({ review: "changes_requested" })} />);
     expect(screen.getByText("Changes requested")).toBeTruthy();
   });
 
   // Deliberately blank: GitHub shows no neutral glyph either, and marking
   // every row teaches the reader to ignore the marker.
   it("shows no chip while a review is merely required", () => {
-    render(<PrRow pr={pr({ review: "review_required" })} />);
+    render(<PrRow now={new Date()} pr={pr({ review: "review_required" })} />);
     expect(screen.queryByText("Approved")).toBeNull();
     expect(screen.queryByText("Changes requested")).toBeNull();
   });
 
   // "tests running" used to be byte-identical to "no CI configured".
   it("distinguishes running CI from no CI", () => {
-    const { unmount } = render(<PrRow pr={pr({ ci: "pending" })} />);
+    const { unmount } = render(<PrRow now={new Date()} pr={pr({ ci: "pending" })} />);
     expect(screen.getByLabelText("CI running")).toBeTruthy();
     unmount();
-    render(<PrRow pr={pr({ ci: "none" })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "none" })} />);
     expect(screen.queryByLabelText("CI running")).toBeNull();
   });
 
   it("still shows pass and fail glyphs", () => {
-    const { unmount } = render(<PrRow pr={pr({ ci: "success" })} />);
+    const { unmount } = render(<PrRow now={new Date()} pr={pr({ ci: "success" })} />);
     expect(screen.getByLabelText("CI passing")).toBeTruthy();
     unmount();
-    render(<PrRow pr={pr({ ci: "failure" })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "failure" })} />);
     expect(screen.getByLabelText("CI failing")).toBeTruthy();
   });
 
@@ -99,7 +99,7 @@ describe("PrRow", () => {
   // not explain its own position.
   it("shows when the PR was last updated, not just when it was opened", () => {
     render(
-      <PrRow
+      <PrRow now={new Date()}
         pr={pr({
           created_at: "2026-06-01T10:00:00Z",
           updated_at: "2026-08-20T10:00:00Z",
@@ -111,10 +111,10 @@ describe("PrRow", () => {
   });
 
   it("shows a comment count only when there are comments", () => {
-    const { unmount } = render(<PrRow pr={pr({ comment_count: 4 })} />);
+    const { unmount } = render(<PrRow now={new Date()} pr={pr({ comment_count: 4 })} />);
     expect(screen.getByText("4")).toBeTruthy();
     unmount();
-    render(<PrRow pr={pr({ comment_count: 0 })} />);
+    render(<PrRow now={new Date()} pr={pr({ comment_count: 0 })} />);
     expect(screen.queryByText("0")).toBeNull();
   });
 });
@@ -128,7 +128,7 @@ describe("PrRow layout", () => {
   /// this is what proves the desktop did not move with it.
   it("keeps the repo in a trailing column at the desktop width", () => {
     stubViewport(1400);
-    render(<PrRow pr={pr()} onOpen={() => {}} />);
+    render(<PrRow now={new Date()} pr={pr()} onOpen={() => {}} />);
     const row = screen.getByRole("button", { name: /add retry/i });
     const repo = screen.getByText("octocat/hello-world");
     expect(repo.parentElement).toBe(row);
@@ -137,7 +137,7 @@ describe("PrRow layout", () => {
 
   it("moves the repo above the title on a phone, so nothing sits beside the text", () => {
     stubViewport(390);
-    render(<PrRow pr={pr()} onOpen={() => {}} />);
+    render(<PrRow now={new Date()} pr={pr()} onOpen={() => {}} />);
     const row = screen.getByRole("button", { name: /add retry/i });
     const repo = screen.getByText("octocat/hello-world");
     const title = screen.getByText("Add retry to the fetch client");
@@ -152,7 +152,7 @@ describe("PrRow layout", () => {
   it("names the repo exactly once in either layout", () => {
     for (const width of [1400, 390]) {
       stubViewport(width);
-      const { unmount } = render(<PrRow pr={pr()} onOpen={() => {}} />);
+      const { unmount } = render(<PrRow now={new Date()} pr={pr()} onOpen={() => {}} />);
       expect(screen.getAllByText("octocat/hello-world")).toHaveLength(1);
       unmount();
     }
@@ -161,7 +161,7 @@ describe("PrRow layout", () => {
 
 describe("PrRow branch pair", () => {
   it("shows source and target for every PR", () => {
-    render(<PrRow pr={pr({ head_ref: "ci_fix_2", base_ref: "main" })} />);
+    render(<PrRow now={new Date()} pr={pr({ head_ref: "ci_fix_2", base_ref: "main" })} />);
     expect(screen.getByText("ci_fix_2")).toBeTruthy();
     expect(screen.getByText("main")).toBeTruthy();
     expect(screen.getByText("→")).toBeTruthy();
@@ -176,7 +176,7 @@ describe("PrRow branch pair", () => {
   // from `base_ref !== "main"`, which is a different claim.
   it("tints the target when the base is another open PR's branch", () => {
     const { container } = render(
-      <PrRow pr={pr({ head_ref: "ci_fix_2", base_ref: "ci_fix_1" })} stackedOn={41} />,
+      <PrRow now={new Date()} pr={pr({ head_ref: "ci_fix_2", base_ref: "ci_fix_1" })} stackedOn={41} />,
     );
     const target = Array.from(container.querySelectorAll("span")).find(
       (s) => s.textContent === "ci_fix_1",
@@ -191,7 +191,7 @@ describe("PrRow branch pair", () => {
   it("does not tint an unstacked PR whatever its base is called", () => {
     for (const base of ["main", "master", "develop", "release/2026-09"]) {
       const { container, unmount } = render(
-        <PrRow pr={pr({ head_ref: "feature/x", base_ref: base })} />,
+        <PrRow now={new Date()} pr={pr({ head_ref: "feature/x", base_ref: base })} />,
       );
       const target = Array.from(container.querySelectorAll("span")).find(
         (s) => s.textContent === base,
@@ -204,7 +204,7 @@ describe("PrRow branch pair", () => {
   // The mapper defaults these to "" when GitHub omits them; a row must
   // not render a bare arrow.
   it("renders nothing when the refs are missing", () => {
-    render(<PrRow pr={pr({ head_ref: "", base_ref: "" })} />);
+    render(<PrRow now={new Date()} pr={pr({ head_ref: "", base_ref: "" })} />);
     expect(screen.queryByText("→")).toBeNull();
   });
 });
@@ -213,13 +213,13 @@ describe("PrRow no-CI state", () => {
   // Normal for a stacked PR: most repos only run CI against the default
   // branch. Previously identical to "checks have not reported yet".
   it("distinguishes 'no CI ran' from every other CI state", () => {
-    render(<PrRow pr={pr({ ci: "none" })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "none" })} />);
     expect(screen.getByLabelText("No CI ran")).toBeTruthy();
   });
 
   it("does not show the no-CI glyph when CI actually ran", () => {
     for (const ci of ["success", "failure", "pending"] as const) {
-      const { unmount } = render(<PrRow pr={pr({ ci })} />);
+      const { unmount } = render(<PrRow now={new Date()} pr={pr({ ci })} />);
       expect(screen.queryByLabelText("No CI ran")).toBeNull();
       unmount();
     }
@@ -228,24 +228,24 @@ describe("PrRow no-CI state", () => {
 
 describe("PrRow unresolved conversations", () => {
   it("shows the count when conversations are open", () => {
-    render(<PrRow pr={pr({ unresolved_threads: 3 })} />);
+    render(<PrRow now={new Date()} pr={pr({ unresolved_threads: 3 })} />);
     expect(screen.getByText(/3 unresolved/)).toBeTruthy();
   });
 
   it("says conversation, singular, for one", () => {
-    render(<PrRow pr={pr({ unresolved_threads: 1 })} />);
+    render(<PrRow now={new Date()} pr={pr({ unresolved_threads: 1 })} />);
     expect(screen.getByTitle(/1 review conversation not yet resolved/)).toBeTruthy();
   });
 
   it("stays silent when everything is resolved", () => {
-    render(<PrRow pr={pr({ unresolved_threads: 0 })} />);
+    render(<PrRow now={new Date()} pr={pr({ unresolved_threads: 0 })} />);
     expect(screen.queryByText(/unresolved/)).toBeNull();
   });
 
   // Amber, not red: an unanswered question is not a failure, and the app
   // cannot know whether the repo actually requires resolution to merge.
   it("does not present unresolved conversations as an error", () => {
-    const { container } = render(<PrRow pr={pr({ unresolved_threads: 2 })} />);
+    const { container } = render(<PrRow now={new Date()} pr={pr({ unresolved_threads: 2 })} />);
     const chip = Array.from(container.querySelectorAll("span")).find((s) =>
       s.textContent?.includes("unresolved"),
     );
@@ -258,38 +258,38 @@ describe("PrRow state icon", () => {
   // It was unconditionally green, so the icon said nothing at all.
   it("is green for a healthy open PR", () => {
     const { container } = render(
-      <PrRow pr={pr({ ci: "success", merge: "mergeable", is_draft: false, in_merge_queue: false })} />,
+      <PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", is_draft: false, in_merge_queue: false })} />,
     );
     expect(screen.getByLabelText("Open")).toBeTruthy();
     expect(container.innerHTML).toContain("#3fb950");
   });
 
   it("is orange in the merge queue", () => {
-    render(<PrRow pr={pr({ ci: "success", merge: "mergeable", in_merge_queue: true })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", in_merge_queue: true })} />);
     expect(screen.getByLabelText("In merge queue")).toBeTruthy();
   });
 
   it("is grey for a draft", () => {
-    render(<PrRow pr={pr({ ci: "success", merge: "mergeable", is_draft: true })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", is_draft: true })} />);
     expect(screen.getByLabelText("Draft")).toBeTruthy();
   });
 
   it("is red when blocked", () => {
-    render(<PrRow pr={pr({ ci: "failure", merge: "mergeable" })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "failure", merge: "mergeable" })} />);
     expect(screen.getByLabelText("Blocked")).toBeTruthy();
   });
 
   // The precedence decision: a draft that ALSO has conflicts is blocked,
   // not a benign draft. Getting this backwards hides real problems.
   it("prefers blocked over draft and queued", () => {
-    render(<PrRow pr={pr({ ci: "failure", is_draft: true, in_merge_queue: true })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "failure", is_draft: true, in_merge_queue: true })} />);
     expect(screen.getByLabelText("Blocked")).toBeTruthy();
     expect(screen.queryByLabelText("Draft")).toBeNull();
   });
 
   it("prefers queued over draft", () => {
     render(
-      <PrRow pr={pr({ ci: "success", merge: "mergeable", is_draft: true, in_merge_queue: true })} />,
+      <PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", is_draft: true, in_merge_queue: true })} />,
     );
     expect(screen.getByLabelText("In merge queue")).toBeTruthy();
   });
@@ -301,7 +301,7 @@ describe("PrRow state icon", () => {
       [{ merge: "conflicted" }, "Blocked"],
       [{ ci: "success", merge: "mergeable", is_draft: true }, "Draft"],
     ] as const) {
-      const { unmount } = render(<PrRow pr={pr(p)} />);
+      const { unmount } = render(<PrRow now={new Date()} pr={pr(p)} />);
       expect(screen.getByLabelText(label)).toBeTruthy();
       unmount();
     }
@@ -313,27 +313,27 @@ describe("PrRow merge-state nuance", () => {
   // is exactly why mergeStateStatus is worth fetching.
   it("distinguishes 'blocked on review' from broken and from ready", () => {
     render(
-      <PrRow pr={pr({ ci: "success", merge: "mergeable", merge_status: "blocked" })} />,
+      <PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", merge_status: "blocked" })} />,
     );
     expect(screen.getByLabelText("Blocked on review")).toBeTruthy();
   });
 
   it("shows when a branch is behind its base", () => {
     render(
-      <PrRow pr={pr({ ci: "success", merge: "mergeable", merge_status: "behind" })} />,
+      <PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", merge_status: "behind" })} />,
     );
     expect(screen.getByLabelText("Behind base branch")).toBeTruthy();
   });
 
   // Real breakage still outranks GitHub's softer verdicts.
   it("still prefers blocked-by-CI over blocked-on-review", () => {
-    render(<PrRow pr={pr({ ci: "failure", merge_status: "blocked" })} />);
+    render(<PrRow now={new Date()} pr={pr({ ci: "failure", merge_status: "blocked" })} />);
     expect(screen.getByLabelText("Blocked")).toBeTruthy();
   });
 
   it("treats clean as plain open", () => {
     render(
-      <PrRow pr={pr({ ci: "success", merge: "mergeable", merge_status: "clean" })} />,
+      <PrRow now={new Date()} pr={pr({ ci: "success", merge: "mergeable", merge_status: "clean" })} />,
     );
     expect(screen.getByLabelText("Open")).toBeTruthy();
   });
@@ -342,7 +342,7 @@ describe("PrRow merge-state nuance", () => {
 describe("PrRow click-through", () => {
   it("opens the detail view when the row is clicked", () => {
     const onOpen = vi.fn();
-    const { container } = render(<PrRow pr={pr()} onOpen={onOpen} />);
+    const { container } = render(<PrRow now={new Date()} pr={pr()} onOpen={onOpen} />);
     fireEvent.click(container.querySelector('[role="button"]') as Element);
     expect(onOpen).toHaveBeenCalled();
   });
@@ -362,14 +362,14 @@ describe("PrRow click-through", () => {
   // view, so the route to the browser is not lost.
   it("opens the detail view when the title is clicked", () => {
     const onOpen = vi.fn();
-    render(<PrRow pr={pr()} onOpen={onOpen} />);
+    render(<PrRow now={new Date()} pr={pr()} onOpen={onOpen} />);
     fireEvent.click(screen.getByText(pr().title));
     expect(onOpen).toHaveBeenCalled();
   });
 
   it("is keyboard reachable", () => {
     const onOpen = vi.fn();
-    const { container } = render(<PrRow pr={pr()} onOpen={onOpen} />);
+    const { container } = render(<PrRow now={new Date()} pr={pr()} onOpen={onOpen} />);
     const row = container.querySelector('[role="button"]') as Element;
     expect(row.getAttribute("tabindex")).toBe("0");
     fireEvent.keyDown(row, { key: "Enter" });
@@ -379,7 +379,7 @@ describe("PrRow click-through", () => {
   // Rows are not clickable everywhere, and a bare div must not claim a
   // button role it cannot fulfil.
   it("is not interactive without a handler", () => {
-    const { container } = render(<PrRow pr={pr()} />);
+    const { container } = render(<PrRow now={new Date()} pr={pr()} />);
     expect(container.querySelector('[role="button"]')).toBeNull();
   });
 });
@@ -418,7 +418,7 @@ describe("PrRow waiting-on line", () => {
   /// fail, which is how this loop got written.
   it("does not name any reviewer it cannot vouch for", () => {
     const row = sixReviewers();
-    const { container } = render(<PrRow pr={row} />);
+    const { container } = render(<PrRow now={new Date()} pr={row} />);
     for (const login of row.requested_reviewers) {
       expect(container.innerHTML).not.toContain(login);
     }
@@ -428,7 +428,7 @@ describe("PrRow waiting-on line", () => {
   /// still outstanding, so the row must still send the reader to look --
   /// it just must not say who.
   it("still says a review is outstanding", () => {
-    render(<PrRow pr={sixReviewers()} />);
+    render(<PrRow now={new Date()} pr={sixReviewers()} />);
     expect(screen.getByText(/waiting on a review/i)).toBeTruthy();
   });
 
@@ -442,7 +442,7 @@ describe("PrRow waiting-on line", () => {
       latest_reviews: [{ author: "octocat", state: "APPROVED" }],
       latest_reviews_total: 1,
     });
-    render(<PrRow pr={row} />);
+    render(<PrRow now={new Date()} pr={row} />);
     expect(screen.getByText(/waiting on hubot/)).toBeTruthy();
   });
 
@@ -456,7 +456,7 @@ describe("PrRow waiting-on line", () => {
       latest_reviews: [],
       latest_reviews_total: 0,
     });
-    render(<PrRow pr={row} />);
+    render(<PrRow now={new Date()} pr={row} />);
     // Seven outstanding, two named: five more, and the figure is a floor.
     expect(screen.getByText(/at least 5/)).toBeTruthy();
   });
@@ -468,7 +468,7 @@ describe("PrRow waiting-on line", () => {
       latest_reviews: [],
       latest_reviews_total: 0,
     });
-    render(<PrRow pr={row} />);
+    render(<PrRow now={new Date()} pr={row} />);
     expect(screen.getByText(/\+2/)).toBeTruthy();
     expect(screen.queryByText(/at least/)).toBeNull();
   });

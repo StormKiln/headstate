@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { prKey } from "@/lib/prIdentity";
 import { ExternalLink } from "./ExternalLink";
 import { AlertTriangle } from "lucide-react";
@@ -28,11 +29,21 @@ function blockedReasons(pr: PullRequest): string[] {
   return reasons;
 }
 
+/// How many blocked pull requests show before "Show all" (#2139). The strip
+/// is pinned above the list, so an unlimited one pushed the search box and
+/// the list itself off the screen.
+const FIRST = 5;
+
 export function PrioritiesStrip({
   prs,
+  known = true,
   onOpen,
 }: {
   prs: PullRequest[];
+  /// Whether `prs` was measured, as opposed to standing empty because the
+  /// load is still running or failed (#2134). "Nothing blocked on you" is
+  /// an all-clear, and an unread list cannot give one.
+  known?: boolean;
   /// Open a pull request's detail view.
   ///
   /// Optional so a caller with nowhere to send the user does not get a
@@ -41,8 +52,10 @@ export function PrioritiesStrip({
   onOpen?: (pr: PullRequest) => void;
 }) {
   const blocked = prs.filter(needsAttention);
+  const [showAll, setShowAll] = useState(false);
 
   if (blocked.length === 0) {
+    if (!known) return null;
     return (
       <p className="px-4 py-2 text-xs text-[#8b949e]">Nothing blocked on you.</p>
     );
@@ -59,7 +72,7 @@ export function PrioritiesStrip({
         <HelpButton topic="needs-attention" />
       </h2>
       <ul>
-        {blocked.map((pr) => (
+        {(showAll ? blocked : blocked.slice(0, FIRST)).map((pr) => (
           <li key={prKey(pr)} className="text-sm">
             {/* The panel exists to say "these need you right now", and
                 it was the one surface you could not act from: its only
@@ -100,6 +113,18 @@ export function PrioritiesStrip({
           </li>
         ))}
       </ul>
+      {/* The heading's count is always the whole number, so a short list
+          never passes for all of it. */}
+      {blocked.length > FIRST ? (
+        <button
+          type="button"
+          aria-expanded={showAll}
+          onClick={() => setShowAll((all) => !all)}
+          className="tap-target w-full border-t border-[#f85149]/30 px-4 py-2 text-left text-xs text-[#ff7b72] hover:bg-[#f85149]/10"
+        >
+          {showAll ? `Show the first ${FIRST}` : `Show all ${blocked.length}`}
+        </button>
+      ) : null}
     </section>
   );
 }

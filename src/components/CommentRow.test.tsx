@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { CommentRow } from "./CommentRow";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 const props = {
   author: "alice",

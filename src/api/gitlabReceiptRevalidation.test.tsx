@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import type { SourcePollUpdate } from "./tauri";
 import type { MergeRequest } from "../types/gitlab";
 import type { GitLabCapabilities, GitLabDetail } from "../types/gitlabActions";
@@ -8,6 +9,9 @@ import { GitLabViewerProvider } from "./authAvailability";
 import { useGitLabQueue } from "./gitlabQueues";
 import { GitLabSummary } from "../components/SourceQueue";
 import { prKey } from "../lib/prIdentity";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Map<string, Set<(e: { payload: unknown }) => void>>() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (name, cb) => { const set = ipc.listeners.get(name) ?? new Set(); set.add(cb); ipc.listeners.set(name, set); return () => set.delete(cb); }) }));

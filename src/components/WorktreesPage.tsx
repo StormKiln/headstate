@@ -428,15 +428,13 @@ function Row({
         // action cell is a button that has to be clickable. A clipped
         // sentence still reads; half a name does not.
         //
-        // `flex-auto` rather than `flex-1` for the basis: `flex-1` is
-        // `flex: 1 1 0%`, which would give the verdict an equal share of
-        // the row with the name no matter how short either one is, so a
-        // two-word verdict beside a long name would sit in a half-row of
-        // whitespace. `flex-auto` is `flex: 1 1 auto` -- sized from its
-        // content, as it effectively was while `shrink-0`, and the
-        // change is only that it can now give width back under
-        // pressure. The wide row therefore looks exactly as it did
-        // before this fix; only the tight one differs.
+        // `flex-initial` (`0 1 auto`): sized from its content, gives
+        // width back under pressure, and never takes more than it needs.
+        // It was `flex-auto` (`1 1 auto`), which also GROWS: at 1280px it
+        // took the row's spare width, so names sat cut off at their
+        // 12rem floor beside about 200px of nothing, and worktrees that
+        // share a prefix read the same (#2136). The name is `flex-1`, so
+        // the spare width is now its alone.
         //
         // Nothing is LOST: `title` carries the whole string. That is
         // what makes truncating honest here rather than the app hiding
@@ -446,7 +444,7 @@ function Row({
         // The phone is untouched. It already stacks the cells so the
         // verdict wraps instead of truncating, which is why this bug
         // was desktop-only; see the comment on the cells above.
-        className={`${isMobile ? "" : "min-w-0 flex-auto truncate "}text-xs ${safetyTone(wt.safety)}`}
+        className={`${isMobile ? "" : "min-w-0 flex-initial truncate "}text-xs ${safetyTone(wt.safety)}`}
         // Only on the desktop, and only because that is the layout that
         // clips. Adding it on the phone would put a tooltip on text
         // already shown in full, and on a touch screen a `title` is

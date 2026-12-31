@@ -2005,6 +2005,10 @@ describe("WorktreesPage", () => {
       expect(verdict.title).toContain("pid 14779");
       expect(verdict.title).toContain("holder process is gone");
       expect(verdict.title).toContain("merged, would be safe once unlocked");
+      // It may shrink but not GROW: `flex-auto` took the row's spare
+      // width, so names stayed cut off beside empty space (#2136). The
+      // class, because jsdom has no width to measure.
+      expect(verdict.classList.contains("flex-initial")).toBe(true);
 
       // The backstop: a cell that somehow still overflows is clipped at
       // the border rather than rendered outside it.

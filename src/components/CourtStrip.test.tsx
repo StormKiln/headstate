@@ -44,6 +44,14 @@ describe("CourtStrip", () => {
     expect(screen.getByText(/1 needs you/i)).toBeTruthy();
   });
 
+  // "5 needs you" (#2139).
+  it("agrees with a plural count", () => {
+    render(
+      <CourtStrip availability={complete} authored={[pr({ ci: "failure" }), pr({ number: 2, ci: "failure" })]} reviewing={[]} onSelect={vi.fn()} />,
+    );
+    expect(screen.getByRole("button", { name: "2 need you" })).toBeTruthy();
+  });
+
   it("counts what is waiting on someone else separately", () => {
     render(
       <CourtStrip availability={complete}
@@ -87,7 +95,7 @@ describe("CourtStrip", () => {
   // A card that cannot be acted on is decoration.
   it("does not offer a click when the count is zero", () => {
     render(<CourtStrip availability={complete} authored={[pr()]} reviewing={[]} onSelect={vi.fn()} />);
-    expect(screen.queryByRole("button", { name: /needs you/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /needs? you/i })).toBeNull();
   });
 
   /// Reported: "36 needs you · 18 waiting on others · of 13 open".

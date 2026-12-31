@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Two rules in `src/index.css` that no test can see: the focus ring, and
+# (at the end) the one that honours reduced motion.
+#
 # Keyboard focus must stay visible: `src/index.css` needs a
 # `:focus-visible` rule that actually paints a ring.
 #
@@ -38,6 +41,9 @@ if [ ! -f "$css" ]; then
   exit 2
 fi
 
+# Comments out first: a commented-out rule paints nothing.
+source_css=$(perl -0pe 's{/\*.*?\*/}{}gs' "$css")
+
 fail() {
   echo "ERROR: $1" >&2
   echo "" >&2
@@ -66,7 +72,7 @@ fail() {
 # `-n` with an explicit print: the range starts at the selector and ends
 # at the first line holding `}`, which for this hand-written rule is its
 # own closing brace.
-rule=$(sed -n '/:focus-visible[^{]*{/,/}/p' "$css")
+rule=$(sed -n '/:focus-visible[^{]*{/,/}/p' <<<"$source_css")
 
 if [ -z "$rule" ]; then
   fail "$css has no ':focus-visible' rule at all"
@@ -95,4 +101,41 @@ if grep -qE 'outline-style: *(none|hidden)' <<<"$rule"; then
   fail "the ':focus-visible' rule in $css sets 'outline-style: none'"
 fi
 
-echo "focus css check: clean"
+# Reduced motion (#2140). Bare `animate-pulse` in the Jira skeletons and
+# `animate-spin` in every spinner kept moving under
+# `prefers-reduced-motion: reduce`, because each call site had to remember
+# `motion-safe:` and about twenty did not. One rule covers them all, and it
+# is invisible to the tests for the reasons above.
+#
+# It has to apply to EVERY element (the `*` selector), stop the looping
+# (`animation-iteration-count: 1`, or `animation: none`), and be
+# `!important`, or a utility class wins over it.
+reduced=$(perl -0ne '
+  while (/\@media[^{]*prefers-reduced-motion:\s*reduce[^{]*(\{(?:[^{}]++|(?1))*\})/g) { print "$1\n" }
+' <<<"$source_css")
+if ! perl -0ne '
+  while (/([^{};]+)\{([^{}]*)\}/g) {
+    my ($selectors, $body) = ($1, $2);
+    next unless grep { s/^\s+|\s+$//gr eq "*" } split /,/, $selectors;
+    $ok = 1 if $body =~ /animation-iteration-count:\s*1\s*!important/
+            || $body =~ /animation(?:-name)?:\s*none\s*!important/;
+  }
+  END { exit($ok ? 0 : 1) }
+' <<<"$reduced"; then
+  cat >&2 <<'MSG'
+ERROR: src/index.css has no rule that stops animation under reduced motion (#2140)
+
+Every skeleton and spinner that does not say `motion-safe:` would keep
+moving for someone who asked the system for less motion. It needs:
+
+    @media (prefers-reduced-motion: reduce) {
+      *, ::before, ::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+      }
+    }
+MSG
+  exit 1
+fi
+
+echo "focus and reduced-motion css check: clean"

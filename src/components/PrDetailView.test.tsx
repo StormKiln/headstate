@@ -5,8 +5,9 @@ vi.mock("@tanstack/react-query", async original => {
 });
 vi.mock("../api/reviewOperations", () => ({ useReviewAccountGeneration: () => 0, useReviewOperation: () => undefined, useReleaseCheckedReview: () => vi.fn() }));
 vi.mock("@/api/useReadyStacks", () => ({ useReadyStacks: () => ({ of: (pr: PrDetail) => pr.stack, refetch: async () => [], isFetching: false }) }));
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdown } from "@/lib/markdownLoader";
 import { useFilters } from "../store/filters";
 import type { PrDetail, ReviewGates } from "@/types/pr";
 import { NOT_ASKED } from "../lib/notAsked";
@@ -56,7 +57,8 @@ const viewer = vi.hoisted(() => ({ current: undefined as string | undefined }));
 // the real `toast` draws nothing either way. The spy lets the review-gate
 // test assert what the after-approve toast SAYS (#1451).
 const toastSuccess = vi.hoisted(() => vi.fn());
-vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: vi.fn() } }));
+const toastError = vi.hoisted(() => vi.fn());
+vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
 
 vi.mock("../api/hooks", () => ({
   // No linked session by default: the panel renders nothing, which is
@@ -113,6 +115,10 @@ const claudifyApi = vi.hoisted(() => ({
 vi.mock("../api/tauri", async (orig) => ({ ...(await orig<object>()), ...claudifyApi }));
 
 import { PrDetailView } from "./PrDetailView";
+import { usePrDrafts } from "../store/prDrafts";
+
+// Loaded, as it is by the time a reader opens anything (#2143).
+beforeAll(loadMarkdown);
 
 const detail = (over: Partial<PrDetail> = {}): PrDetail => ({
   id: "PR_test",
@@ -420,6 +426,8 @@ describe("PrDetailView", () => {
     // "not called" assertion below failed while passing in isolation.
     browserFallback.openUrl.mockClear();
     browserFallback.refetch.mockClear();
+    // Drafts outlive the page by design (#2141), so they outlive a test.
+    usePrDrafts.setState(usePrDrafts.getInitialState());
     reviewPr.mockClear();
     rerunChecks.mockClear();
     commentOnPr.mockClear();
@@ -481,6 +489,25 @@ describe("PrDetailView", () => {
     await waitFor(() =>
       expect(rerunChecks).toHaveBeenCalledWith("octocat/hello-world", 42, 99),
     );
+  });
+
+  /// #2156: both returned early once the page was left, as #2147 did.
+  it.each([
+    ["re-run", rerunChecks, [/re-run failed/i], "Could not re-run checks on octocat/hello-world#42"],
+    ["branch deletion", deleteBranch, [/delete branch/i, /delete on the remote/i], "Could not delete feat/x (octocat/hello-world#42)"],
+  ] as const)("says a failed %s after the page was left, naming the pull request", async (_, command, clicks, title) => {
+    let fail!: (e: Error) => void;
+    (command as ReturnType<typeof vi.fn>).mockReturnValueOnce(new Promise((_ok, no) => { fail = no; }));
+    toastError.mockClear();
+    const page = view({
+      state: "MERGED", head_ref: "feat/x", head_ref_id: "REF_1",
+      checks: [{ name: "lint", state: "failure", url: "", run_id: 99 }],
+    });
+    for (const name of clicks) fireEvent.click(screen.getByRole("button", { name }));
+    expect(command).toHaveBeenCalledOnce();
+    page.unmount();
+    await act(async () => { fail(new Error("refused by the server")); });
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(title, { description: "refused by the server" });
   });
 
   // A check with no URL must not render an anchor going nowhere.
@@ -1047,6 +1074,136 @@ describe("PrDetailView", () => {
       expect(commentOnPr).toHaveBeenCalledWith("PR_test", "octocat/hello-world", 42, "looks good"),
     );
     expect(reviewPr).not.toHaveBeenCalled();
+  });
+
+  // #2133: posted text stayed in the box with its button still enabled,
+  // so it read as unsent and a second click posted a public duplicate.
+  describe("the comment box after a send", () => {
+    const box = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+    const button = (name: RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
+    /// A send held open, so a test can act while it is in flight.
+    const held = () => {
+      let settle!: { ok: () => void; fail: (e: unknown) => void };
+      const promise = new Promise<void>((ok, fail) => { settle = { ok: () => ok(), fail }; });
+      return { promise, settle };
+    };
+
+    it("empties once the comment is confirmed, and offers no second send", async () => {
+      view();
+      fireEvent.change(box(), { target: { value: "looks good" } });
+      fireEvent.click(button(/^comment$/i));
+      await waitFor(() => expect(box().value).toBe(""));
+      expect(button(/^comment$/i).disabled).toBe(true);
+      expect(commentOnPr).toHaveBeenCalledTimes(1);
+    });
+
+    it("empties once a review with text is confirmed", async () => {
+      viewer.current = "reviewer";
+      view();
+      fireEvent.change(box(), { target: { value: "needs work" } });
+      fireEvent.click(button(/request changes/i));
+      await waitFor(() => expect(box().value).toBe(""));
+    });
+
+    it("keeps the text when GitHub refuses it", async () => {
+      const send = held();
+      commentOnPr.mockReturnValueOnce(send.promise);
+      view();
+      fireEvent.change(box(), { target: { value: "looks good" } });
+      fireEvent.click(button(/^comment$/i));
+      await act(async () => { send.settle.fail("Resource not accessible"); });
+      expect(box().value).toBe("looks good");
+      expect(button(/^comment$/i).disabled).toBe(false);
+    });
+
+    /// #2147: leaving before GitHub answered hid the refusal, so the
+    /// comment looked posted.
+    it("says a send failed after the page was left, naming the pull request", async () => {
+      const send = held();
+      commentOnPr.mockReturnValueOnce(send.promise);
+      toastError.mockClear();
+      const page = view();
+      fireEvent.change(box(), { target: { value: "looks good" } });
+      fireEvent.click(button(/^comment$/i));
+      page.unmount();
+      await act(async () => { send.settle.fail("Resource not accessible"); });
+      expect(toastError).toHaveBeenCalledExactlyOnceWith("Could not comment on octocat/hello-world#42", {
+        description: "Resource not accessible",
+      });
+    });
+
+    it("keeps text typed while the send was in flight", async () => {
+      const send = held();
+      commentOnPr.mockReturnValueOnce(send.promise);
+      view();
+      fireEvent.change(box(), { target: { value: "first" } });
+      fireEvent.click(button(/^comment$/i));
+      fireEvent.change(box(), { target: { value: "first, and a second thought" } });
+      await act(async () => { send.settle.ok(); });
+      expect(box().value).toBe("first, and a second thought");
+    });
+
+    it("keeps the text when the header's Approve, which sends none, succeeds", async () => {
+      viewer.current = "octocat";
+      view({ author: "someone-else" });
+      fireEvent.change(box(), { target: { value: "still writing" } });
+      const bar = document.querySelector(".sticky") as HTMLElement;
+      await act(async () => { fireEvent.click(within(bar).getByRole("button", { name: "Approve" })); });
+      expect(reviewPr).toHaveBeenCalledTimes(1);
+      expect(box().value).toBe("still writing");
+    });
+  });
+
+  // #2141: going back to the list and reopening the pull request lost an
+  // unsent comment with no warning.
+  describe("an unsent comment", () => {
+    const box = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+    const open = (number: number, repo = "octocat/hello-world") => {
+      state.data = detail({ number, repo });
+      return render(<PrDetailView repo={repo} number={number} onBack={() => {}} />);
+    };
+
+    it("survives leaving and reopening its pull request, and stays off the others", () => {
+      const first = open(42);
+      fireEvent.change(box(), { target: { value: "half a thought" } });
+      first.unmount();
+      const other = open(43);
+      expect(box().value).toBe("");
+      other.unmount();
+      const otherRepo = open(42, "octocat/spoon-knife");
+      expect(box().value).toBe("");
+      otherRepo.unmount();
+      open(42);
+      expect(box().value).toBe("half a thought");
+    });
+
+    it("is gone from a reopened page once posted", async () => {
+      const first = open(42);
+      fireEvent.change(box(), { target: { value: "looks good" } });
+      fireEvent.click(screen.getByRole("button", { name: /^comment$/i }));
+      await waitFor(() => expect(box().value).toBe(""));
+      first.unmount();
+      open(42);
+      expect(box().value).toBe("");
+    });
+
+    /// The send outlives the page. Reopened meanwhile, the restored text
+    /// must not sit above a button that posts it a second time (#2133).
+    it("cannot be sent twice by reopening mid-send, and clears when that send lands", async () => {
+      let land!: () => void;
+      commentOnPr.mockReturnValueOnce(new Promise<void>((ok) => { land = () => ok(); }));
+      const first = open(42);
+      fireEvent.change(box(), { target: { value: "looks good" } });
+      fireEvent.click(screen.getByRole("button", { name: /^comment$/i }));
+      first.unmount();
+      open(42);
+      expect(box().value).toBe("looks good");
+      expect(screen.queryByRole("button", { name: /^comment$/i })).toBeNull();
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Working…" }).disabled).toBe(true);
+      await act(async () => { land(); });
+      expect(box().value).toBe("");
+      expect(commentOnPr).toHaveBeenCalledTimes(1);
+    });
   });
 
   // 31 of the last 60 merged PRs on a real account still held a live

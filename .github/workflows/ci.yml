@@ -58,7 +58,9 @@ jobs:
         with:
           rust: 'false'
       - name: Privacy guard
-        run: ./scripts/check-privacy.sh
+        run: |
+          python3 scripts/check-privacy.test.py
+          ./scripts/check-privacy.sh
       - name: Install signature verifier for release contract tests
         timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y minisign
@@ -149,7 +151,9 @@ jobs:
       # checked here, in a job that always runs, rather than trusted to
       # review. See the `mobile-changes` job.
       - name: Mobile path gate
-        run: python3 scripts/check-mobile-gate.py
+        run: |
+          python3 scripts/check-mobile-gate.test.py
+          python3 scripts/check-mobile-gate.py
       # The other way to produce a never-arriving required status, and the
       # one the `platform` comment below could only ask for politely: a
       # RENAME. The ruleset goes on requiring the old context, no job ever
@@ -218,8 +222,20 @@ jobs:
       # @tailwindcss/vite claims .css, and tests avoid node:fs. So removing
       # it makes keyboard focus invisible app-wide with everything green
       # (#690, #694).
-      - name: Focus ring
-        run: ./scripts/check-focus-css.sh
+      #
+      # The reduced-motion rule is checked by the same script for the same
+      # reasons (#2140).
+      - name: Focus ring and reduced motion
+        run: |
+          python3 scripts/check-focus-css.test.py
+          ./scripts/check-focus-css.sh
+      # The document scroll lock is CSS the suite cannot see either, for the
+      # same reasons (#1583). Only `make lint-ui` ran this, so a change that
+      # broke the lock passed CI (#2150).
+      - name: Document scroll lock
+        run: |
+          python3 scripts/check-shell-lock.test.py
+          python3 scripts/check-shell-lock.py
       # The same check `tauri build` makes at bundle time, asked here in
       # a second. Without it a JS/Rust Tauri mismatch passes every fast
       # job and fails from the slowest one (#555).
@@ -228,6 +244,20 @@ jobs:
           python3 scripts/check-tauri-versions.test.py
           python3 scripts/check-tauri-versions.py
           python3 scripts/android-release-signing.test.py
+      # Three guards only `make lint-deps` ran, so a change that broke one
+      # passed CI (#2155). Source reads: no network, no Rust.
+      - name: Toolchain pins
+        run: |
+          python3 scripts/check-toolchain-pins.test.py
+          python3 scripts/check-toolchain-pins.py
+      - name: Lockfile agreement
+        run: |
+          python3 scripts/check-lockfile-agreement.test.py
+          python3 scripts/check-lockfile-agreement.py
+      - name: Issue templates
+        run: |
+          python3 scripts/check-issue-templates.test.py
+          python3 scripts/check-issue-templates.py
       # Every fetch from outside the repository -- action SHAs, the Yarn
       # bundle corepack downloads, `cargo install` in a job, the Python
       # requirements -- is pinned to a hash or a locked version, and the
@@ -483,6 +513,15 @@ jobs:
       - name: Check the toast overlay's styles survived the build
         shell: bash
         run: ./scripts/check-toast-css.sh
+
+      # Here because it measures the same built bundle. A static import can
+      # put a large library on the launch path with everything else green:
+      # an HTML parser did, for help text nobody had opened (#2143).
+      - name: Check the launch JavaScript is inside its budget
+        shell: bash
+        run: |
+          python3 scripts/check-launch-size.test.py
+          python3 scripts/check-launch-size.py
 
       # The release ships a UNIVERSAL binary, but this job builds native
       # arm64 only -- so an arch-gated link failure (plausible with bundled

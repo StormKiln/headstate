@@ -1,6 +1,6 @@
 import type { PullRequest, ReviewState } from "@/types/pr";
-import { activeFilterCount, type Filters } from "@/lib/derive";
-import { useState } from "react";
+import { activeFilterCount, hasActiveFilters, type Filters } from "@/lib/derive";
+import { useRef, useState } from "react";
 import { useActiveFilters, useFilters } from "@/store/filters";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
@@ -52,13 +52,23 @@ const SORT_OPTIONS: { value: NonNullable<Filters["sort"]>; label: string }[] = [
 /// never drifts from what the PR list is actually showing.
 export function FilterBar({ prs }: { prs: Pick<PullRequest, "labels">[] }) {
   const filters = useActiveFilters();
-  const { setFilter, reset, density, setDensity } = useFilters();
+  const setFilter = useFilters((s) => s.setFilter);
+  const reset = useFilters((s) => s.reset);
+  const density = useFilters((s) => s.density);
+  const setDensity = useFilters((s) => s.setDensity);
   // My PRs only, and only while Settings › Jira's "no ticket" marker is on
   // and the index is read (#2046).
   const view = useFilters((s) => s.view);
   const jira = useJira();
   const noTicketOffered = view === "my-prs" && (jira?.noTicket ?? null) !== null;
   const labels = [...new Set(prs.flatMap((pr) => pr.labels.map((l) => l.name)))].sort();
+
+  // Offered only when it would change the list (#2139): always there, it
+  // wrapped the toolbar onto a second row with nothing to clear. The sort
+  // counts because `reset` clears it too.
+  const clearable =
+    hasActiveFilters(filters) || (filters.sort !== undefined && filters.sort !== "newest");
+  const densityRef = useRef<HTMLButtonElement>(null);
 
   const toggleLabel = (key: "includeLabels" | "excludeLabels", name: string) => {
     const current = filters[key] ?? [];
@@ -256,6 +266,7 @@ export function FilterBar({ prs }: { prs: Pick<PullRequest, "labels">[] }) {
           `ml-auto` divider with Clear filters rather than among the
           chips, and `reset` deliberately does not touch it. */}
       <Button
+        ref={densityRef}
         variant="ghost"
         size="sm"
         className="ml-auto"
@@ -266,9 +277,20 @@ export function FilterBar({ prs }: { prs: Pick<PullRequest, "labels">[] }) {
         {density === "dense" ? "Comfortable" : "Dense"}
       </Button>
 
-      <Button variant="ghost" size="sm" onClick={reset}>
-        Clear filters
-      </Button>
+      {clearable ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            // The button goes away with the filters, so keyboard focus
+            // moves to its neighbour rather than to the document.
+            densityRef.current?.focus();
+            reset();
+          }}
+        >
+          Clear filters
+        </Button>
+      ) : null}
   </>;
 
   return (

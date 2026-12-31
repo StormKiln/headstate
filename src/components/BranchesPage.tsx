@@ -7,8 +7,11 @@ import { toast } from "sonner";
 import { useBranchDeleteProgress, useBranchScan, useBranches } from "@/api/hooks";
 import { deleteBranches, deleteRemoteBranches } from "@/api/tauri";
 import { useActiveFilters } from "@/store/filters";
+import { ORPHAN_FILTER } from "@/lib/worktrees";
 import type { Branch } from "@/types/pr";
 import { type Scope, deletableReason, scopeEffect, scopeLabel, scopesFor, targetsFor } from "@/lib/branchDelete";
+import { QueryError } from "./QueryError";
+import { errorMessage } from "@/lib/queryErrorMessage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 
 const isDeletable = (b: Branch) => b.deletable.kind === "merged";
@@ -26,8 +29,12 @@ function ago(iso: string): string {
 }
 
 export function BranchesPage() {
-  const { repo } = useActiveFilters();
-  const { data, isLoading, error, dataUpdatedAt } = useBranches(repo ?? undefined);
+  // The Orphaned row Branches used to have stored a sentinel here, and the
+  // filter persists (#2132). It names no repository, so it reads as nothing
+  // selected rather than as a path git is asked about and fails on.
+  const { repo: selected } = useActiveFilters();
+  const repo = selected === ORPHAN_FILTER ? undefined : selected;
+  const { data, isLoading, error, refetch, dataUpdatedAt } = useBranches(repo ?? undefined);
   // The scan in flight, for the COLD visit. The query is still the
   // authority — `data` replaces these rows the moment it resolves, and
   // nothing streamed ever reaches the delete path.
@@ -37,6 +44,17 @@ export function BranchesPage() {
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState(false);
+  // A selection belongs to the repository it was made in (#2146). It is
+  // held by NAME, so one carried across ticked a branch of the same name
+  // in the next repository. Reset during render, not in an effect, so no
+  // frame shows the old ticks; not by a `key`, which would also forget a
+  // deletion still running.
+  const [pickedIn, setPickedIn] = useState(repo);
+  if (pickedIn !== repo) {
+    setPickedIn(repo);
+    setPicked(new Set());
+    setAsking(false);
+  }
 
   // Streamed rows are shown ONLY until the scan's own answer arrives,
   // and `data` wins outright when it does. Merging the two would mean
@@ -49,14 +67,18 @@ export function BranchesPage() {
   // still arriving: a stream that DIED stops arriving too, and #701
   // was exactly this class of bug — a partial answer sitting there
   // reading as a complete one.
-  const streaming = !data && scan.branches.length > 0;
+  const streaming = !data && !error && scan.branches.length > 0;
+  // The scan did not complete. Whatever it listed first stays on screen
+  // (#2138: partial is not nothing), but nothing can be selected or
+  // deleted from it: a deletion has to rest on a completed scan.
+  const failed = Boolean(error);
 
   // The selected BRANCHES, not their names: deciding where a deletion
   // can happen needs each one's location and upstream, which a name
   // alone does not carry. #473 came from splitting on names.
   const chosen = useMemo(
-    () => branches.filter((b) => picked.has(b.name)),
-    [picked, branches],
+    () => (failed ? [] : branches.filter((b) => picked.has(b.name))),
+    [picked, branches, failed],
   );
   const scopes = useMemo(() => scopesFor(chosen), [chosen]);
 
@@ -153,19 +175,38 @@ export function BranchesPage() {
       </p>
     );
   }
-  if (error) {
-    return (
-      <p className="text-sm text-[#f85149]">
-        {typeof error === "string" ? error : "Could not read branches for this repository."}
-      </p>
-    );
-  }
+  const failure = failed ? (
+    <QueryError
+      title="Could not read branches for this repository"
+      message={errorMessage(error)}
+      onRetry={() => {
+        // A selection made against the scan that failed does not carry
+        // into the next one.
+        setPicked(new Set());
+        void refetch();
+      }}
+    />
+  ) : null;
+  if (failure && branches.length === 0) return failure;
 
   return (
     <div className="space-y-3 text-sm">
+      {failure}
+      {failure ? (
+        <p className="text-xs text-[#8b949e]">
+          {data
+            ? "These branches are from the last check that finished."
+            : "These branches were listed before the check stopped, so some may have no merge state."}{" "}
+          Deleting is unavailable until a check finishes.
+        </p>
+      ) : null}
       <FollowJiraLinks updatedAt={dataUpdatedAt} />
       <p className="text-[#8b949e]">
-        {branches.length} branch{branches.length === 1 ? "" : "es"} · {deletable.length} merged
+        {/* A floor when the scan stopped part way: a branch with no
+            verdict may be merged too. */}
+        {branches.length} branch{branches.length === 1 ? "" : "es"} ·{" "}
+        {failed && !data ? "at least " : ""}
+        {deletable.length} merged
       </p>
 
       {/* The count, and the whole reason the desktop sends a total up
@@ -229,14 +270,14 @@ export function BranchesPage() {
             throughout: those verdicts are each complete. */}
         <button
           type="button"
-          disabled={busy || streaming || deletable.length === 0}
+          disabled={busy || streaming || failed || deletable.length === 0}
           onClick={() => setPicked(new Set(deletable.map((b) => b.name)))}
           title={streaming ? "Available once every branch has been classified" : undefined}
           className="rounded border border-[#30363d] px-2 py-1 text-xs text-[#e6edf3] hover:bg-[#21262d] disabled:opacity-40"
         >
           Select all {deletable.length} merged
         </button>
-        {picked.size > 0 ? (
+        {picked.size > 0 && !failed ? (
           <>
             <span className="text-xs text-[#8b949e]">{picked.size} selected</span>
             {/* ONE button. Where the deletion happens is a question the
@@ -321,7 +362,7 @@ export function BranchesPage() {
       </div>
 
       <DeleteScopeDialog
-        open={asking}
+        open={asking && !failed}
         onOpenChange={setAsking}
         chosen={chosen}
         scopes={scopes}
@@ -332,6 +373,7 @@ export function BranchesPage() {
       <ul className="space-y-1">
         {branches.map((b) => {
           const can = isDeletable(b);
+          const pending = b.deletable.kind === "pending";
           return (
             <li
               key={`${b.location}:${b.name}`}
@@ -343,8 +385,8 @@ export function BranchesPage() {
               <input
                 type="checkbox"
                 aria-label={b.name}
-                checked={picked.has(b.name)}
-                disabled={!can}
+                checked={!failed && picked.has(b.name)}
+                disabled={!can || failed}
                 onChange={() => toggle(b.name)}
               />
               <div className="min-w-0 flex-1">
@@ -388,12 +430,13 @@ export function BranchesPage() {
                   className={`text-xs ${
                     can
                       ? "text-[#3fb950]"
-                      : b.deletable.kind === "pending"
+                      : pending
                         ? "italic text-[#8b949e]"
                         : "text-[#8b949e]"
                   }`}
                 >
-                  {deletableReason(b.deletable)}
+                  {/* Nothing is checking it any more once the scan failed. */}
+                  {pending && failed ? "Not checked" : deletableReason(b.deletable)}
                 </div>
               </div>
               {/* The `truncate` here used to be INERT (#852).

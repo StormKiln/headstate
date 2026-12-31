@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { PR_FIXTURES } from "@/fixtures/prs";
 import { useFilters } from "@/store/filters";
@@ -67,6 +67,26 @@ describe("FilterBar", () => {
     render(<FilterBar prs={PR_FIXTURES} />);
     fireEvent.click(screen.getByText("Clear filters"));
     expect(useFilters.getState().filtersByView[useFilters.getState().view]).toEqual({});
+  });
+
+  /// It was always there, wrapping onto a second row with nothing to clear
+  /// (#2139).
+  it("offers Clear filters only when there is something to clear", () => {
+    const { setFilter } = useFilters.getState();
+    render(<FilterBar prs={PR_FIXTURES} />);
+    const clear = () => screen.queryByRole("button", { name: "Clear filters" });
+    expect(clear()).toBeNull();
+    // A repository is where you are, and Newest is the default order.
+    act(() => { setFilter("repo", "octocat/hello-world"); setFilter("sort", "newest"); });
+    expect(clear()).toBeNull();
+    act(() => setFilter("sort", "oldest"));
+    expect(clear()).not.toBeNull();
+    act(() => { setFilter("sort", undefined); setFilter("query", "parser"); });
+    fireEvent.click(clear()!);
+    expect(clear()).toBeNull();
+    // Focus has somewhere to be once the button is gone.
+    expect(document.activeElement?.textContent).toBe("Dense");
+    act(() => setFilter("repo", undefined));
   });
 
   it("reflects existing store state rather than owning its own copy", () => {
