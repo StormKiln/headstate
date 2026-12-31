@@ -74,6 +74,7 @@ seconds; CI additionally runs:
 | What CI adds | Run it locally with |
 | --- | --- |
 | Race check — the Rust suite **three times** at `--test-threads=8` | `make test-race` |
+| Text contrast, in the source and in rendered states | `make check-contrast` (once: `yarn playwright install chromium`) |
 | `cargo deny check` for `src-tauri` (supply chain) | `make deny` |
 | `cargo check` for the Intel target the release also builds | `make check-intel` |
 | `yarn npm audit` | *(no target — needs the npm advisories service)* |

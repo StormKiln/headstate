@@ -29,6 +29,7 @@ Run all of these. Report the numbers.
 cd src-tauri && cargo test --lib     # baseline moves; say what it moved to
 cd .. && yarn vitest run
 make lint                            # knip + clippy + eslint + privacy
+node scripts/check-contrast-source.mjs  # when src/ changed; CI runs it, `make lint` does not (#2161)
 make test-mobile                     # when src-mobile/ or the shared frontend changed
 ```
 
