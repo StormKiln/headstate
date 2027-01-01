@@ -223,3 +223,33 @@ it("retires served cached-partial offscreen rows so never-served families get th
   expect(view.result.current.displayOf(population[6])?.freshness).toBe("retained");
   unsubscribe();
 });
+
+// #2128. The desktop and the phone's bundled frontend can be different versions.
+it("keeps row authority for the desktop's lifetime, shows its real age and asks again for a new head", async () => {
+  invoke.mockImplementation(async (cmd, args) => cmd === "get_viewer" ? "octocat"
+    : (args?.rows as PusherAsk[]).map(ask => ({ ...success(ask), pusher_receipt: { age_ms: 90_000, valid_for_ms: 210_000 } })));
+  const asks = () => invoke.mock.calls.filter(([cmd]) => cmd === "get_ready_pushers").length;
+  const loadedAt = Date.now();
+  const view = renderHook(({ row }) => useReadyPushers([row]), { wrapper, initialProps: { row: pr } });
+  await advance();
+  expect(view.result.current.displayOf(pr)).toMatchObject({ freshness: "fresh", observedAt: loadedAt - 90_000 });
+  await advance(61_000);
+  expect(view.result.current.displayOf(pr)?.freshness).toBe("fresh");
+  expect(view.result.current.of(pr).pusher.state).toBe("viewer");
+  expect(asks()).toBe(1);
+  view.rerender({ row: { ...pr, head_oid: "new-head" } });
+  await advance();
+  expect(asks()).toBe(2);
+});
+
+it("reads an older desktop's reply on its own sixty-second terms", async () => {
+  invoke.mockImplementation(async (cmd, args) => cmd === "get_viewer" ? "octocat"
+    : (args?.rows as PusherAsk[]).map(ask => ({ ...success(ask), pusher_valid_for_ms: 45_000 })));
+  const loadedAt = Date.now();
+  const view = renderHook(() => useReadyPushers([pr]), { wrapper });
+  await advance();
+  expect(view.result.current.displayOf(pr)).toMatchObject({ freshness: "fresh", observedAt: loadedAt - 15_000 });
+  invoke.mockImplementation(() => new Promise(() => {}));
+  await advance(45_000);
+  expect(view.result.current.displayOf(pr)?.freshness).toBe("retained");
+});

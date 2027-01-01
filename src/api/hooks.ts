@@ -3,7 +3,7 @@ import { commandError } from "../lib/errorKind";
 import { observeTranscript } from "./transcriptMeasurement";
 import { beginCaptureWrite, acceptCaptureWrite } from "./measurementCapture";
 import { hydratePossibleProcesses } from "@/lib/possibleProcesses";
-import { assertCurrent, display, receipt, useAdvisorySession, useEvidenceExpiry, type Evidence } from "./advisoryEvidence";
+import { assertCurrent, display, pusherReceipt, receipt, useAdvisorySession, useEvidenceExpiry, type Evidence } from "./advisoryEvidence";
 import { useDetailSourceGeneration, detailSourceGeneration, beginDetailRead, detailReadIsCurrent, detailNeedsRevalidation, resumeDetailRevalidation, reviewReconciliations, reviewKey } from "./detailRevalidation";
 import { reconcileReviewDetail, submitBoundReview, reviewReadGeneration, reviewAccountGeneration } from "./reviewOperations";
 import { useTranscriptWatch } from "./useTranscriptWatch";
@@ -2922,7 +2922,7 @@ export function useReviewGates(pr: PrDetail | undefined, isPlaceholder: boolean)
       assertCurrent(signal, session.generation, session.current);
       if (!detailReadIsCurrent(qc, sourceGeneration)) throw new DOMException("Connection retired", "AbortError");
       const rules = value.rules.state === "read" ? receipt(value.rules, value.rules_valid_for_ms, 600_000, started) : undefined;
-      const pusher = value.last_pusher.state === "known" ? receipt(value.last_pusher, value.pusher_valid_for_ms, 60_000, started) : undefined;
+      const pusher = value.last_pusher.state === "known" ? pusherReceipt(value.last_pusher, value, started) : undefined;
       const expiry = Math.min(rules?.expiresAt ?? 0, value.last_pusher.state === "not_needed" ? Infinity : pusher?.expiresAt ?? 0);
       // One selected query, never a row interval. Inconclusive reads retry at
       // most twice a minute; original successful receipts keep their own TTLs.

@@ -5,7 +5,7 @@ import { getReadyPushers } from "./tauri";
 import { useViewer } from "./hooks";
 import { useAdvisoryWindow } from "./useAdvisoryWindow";
 import { acknowledgeSchedule, isPreferred, readSchedule, scheduleMeta, useScheduleClaims } from "./advisorySchedule";
-import { advisoryGcTime, hasUsablePublication, assertCurrent, display, receipt, retainedReceipt, useAdvisorySession, useEvidenceExpiry, type Evidence } from "./advisoryEvidence";
+import { advisoryGcTime, hasUsablePublication, assertCurrent, display, pusherReceipt, receipt, retainedReceipt, useAdvisorySession, useEvidenceExpiry, type Evidence } from "./advisoryEvidence";
 import { commandError } from "@/lib/errorKind";
 import { prKey } from "@/lib/prIdentity";
 import { readyPusher, type ReadyPusher } from "@/lib/readyPusher";
@@ -75,7 +75,7 @@ export function useReadyPushers(prs: PullRequest[], priority: ReadonlySet<string
       assertCurrent(signal, session.generation, session.current);
       const previous = qc.getQueryData<Receipt>(keys[i]);
       const row = answer.row;
-      const pusher = row?.last_pusher.state === "known" ? receipt(row.last_pusher, row.pusher_valid_for_ms, 60_000, answer.started) : undefined;
+      const pusher = row?.last_pusher.state === "known" ? pusherReceipt(row.last_pusher, row, answer.started) : undefined;
       const rules = row?.rules.state === "read" ? receipt(row.rules, row.rules_valid_for_ms, 600_000, answer.started) : undefined;
       const expiresAt = pusher && rules ? Math.min(pusher.expiresAt, rules.expiresAt) : performance.now() + 5_000;
       const currentRow: RowPusher | null = row && { ...row,

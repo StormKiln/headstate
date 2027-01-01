@@ -27,6 +27,8 @@ describe("generated remote contracts", () => {
     expect(() => assertRemoteReply("get_review_gates", old)).not.toThrow();
     expect(() => assertRemoteReply("get_review_gates", { ...old, rules_valid_for_ms: 545000, pusher_valid_for_ms: 0 })).not.toThrow();
     expect(() => assertRemoteReply("get_review_gates", { ...old, rules_valid_for_ms: "new" })).toThrow(/rules_valid_for_ms/);
+    expect(() => assertRemoteReply("get_review_gates", { ...old, pusher_receipt: { age_ms: 90000, valid_for_ms: 210000 } })).not.toThrow();
+    expect(() => assertRemoteReply("get_review_gates", { ...old, pusher_receipt: { age_ms: 90000 } })).toThrow(/valid_for_ms/);
   });
 
   it("checks every existing transcript record/tool union and nested failure", () => {

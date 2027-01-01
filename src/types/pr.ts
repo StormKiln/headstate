@@ -3437,6 +3437,9 @@ type BaseRules =
   /// We asked and GitHub did not answer usably.
   | { state: "unreadable"; reason: string };
 
+/** Age and remaining lifetime of a known pusher, measured by the desktop. */
+export interface PusherReceipt { age_ms: number; valid_for_ms: number }
+
 /// Who pushed the head commit. Mirrors `github::gates::LastPusher`.
 type LastPusher =
   | { state: "known"; login: string }
@@ -3448,7 +3451,10 @@ type LastPusher =
 export interface ReviewGates {
   /** Original native cache lifetime; absent on older paired desktops. */
   rules_valid_for_ms?: number;
+  /** At most 60 s, which is all older frontends accept. */
   pusher_valid_for_ms?: number;
+  /** The real age and lifetime. Absent on older desktops, and when no pusher is known. */
+  pusher_receipt?: PusherReceipt;
   rules: BaseRules;
   last_pusher: LastPusher;
 }
@@ -3478,7 +3484,10 @@ export interface RowPusher {
   /** Original native remaining lifetime. Absent on older desktops. */
   last_known_pusher?: { value: LastPusher; age_ms: number };
   last_known_rules?: { value: BaseRules; age_ms: number };
+  /** At most 60 s, which is all older frontends accept. */
   pusher_valid_for_ms?: number;
+  /** The real age and lifetime. Absent on older desktops, and when no pusher is known. */
+  pusher_receipt?: PusherReceipt;
   rules_valid_for_ms?: number;
   repo: string;
   number: number;
