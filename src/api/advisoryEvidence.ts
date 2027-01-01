@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useSyncExternalStore } from "react";
 import type { Query, QueryClient } from "@tanstack/react-query";
+import type { PusherReceipt } from "@/types/pr";
 import { retireAdvisoryDispatch } from "./advisoryDispatch";
 
 export interface Evidence<T> { value: T; expiresAt: number; observedAt: number }
@@ -82,6 +83,17 @@ export function useAdvisorySession(qc: QueryClient) {
 export function receipt<T>(value: T, validFor: number | undefined, maximum: number, started: number): Evidence<T> | undefined {
   if (typeof validFor !== "number" || !Number.isFinite(validFor) || validFor < 0 || validFor > maximum) return undefined;
   return { value, expiresAt: started + validFor, observedAt: Date.now() - (performance.now() - started) - (maximum - validFor) };
+}
+/** A pusher's evidence from whichever lifetime its desktop sends (#2128).
+ * `pusher_receipt` states its own age: deriving it from a lifetime assumed
+ * here would misreport a desktop that uses a different one. Older desktops
+ * send only the 60 s form. Five minutes caps what any desktop can claim. */
+export function pusherReceipt<T>(value: T, reply: { pusher_receipt?: PusherReceipt; pusher_valid_for_ms?: number }, started: number): Evidence<T> | undefined {
+  const sent = reply.pusher_receipt;
+  if (!sent) return receipt(value, reply.pusher_valid_for_ms, 60_000, started);
+  const seen = retainedReceipt({ value, age_ms: sent.age_ms }, started);
+  if (!seen || !Number.isFinite(sent.valid_for_ms) || sent.valid_for_ms < 0) return undefined;
+  return { ...seen, expiresAt: started + Math.min(sent.valid_for_ms, 300_000) };
 }
 export function display<T>(value: Evidence<T> | undefined, confirmed = true): DisplayEvidence<T> | undefined {
   return value && { value: value.value, observedAt: value.observedAt, freshness: confirmed && value.expiresAt > performance.now() ? "fresh" : "retained" };

@@ -97,3 +97,18 @@ it("retiring an account cannot reacquire authority from its old reply", async ()
   await act(async () => oldFinish(good())); await advance();
   expect(view.result.current.data?.rules.state).not.toBe("read");
 });
+
+// #2128: a desktop that sends its real lifetime is not re-asked each minute.
+it("keeps a known pusher past a minute and lets it lapse at the lifetime the desktop sent", async () => {
+  invoke.mockResolvedValueOnce({ ...good(), pusher_receipt: { age_ms: 100_000, valid_for_ms: 200_000 } });
+  const view = renderHook(() => useReviewGates(pr, false), { wrapper });
+  await advance();
+  invoke.mockImplementation(() => new Promise(() => {}));
+  await advance(61_000);
+  expect(view.result.current.data?.last_pusher.state).toBe("known");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await advance(139_005);
+  expect(view.result.current.data?.last_pusher.state).not.toBe("known");
+  expect(view.result.current.data?.rules.state).toBe("read");
+  expect(invoke).toHaveBeenCalledTimes(2);
+});

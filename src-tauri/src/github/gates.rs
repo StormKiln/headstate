@@ -43,7 +43,7 @@
 //!   cherry-pick, or pushing someone else's commits all break it), and the
 //!   claim this feeds -- "your approval won't count" -- disables a button.
 
-use super::advisory::{FAILURE_TTL, SUCCESS_TTL};
+use super::advisory::FAILURE_TTL;
 use futures_util::{stream, StreamExt};
 use std::time::Duration;
 
@@ -82,6 +82,17 @@ pub enum LastPusher {
     Unknown { reason: String },
 }
 
+/// How old a known pusher is, and how long it may still be relied on.
+///
+/// Both travel because the frontend cannot derive one from the other without
+/// knowing this side's lifetime, and a phone's bundled frontend can be a
+/// different version from the desktop answering it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PusherReceipt {
+    pub age_ms: u64,
+    pub valid_for_ms: u64,
+}
+
 /// Both answers the detail view needs.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewGates {
@@ -89,6 +100,8 @@ pub struct ReviewGates {
     pub rules_valid_for_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pusher_valid_for_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pusher_receipt: Option<PusherReceipt>,
     pub rules: BaseRules,
     pub last_pusher: LastPusher,
 }
@@ -99,6 +112,28 @@ pub struct ReviewGates {
 /// while keeping a triage session that opens twenty PRs into `main` at one
 /// request rather than twenty.
 const RULES_TTL: Duration = Duration::from_secs(600);
+
+/// A known pusher is keyed by head repository, ref AND commit, so a push asks
+/// again under a new key whatever this says (#2128). What it bounds is the one
+/// change the key cannot see: a branch force-pushed away and back to the same
+/// commit by someone else, which would name the earlier pusher until it lapses.
+const PUSHER_TTL: Duration = Duration::from_secs(300);
+
+/// The longest `pusher_valid_for_ms` that frontends before `pusher_receipt`
+/// accept. They reject a longer one outright, which would leave an older
+/// paired phone with no pusher at all.
+const LEGACY_PUSHER_MAX: Duration = Duration::from_secs(60);
+
+/// The two wire forms of one pusher lifetime: what older frontends accept, and
+/// the real age and lifetime for the rest. Only a known pusher has a receipt;
+/// nothing was observed for the other states.
+fn pusher_lifetimes(pusher: &LastPusher, remaining: Duration) -> (u64, Option<PusherReceipt>) {
+    let receipt = matches!(pusher, LastPusher::Known { .. }).then(|| PusherReceipt {
+        age_ms: PUSHER_TTL.saturating_sub(remaining).as_millis() as u64,
+        valid_for_ms: remaining.as_millis() as u64,
+    });
+    (remaining.min(LEGACY_PUSHER_MAX).as_millis() as u64, receipt)
+}
 
 /// `(require_last_push_approval, required_review_thread_resolution)` from a
 /// `rules/branches` response, or `None` if it is not the documented list.
@@ -318,7 +353,7 @@ async fn last_pusher_receipt(
             client.read_context().deadline,
             |value| {
                 if matches!(value, LastPusher::Known { .. }) {
-                    SUCCESS_TTL
+                    PUSHER_TTL
                 } else {
                     FAILURE_TTL
                 }
@@ -420,6 +455,7 @@ pub async fn review_gates(
         }),
         _ => (LastPusher::NotNeeded, Duration::ZERO),
     };
+    let (pusher_valid_for_ms, pusher_receipt) = pusher_lifetimes(&last_pusher, pusher_lifetime);
     // The independent pusher stage consumes the rules receipt's remaining life.
     ReviewGates {
         rules,
@@ -429,7 +465,8 @@ pub async fn review_gates(
                 .saturating_duration_since(tokio::time::Instant::now())
                 .as_millis() as u64,
         ),
-        pusher_valid_for_ms: Some(pusher_lifetime.as_millis() as u64),
+        pusher_valid_for_ms: Some(pusher_valid_for_ms),
+        pusher_receipt,
     }
 }
 
@@ -458,6 +495,8 @@ pub struct RowPusher {
     pub advisory_progress: Option<super::advisory::Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pusher_valid_for_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pusher_receipt: Option<PusherReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_valid_for_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,6 +544,7 @@ pub async fn strip_pushers(
         .map(|a| RowPusher {
             advisory_progress: None,
             pusher_valid_for_ms: None,
+            pusher_receipt: None,
             rules_valid_for_ms: None,
             last_known_pusher: None,
             last_known_rules: None,
@@ -590,8 +630,10 @@ pub async fn strip_pushers(
         if let Some(repo) = &ask.head_repo {
             let key = (repo.clone(), ask.head_ref.clone(), ask.head_oid.clone());
             if let Some((pusher, lifetime)) = client.advisory.pushers.peek_receipt(&key) {
+                let (valid_for_ms, receipt) = pusher_lifetimes(&pusher, lifetime);
                 row.last_pusher = pusher;
-                row.pusher_valid_for_ms = Some(lifetime.as_millis() as u64);
+                row.pusher_valid_for_ms = Some(valid_for_ms);
+                row.pusher_receipt = receipt;
             }
             row.last_known_pusher = client.advisory.pushers.last_success(&key);
         }
@@ -671,9 +713,19 @@ mod tests {
         assert!(first["pusher_valid_for_ms"]
             .as_u64()
             .is_some_and(|ms| ms > 59_000 && ms <= 60_000));
+        // Older frontends keep getting a value they accept, never a longer one.
         assert!(second["pusher_valid_for_ms"]
             .as_u64()
-            .is_some_and(|ms| ms > 4_000 && ms <= 5_000));
+            .is_some_and(|ms| ms > 59_000 && ms <= 60_000));
+        assert!(first["pusher_receipt"]["age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms < 1_000));
+        assert!(second["pusher_receipt"]["age_ms"]
+            .as_u64()
+            .is_some_and(|ms| (55_000..56_000).contains(&ms)));
+        assert!(second["pusher_receipt"]["valid_for_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms > 244_000 && ms <= 245_000));
         assert!(second["rules_valid_for_ms"]
             .as_u64()
             .is_some_and(|ms| ms > 544_000 && ms <= 545_000));
@@ -1683,11 +1735,78 @@ mod tests {
             .is_some_and(|ms| ms > 544_000 && ms <= 545_000));
         assert!(second
             .pusher_valid_for_ms
-            .is_some_and(|ms| ms > 4_000 && ms <= 5_000));
+            .is_some_and(|ms| ms > 59_000 && ms <= 60_000));
+        assert!(second.pusher_receipt.is_some_and(|receipt| {
+            (55_000..56_000).contains(&receipt.age_ms)
+                && receipt.valid_for_ms > 244_000
+                && receipt.valid_for_ms <= 245_000
+        }));
         tokio::time::resume();
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         let legacy: ReviewGates = serde_json::from_value(json!({"rules":{"state":"unreadable","reason":"old peer"},"last_pusher":{"state":"not_needed"}})).unwrap();
         assert_eq!(legacy.rules_valid_for_ms, None);
+        assert_eq!(legacy.pusher_receipt, None);
+    }
+
+    /// #2128: the key already names the commit, so a minute passing is no
+    /// reason to ask who pushed it again -- but a new head always is.
+    #[tokio::test]
+    async fn a_known_pusher_outlives_a_minute_and_a_new_head_still_asks() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(|request: &wiremock::Request| {
+                let head = if request.url.query().unwrap_or("").contains("moved") {
+                    OTHER
+                } else {
+                    HEAD
+                };
+                ResponseTemplate::new(200).set_body_json(json!([push("push", head, "octocat")]))
+            })
+            .mount(&server)
+            .await;
+        let client = client_for(&server).await;
+        let read = |head_ref: &'static str, head: &'static str| {
+            let client = client.clone();
+            async move {
+                last_pusher_receipt(
+                    &client,
+                    &client.request_budget(),
+                    Some("octocat/hello-world"),
+                    head_ref,
+                    head,
+                )
+                .await
+            }
+        };
+        let asked = || async { server.received_requests().await.unwrap().len() };
+        // Time is paused only between reads: a paused clock auto-advances
+        // past the request deadline while real HTTP is in flight.
+        let pass = |by: Duration| async move {
+            tokio::time::pause();
+            tokio::time::advance(by).await;
+            tokio::time::resume();
+        };
+
+        assert!(matches!(
+            read("topic", HEAD).await.0,
+            LastPusher::Known { .. }
+        ));
+        assert_eq!(asked().await, 1);
+        pass(Duration::from_secs(61)).await;
+        assert!(matches!(
+            read("topic", HEAD).await.0,
+            LastPusher::Known { .. }
+        ));
+        assert_eq!(asked().await, 1, "the same head is not asked again at 61 s");
+
+        // A push moves the head, so the earlier answer is not reused.
+        let (moved, _) = read("topic", OTHER).await;
+        assert!(matches!(moved, LastPusher::Unknown { .. }));
+        assert_eq!(asked().await, 2, "a new head asks");
+
+        pass(Duration::from_secs(240)).await;
+        read("topic", HEAD).await;
+        assert_eq!(asked().await, 3, "five minutes bounds the answer");
     }
 
     #[tokio::test]
@@ -1736,6 +1855,7 @@ mod tests {
             .rules_valid_for_ms
             .is_some_and(|ms| ms > 588_000 && ms <= 589_000));
         assert_eq!(value.pusher_valid_for_ms, Some(0));
+        assert_eq!(value.pusher_receipt, None, "nothing was observed");
         assert_eq!(
             provider.paths().len(),
             1,
